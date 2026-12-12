@@ -1545,14 +1545,16 @@ export function showFirstRunSheet({ onComplete }) {
       "Moves, copies, renames, new folders, and trash steps are validated in Rust. Nothing is applied until you approve the plan.",
     ],
     [
-      "Everything stays on this Mac",
+      "Everything stays on this computer",
       "There are no accounts, no uploads, no telemetry, and no network listeners. Settings and the journal live in the app-data folder.",
     ],
-    [
-      "macOS may ask for folder access",
-      `The first time you open Desktop, Documents, Downloads, or another protected folder, macOS may show a permission prompt. If access is denied, grant it in System Settings → Privacy & Security → Files and Folders; the app will not loop prompts.`,
-    ],
   ];
+  if (platformKey() === "macos") {
+    points.push([
+      "macOS may ask for folder access",
+      "The first time you open Desktop, Documents, Downloads, or another protected folder, macOS may show a permission prompt. If access is denied, grant it in System Settings → Privacy & Security → Files and Folders; the app will not loop prompts.",
+    ]);
+  }
   const list = document.createElement("dl");
   list.className = "first-run__points";
   for (const [title, text] of points) {

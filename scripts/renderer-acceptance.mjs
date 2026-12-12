@@ -155,7 +155,11 @@ function installStub({ fixture, ROOT }) {
     showHidden: false,
     confirmTrash: true,
     animations: true,
-    firstRunComplete: true,
+    // The main passes simulate a returning user; `?firstRun=1` exercises the
+    // clean-profile sheet and its dismissal.
+    firstRunComplete: !new URLSearchParams(window.location.search).has(
+      "firstRun",
+    ),
   };
   let permissionHint = null;
   let planSequence = 0;
@@ -1493,6 +1497,110 @@ async function runPass(deviceScaleFactor) {
         document.getElementById("welcome")?.hidden === false,
     ),
   );
+
+  // M4: a returning profile has no first-run sheet, the native menu action
+  // reaches the Settings sheet, and a menu toggle persists through the bus.
+  check(
+    `${prefix}: returning profile skips the first-run sheet`,
+    await page.evaluate(
+      () =>
+        document.getElementById("sheet-layer")?.hidden === true &&
+        window.foldgraph.state.settings.firstRunComplete === true,
+    ),
+  );
+  check(
+    `${prefix}: the live announcer is visually hidden`,
+    await page.evaluate(() => {
+      const region = document.getElementById("announcer");
+      return (
+        Boolean(region) &&
+        region.classList.contains("sr-only") &&
+        getComputedStyle(region).position === "absolute" &&
+        getComputedStyle(region).width === "1px"
+      );
+    }),
+  );
+  await page.evaluate(() => window.__emit("menu-action", { id: "app.settings" }));
+  await page.waitForFunction(
+    () =>
+      document.getElementById("sheet-layer")?.hidden === false &&
+      document.getElementById("sheet-title")?.textContent === "Settings",
+    undefined,
+    { timeout: 5000 },
+  );
+  const settingsView = await page.evaluate(() => ({
+    title: document.getElementById("sheet-title")?.textContent ?? "",
+    depthOptions: document.querySelectorAll(".settings-select option").length,
+    rows: [...document.querySelectorAll(".settings-row__label")].map(
+      (label) => label.textContent,
+    ),
+  }));
+  check(
+    `${prefix}: native Settings menu opens the sheet with depth 1–5`,
+    settingsView.title === "Settings" &&
+      settingsView.depthOptions === 5 &&
+      settingsView.rows.some((label) => label === "Show files") &&
+      settingsView.rows.some((label) => label === "Confirm before moving to Trash"),
+    settingsView,
+  );
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(
+    () => document.getElementById("sheet-layer")?.hidden === true,
+    undefined,
+    { timeout: 5000 },
+  );
+  const filesBefore = await page.evaluate(
+    () => window.foldgraph.state.settings.showFiles,
+  );
+  await page.evaluate(() => window.__emit("menu-action", { id: "view.showFiles" }));
+  await page.waitForFunction(
+    (before) => window.foldgraph.state.settings.showFiles !== before,
+    filesBefore,
+    { timeout: 5000 },
+  );
+  check(
+    `${prefix}: native menu toggle updates the persisted setting`,
+    await page.evaluate(
+      () =>
+        window.foldgraph.state.settings.showFiles ===
+        window.foldgraph.state.filters.showFiles,
+    ),
+  );
+  await page.evaluate(() => window.__emit("menu-action", { id: "view.showFiles" }));
+
+  // M4 first run: a clean profile shows the sheet exactly once and dismissal
+  // writes firstRunComplete, so the same profile stops showing it.
+  const firstRunPage = await browser.newPage({
+    viewport: { width: 1600, height: 1000 },
+    deviceScaleFactor,
+  });
+  await firstRunPage.addInitScript(installStub, { fixture: FIXTURE, ROOT });
+  await firstRunPage.goto(`http://127.0.0.1:${port}/index.html?firstRun=1`);
+  await firstRunPage.waitForSelector(".first-run", { timeout: 10000 });
+  check(
+    `${prefix}: clean profile shows the first-run sheet`,
+    await firstRunPage.evaluate(
+      () =>
+        document.getElementById("sheet-layer")?.hidden === false &&
+        document.getElementById("sheet-title")?.textContent ===
+          "Welcome to FoldGraph",
+    ),
+  );
+  await firstRunPage.click('#sheet-footer button:has-text("Continue")');
+  await firstRunPage.waitForFunction(
+    () => document.getElementById("sheet-layer")?.hidden === true,
+    undefined,
+    { timeout: 5000 },
+  );
+  await firstRunPage.waitForTimeout(200);
+  const firstRunSettings = await firstRunPage.evaluate(() =>
+    window.__TAURI__.core.invoke("app_settings"),
+  );
+  check(
+    `${prefix}: first-run dismissal persists firstRunComplete`,
+    firstRunSettings.firstRunComplete === true,
+  );
+  await firstRunPage.close();
 
   check(`${prefix}: no console errors`, consoleErrors.length === 0, consoleErrors);
 

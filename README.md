@@ -440,6 +440,10 @@ selection or the pan/zoom transform; a denied folder shows one Grant Access bann
 focus until Grant Access + focus, and then retries; a missing root shows Locate/Close and Close
 returns to the welcome state.
 
+The M4 checks cover a returning profile (no first-run sheet), a clean `?firstRun=1` profile (sheet
+once, dismissal persisted), the native Settings menu action, the visually hidden live region, and a
+menu filter toggle reaching the settings store.
+
 ## Security baseline
 
 - `tauri.conf.json` CSP: `default-src 'self'; img-src 'self' data:; style-src 'self'

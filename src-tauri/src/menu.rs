@@ -292,6 +292,7 @@ impl MenuHandles {
     /// Replace the Go → Recents entries. Roots keep their visible name; the
     /// action payload carries the path so the renderer never invents one.
     pub fn set_recents(&self, recents: &[RootInfo]) -> tauri::Result<()> {
+        self.go_menu.set_enabled(!recents.is_empty())?;
         let mut current = self.recent_items();
         for item in current.drain(..) {
             let _ = self.go_menu.remove(&item);

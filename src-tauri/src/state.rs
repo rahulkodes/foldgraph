@@ -171,6 +171,9 @@ pub struct AppState {
     drops: Mutex<DropStore>,
     journal: Mutex<Journal>,
     settings: Mutex<SettingsStore>,
+    /// Serializes settings apply+snapshot+write so two rapid updates cannot
+    /// persist in the opposite order; reads still use only `settings`.
+    settings_io: Mutex<()>,
     stops: Mutex<HashSet<String>>,
     watches: Mutex<WatchManager>,
 }
@@ -189,6 +192,7 @@ impl AppState {
             drops: Mutex::new(DropStore::default()),
             journal: Mutex::new(Journal::new(&app_data_dir)),
             settings: Mutex::new(settings),
+            settings_io: Mutex::new(()),
             stops: Mutex::new(HashSet::new()),
             app_data_dir,
             watches: Mutex::new(WatchManager::new()),
@@ -686,6 +690,7 @@ impl AppState {
         enabled: bool,
     ) -> Result<RootSettings, String> {
         let root_path = self.root_path(root_id)?;
+        let _io = self.settings_io();
 
         // Mutate under the lock, then persist outside it: a settings write is
         // filesystem I/O and must never block another command.
@@ -723,6 +728,7 @@ impl AppState {
     /// and roll memory back if the file cannot be written, so the file stays
     /// the single source of truth after a restart.
     pub fn update_settings(&self, patch: SettingsPatch) -> Result<AppSettings, String> {
+        let _io = self.settings_io();
         let (previous, next, write) = {
             let mut settings = self.settings();
             let previous = settings.data().clone();
@@ -833,6 +839,12 @@ impl AppState {
 
     fn settings(&self) -> MutexGuard<'_, SettingsStore> {
         self.settings
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn settings_io(&self) -> MutexGuard<'_, ()> {
+        self.settings_io
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
