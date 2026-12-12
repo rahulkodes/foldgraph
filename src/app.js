@@ -31,9 +31,25 @@ let runtimeAvailable = false;
 let historyState = { canUndo: false, canRedo: false };
 let menuSyncTimer = 0;
 let firstRunShown = false;
+let watchSignature = "";
+let focusTimer = 0;
+let lastFocusRescan = 0;
+let grantPending = false;
 
 /** Cross-source de-dupe for a shortcut fired by both the native menu and the webview. */
 const shortcutEvents = new Map();
+
+/** Per-directory in-flight refresh plus a one-deep dirty queue. */
+const listingInflight = new Map();
+const listingDirty = new Set();
+
+/** TCC hint shown for this root, cached to keep focus rescans quiet. */
+let permissionHintCache = null;
+const permissionNotices = new Set();
+const permissionDismissed = new Set();
+
+const FOCUS_RESCAN_THROTTLE = 800;
+const FOCUS_RESCAN_DELAY = 150;
 
 function invoke(command, args = {}) {
   const call = window.__TAURI__?.core?.invoke;
@@ -68,6 +84,7 @@ async function boot() {
   renderChrome();
   renderWelcomeState();
   void listenExternalDrag();
+  void listenFsChanges();
   void listenMenuActions();
 
   try {
@@ -179,6 +196,38 @@ async function listenExternalDrag() {
   }
 }
 
+/**
+ * Rust emits one coalesced `fs-changed` per changed directory. Re-list only
+ * that directory; a root removal routes into the Locate/Close banner through
+ * the normal root-failure path.
+ */
+async function listenFsChanges() {
+  const listen = window.__TAURI__?.event?.listen;
+  if (typeof listen !== "function") return;
+  try {
+    await listen("fs-changed", (event) => {
+      handleFsChanged(event?.payload);
+    });
+  } catch {
+    // Without the event API the focus rescan is still available.
+  }
+}
+
+function handleFsChanged(payload) {
+  if (!payload || !state.root || payload.rootId !== state.root.rootId) return;
+  const dir = payload.dir;
+  if (!dir) return;
+  if (dir !== state.root.path && !store.isExpanded(dir)) return;
+  if (state.blocked.has(dir)) return;
+  void refreshDirectory(dir, { force: true }).then((changed) => {
+    if (changed && state.root && state.root.rootId === payload.rootId) {
+      renderStructure();
+      refreshSearchStatus();
+      if (state.selected) void loadDetails(state.selected);
+    }
+  });
+}
+
 /* ------------------------------------------------------------- rendering */
 
 /** Rebuild the graph DOM (structure, filters, folded branches changed). */
@@ -203,6 +252,7 @@ function renderStructure(options = {}) {
   });
   if (options.fit) graph.fit();
   renderChrome();
+  syncWatches();
 }
 
 /** Update chrome around the graph without touching graph structure. */
@@ -952,7 +1002,7 @@ async function refreshAfter({ moves = [], remove = [] } = {}) {
     (dir) => dir !== state.root.path,
   );
   await mapLimit(expanded, 8, async (dir) => {
-    const loaded = await loadListing(dir);
+    const loaded = (await loadListing(dir)).ok;
     if (!loaded && !state.nodes.has(dir)) {
       store.setExpanded(dir, false);
       store.setLoading(dir, false);
@@ -975,31 +1025,173 @@ async function refreshRecents() {
 }
 
 /**
- * Load one directory if it is not already loaded.
+ * Load one directory. `patch` refreshes an already-loaded listing in place;
+ * `force` bypasses the loaded cache. Returns success and whether the visible
+ * graph changed.
+ *
  * @param {string} dir
- * @returns {Promise<boolean>} success
+ * @param {{ force?: boolean, patch?: boolean }} [options]
+ * @returns {Promise<{ ok: boolean, changed: boolean }>}
  */
-async function loadListing(dir) {
+async function loadListing(dir, { force = false, patch = false } = {}) {
   const id = rootId();
-  if (!id) return false;
+  if (!id) return { ok: false, changed: false };
   const existing = state.listings.get(dir);
-  if (existing?.loaded) return true;
+  if (existing?.loaded && !force) return { ok: true, changed: false };
 
-  store.setLoading(dir, true);
+  if (!patch) store.setLoading(dir, true);
   try {
     const listing = await invoke("list_children", { rootId: id, dir });
-    if (!state.root || state.root.rootId !== id) return false;
-    store.setListing(dir, listing);
-    if (dir === state.root.path) state.banner = null;
-    return true;
+    if (!state.root || state.root.rootId !== id) return { ok: false, changed: false };
+    let changed = true;
+    if (patch && state.listings.has(dir)) {
+      changed = store.applyListing(dir, listing).changed;
+    } else {
+      store.setListing(dir, listing);
+    }
+    if (dir === state.root.path && state.banner?.kind === "missing") {
+      state.banner = null;
+    }
+    return { ok: true, changed };
   } catch (error) {
-    if (!state.root || state.root.rootId !== id) return false;
+    if (!state.root || state.root.rootId !== id) return { ok: false, changed: false };
     store.setListingError(dir, String(error));
     if (dir === state.root.path) {
       handleRootError(error);
+    } else {
+      handleDirectoryError(dir, error);
     }
-    return false;
+    return { ok: false, changed: false };
   }
+}
+
+/**
+ * Refresh one directory, coalescing per-directory requests. A change that
+ * arrives while a listing is in flight marks the directory dirty and triggers
+ * exactly one follow-up list.
+ *
+ * @param {string} dir
+ * @param {{ force?: boolean }} [options]
+ * @returns {Promise<boolean>} whether the visible graph changed
+ */
+async function refreshDirectory(dir, { force = true } = {}) {
+  const pending = listingInflight.get(dir);
+  if (pending) {
+    if (force) listingDirty.add(dir);
+    const outcome = await pending;
+    return Boolean(outcome?.changed || !outcome?.ok);
+  }
+
+  const task = loadListing(dir, {
+    force,
+    patch: Boolean(state.listings.get(dir)?.loaded),
+  });
+  listingInflight.set(dir, task);
+
+  let outcome = { ok: false, changed: false };
+  try {
+    outcome = await task;
+  } finally {
+    listingInflight.delete(dir);
+  }
+
+  if (listingDirty.delete(dir) && state.root) {
+    const again = await refreshDirectory(dir, { force: true });
+    outcome.changed = again || outcome.changed;
+  }
+  // A failed listing still changed what the group should show (its note).
+  return outcome.changed || !outcome.ok;
+}
+
+/**
+ * Re-list the root and every expanded, unblocked directory after a focus or
+ * visibility fallback. Patches in place: pan, zoom, and selection survive and
+ * `reloadAfter` is never called.
+ */
+async function rescanExpanded() {
+  if (!state.root || document.hidden) return;
+  if (state.banner?.kind === "missing") return;
+  if (busy || ops?.isBusy()) return;
+  const id = state.root.rootId;
+  const dirs = [state.root.path];
+  for (const dir of [...state.expanded].sort()) {
+    if (dir !== state.root.path && !state.blocked.has(dir)) dirs.push(dir);
+  }
+
+  let changed = false;
+  await mapLimit(dirs, 6, async (dir) => {
+    if (!state.root || state.root.rootId !== id) return;
+    if (state.blocked.has(dir)) return;
+    const updated = await refreshDirectory(dir, { force: true });
+    changed = updated || changed;
+  });
+
+  if (!state.root || state.root.rootId !== id) return;
+  if (!store.state.blocked.has(state.root.path)) {
+    state.status = state.banner ? "Folder unavailable" : "Ready";
+  }
+  if (changed) {
+    renderStructure();
+    refreshSearchStatus();
+  }
+  if (state.selected) void loadDetails(state.selected);
+  renderChrome();
+}
+
+/** Watch exactly the root plus expanded directories that are not blocked. */
+function watchedDirs() {
+  if (!state.root) return [];
+  const dirs = [state.root.path];
+  for (const dir of [...state.expanded].sort()) {
+    if (dir !== state.root.path && !state.blocked.has(dir)) dirs.push(dir);
+  }
+  return dirs;
+}
+
+/**
+ * Tell Rust the new watch set only when the root + expanded signature changed.
+ * A failed update clears the signature so the next structural change retries.
+ */
+function syncWatches(force = false) {
+  if (!state.root || !runtimeAvailable) return;
+  const id = state.root.rootId;
+  const dirs = watchedDirs();
+  const signature = `${id}\n${dirs.join("\n")}`;
+  if (!force && signature === watchSignature) return;
+  watchSignature = signature;
+  invoke("watch_dirs", { rootId: id, dirs }).catch(() => {
+    if (watchSignature === signature) watchSignature = "";
+  });
+}
+
+/** Throttled focus/visibility fallback; coalesces bursts of window events. */
+function scheduleFocusRescan() {
+  if (!state.root || document.hidden) return;
+  const now = Date.now();
+  if (now - lastFocusRescan < FOCUS_RESCAN_THROTTLE) return;
+  lastFocusRescan = now;
+  clearTimeout(focusTimer);
+  focusTimer = setTimeout(() => {
+    focusTimer = 0;
+    void rescanExpanded();
+  }, FOCUS_RESCAN_DELAY);
+}
+
+function onWindowFocus() {
+  if (!state.root) return;
+  if (grantPending) {
+    // Grant Access + a real focus is the only automatic retry path.
+    grantPending = false;
+    state.blocked = new Set();
+    permissionNotices.clear();
+    permissionHintCache = null;
+    lastFocusRescan = 0;
+    clearTimeout(focusTimer);
+    focusTimer = 0;
+    void rescanExpanded();
+    return;
+  }
+  scheduleFocusRescan();
 }
 
 /**
@@ -1016,6 +1208,14 @@ async function activateRoot(root) {
   busy = true;
   ui.setBusy(true);
   state.status = "Loading folder…";
+  watchSignature = "";
+  permissionHintCache = null;
+  permissionNotices.clear();
+  permissionDismissed.clear();
+  grantPending = false;
+  lastFocusRescan = 0;
+  clearTimeout(focusTimer);
+  focusTimer = 0;
   store.setRoot(root);
   store.setLoading(root.path, true);
   ops?.resetHistory();
@@ -1026,7 +1226,7 @@ async function activateRoot(root) {
   ui.setView("graph");
   renderStructure();
 
-  const loaded = await loadListing(root.path);
+  const loaded = (await loadListing(root.path)).ok;
   if (!state.root || state.root.rootId !== root.rootId) {
     busy = false;
     ui.setBusy(false);
@@ -1129,6 +1329,13 @@ async function closeCurrentRoot() {
   drag?.cancel();
   ui.hideContextMenu();
   graph?.setPlanHighlight(null);
+  watchSignature = "";
+  permissionHintCache = null;
+  permissionNotices.clear();
+  permissionDismissed.clear();
+  grantPending = false;
+  clearTimeout(focusTimer);
+  focusTimer = 0;
   state.status = "Ready";
   ui.setSearchStatus("");
   const input = document.getElementById("search-input");
@@ -1210,9 +1417,11 @@ async function toggleExpand(path, expanded) {
 }
 
 async function retryDirectory(path) {
+  // An explicit retry is allowed even for a blocked (permission) directory.
+  state.blocked.delete(path);
   store.setLoading(path, true);
   renderStructure();
-  await loadListing(path);
+  await loadListing(path, { force: true });
   state.status = state.banner ? "Folder unavailable" : "Ready";
   renderStructure();
   if (state.selected) loadDetails(state.selected);
@@ -1368,14 +1577,17 @@ function cycleTheme() {
   applyTheme(THEME_ORDER[(index + 1) % THEME_ORDER.length]);
 }
 
-/* ---------------------------------------------------------------- errors */
+/* --------------------------------------------------------------- errors */
 
 function handleRootError(error) {
   const friendly = format.friendlyError(error);
   if (!state.root) return;
   if (friendly.kind === "permission") {
-    ui.showToast(friendly.message, null, "error");
     ui.announce(friendly.message, { assertive: true });
+    state.blocked.add(state.root.path);
+    syncWatches();
+    state.status = "Folder unavailable";
+    void offerPermissionHint(state.root.path, friendly.message);
     return;
   }
   if (
@@ -1399,6 +1611,93 @@ function handleRootError(error) {
   }
   ui.showToast(friendly.message, null, "error");
   ui.announce(friendly.message, { assertive: true });
+}
+
+/** A non-root directory failed; pause automatic rescans and offer TCC help. */
+function handleDirectoryError(dir, error) {
+  const friendly = format.friendlyError(error);
+  if (friendly.kind !== "permission" || !state.root) return;
+  state.blocked.add(dir);
+  syncWatches();
+  void offerPermissionHint(dir, friendly.message);
+}
+
+async function requestPermissionHint() {
+  const id = rootId();
+  if (!id) return null;
+  if (permissionHintCache && permissionHintCache.rootId === id) {
+    return permissionHintCache.hint;
+  }
+  try {
+    const hint = await invoke("permission_hint", { rootId: id });
+    permissionHintCache = { rootId: id, hint: hint ?? null };
+    return hint ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Show the macOS Files-and-Folders hint once per area. Non-TCC permission
+ * failures keep the existing toast.
+ */
+async function offerPermissionHint(dir, fallbackMessage) {
+  const hint = await requestPermissionHint();
+  if (!hint) {
+    ui.showToast(fallbackMessage, null, "error");
+    return;
+  }
+  if (permissionDismissed.has(hint.area) || permissionNotices.has(hint.area)) {
+    return;
+  }
+  permissionNotices.add(hint.area);
+  state.banner = {
+    kind: "permission",
+    area: hint.area,
+    message: hint.message,
+    actions: [
+      {
+        label: "Grant Access",
+        primary: true,
+        onClick: () => grantAccess(hint),
+      },
+      { label: "Dismiss", onClick: () => dismissPermission(hint) },
+    ],
+  };
+  state.status = "Folder unavailable";
+  renderChrome();
+}
+
+async function grantAccess(hint) {
+  try {
+    await invoke("open_privacy_settings");
+  } catch (error) {
+    toastError(error);
+    return;
+  }
+  grantPending = true;
+  state.banner = {
+    kind: "permission",
+    area: hint.area,
+    message:
+      "Grant FoldGraph access in System Settings, then click back into this window. FoldGraph retries once.",
+    actions: [
+      {
+        label: "Dismiss",
+        onClick: () => {
+          state.banner = null;
+          renderChrome();
+        },
+      },
+    ],
+  };
+  renderChrome();
+}
+
+function dismissPermission(hint) {
+  if (hint?.area) permissionDismissed.add(hint.area);
+  state.banner = null;
+  renderChrome();
 }
 
 function toastError(error) {
@@ -1496,6 +1795,10 @@ function wireEvents() {
     ?.addEventListener("click", () => openJournal());
 
   window.addEventListener("keydown", onKeyDown);
+  window.addEventListener("focus", onWindowFocus);
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) onWindowFocus();
+  });
   window.addEventListener("unhandledrejection", (event) => {
     event.preventDefault();
     toastError(event.reason);
