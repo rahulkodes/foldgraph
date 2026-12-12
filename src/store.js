@@ -768,22 +768,29 @@ export function loadedStats() {
 }
 
 /**
- * The visible tree in reading order: each group header, its rows, and the
- * expanded child group that follows its anchor row. Arrow-key navigation and
- * the roving tab stop both consume this plain array.
+ * The visible tree in reading order: each row followed by the expanded child
+ * group anchored on it. The root group header is included because it has no
+ * row of its own; other group headers duplicate a folder row, so leaving them
+ * out keeps one arrow-key stop per item. Arrow-key navigation and the roving
+ * tab stop both consume this plain array.
  * @returns {{ path: string, kind: "group" | "folder" | "file", depth: number, expanded: boolean }[]}
  */
 export function visibleOrder() {
-  const byPath = new Map();
+  const order = [];
+  const tree = buildTree();
+  if (!tree) return order;
+  const rootPath = state.root?.path ?? null;
   const visit = (group) => {
     const children = new Map();
     for (const child of group.children) children.set(child.path, child);
-    order.push({
-      path: group.path,
-      kind: "group",
-      depth: group.depth,
-      expanded: !group.folded,
-    });
+    if (group.path === rootPath) {
+      order.push({
+        path: group.path,
+        kind: "group",
+        depth: group.depth,
+        expanded: !group.folded,
+      });
+    }
     if (group.folded) return;
     for (const row of group.rows) {
       order.push({

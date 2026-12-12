@@ -349,30 +349,43 @@ function applySettings({ rerender = false } = {}) {
 }
 
 /**
- * Apply a preference change optimistically and persist it. A failed write
- * rolls the store back to the previous value, so the UI never claims a setting
- * that will be gone after a restart.
+ * Apply a preference change optimistically and persist it. Writes are
+ * serialized so two quick toggles cannot land out of order, and only the
+ * newest response is applied; a failed newest write rolls back just its own
+ * keys so an earlier successful write is never undone.
  */
+let settingsWriteChain = Promise.resolve();
+let settingsWriteSeq = 0;
+
 async function updateAppSettings(patch, { rerender = false } = {}) {
+  const seq = ++settingsWriteSeq;
   const previous = { ...state.settings };
   store.setSettings({ ...state.settings, ...patch });
   applySettings({ rerender });
   renderChrome();
 
   if (!runtimeAvailable) return true;
+  const write = settingsWriteChain.then(() =>
+    invoke("update_settings", { patch }),
+  );
+  settingsWriteChain = write.catch(() => {});
   try {
-    const saved = await invoke("update_settings", { patch });
-    if (saved) {
+    const saved = await write;
+    if (saved && seq === settingsWriteSeq) {
       store.setSettings(saved);
       applySettings({ rerender });
       renderChrome();
     }
     return true;
   } catch (error) {
-    store.setSettings(previous);
-    applySettings({ rerender });
-    renderChrome();
-    toastError(error);
+    if (seq === settingsWriteSeq) {
+      const rollback = { ...state.settings };
+      for (const key of Object.keys(patch)) rollback[key] = previous[key];
+      store.setSettings(rollback);
+      applySettings({ rerender });
+      renderChrome();
+      toastError(error);
+    }
     return false;
   }
 }
@@ -682,6 +695,21 @@ function collapseTreeItem() {
   if (parent) selectPath(parent, { focus: true, announce: true });
 }
 
+/**
+ * The first entry after `index` that sits deeper than `item`: a folder row is
+ * followed by its child group header at the same depth, then its rows one
+ * level deeper, so depth is the reliable signal, not array adjacency.
+ * @param {{ depth: number }[]} order
+ * @param {number} index
+ * @param {{ depth: number }} item
+ */
+function firstDeeperEntry(order, index, item) {
+  for (let cursor = index + 1; cursor < order.length; cursor += 1) {
+    if (order[cursor].depth > item.depth) return order[cursor];
+  }
+  return null;
+}
+
 function expandTreeItem() {
   const order = store.visibleOrder();
   const path = activeTreePath();
@@ -697,19 +725,15 @@ function expandTreeItem() {
       graph?.focusItem(item.path);
       return;
     }
-    const child = order[index + 1];
-    if (child && child.depth === item.depth + 1) {
-      selectPath(child.path, { focus: true, announce: true });
-    }
+    const child = firstDeeperEntry(order, index, item);
+    if (child) selectPath(child.path, { focus: true, announce: true });
     return;
   }
 
   if (item.kind !== "folder") return;
   if (item.expanded) {
-    const child = order[index + 1];
-    if (child && child.depth === item.depth + 1) {
-      selectPath(child.path, { focus: true, announce: true });
-    }
+    const child = firstDeeperEntry(order, index, item);
+    if (child) selectPath(child.path, { focus: true, announce: true });
     return;
   }
   const node = store.nodeFor(item.path);
@@ -1821,8 +1845,7 @@ function onKeyDown(event) {
   const typing = isTypingTarget(target);
   const onControl =
     target instanceof HTMLElement &&
-    Boolean(target.closest("button, a, input, select, textarea")) &&
-    !target.closest(".file-row, .dir-group__header");
+    Boolean(target.closest("button, a, input, select, textarea"));
   const key = event.key.toLowerCase();
 
   if (event.key === "Escape") {

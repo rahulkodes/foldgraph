@@ -501,24 +501,14 @@ export function createGraphView(options) {
     icon.width = 14;
     icon.height = 14;
     requestIcon(group.path, icon, true);
-    if (editing?.kind === "rename" && editing.path === group.path) {
-      title.append(
-        icon,
-        buildEditor({
-          kind: "rename",
-          value: editing.value ?? group.node.name,
-          error: editing.error,
-          onCommit: (value) => onRenameCommit?.(group.path, value),
-          onCancel: () => onRenameCancel?.(),
-        }),
-      );
-    } else {
-      const name = document.createElement("span");
-      name.className = "dir-group__name";
-      name.textContent = group.node.name;
-      name.title = group.path;
-      title.append(icon, name);
-    }
+    // Rename is edited on the folder's row (see buildRowElement); a group
+    // header editor here would put a second input on the same path and the
+    // pair would cancel each other through their blur handlers.
+    const name = document.createElement("span");
+    name.className = "dir-group__name";
+    name.textContent = group.node.name;
+    name.title = group.path;
+    title.append(icon, name);
 
     const meta = document.createElement("div");
     meta.className = "dir-group__meta";
