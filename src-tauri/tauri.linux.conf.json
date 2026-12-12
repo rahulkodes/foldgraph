@@ -1,0 +1,19 @@
+{
+  "bundle": {
+    "targets": ["appimage", "deb"],
+    "linux": {
+      "appimage": {
+        "bundleMediaFramework": false
+      },
+      "deb": {
+        "depends": [
+          "libwebkit2gtk-4.1-0",
+          "libgtk-3-0 | libgtk-3-0t64",
+          "libglib2.0-bin"
+        ],
+        "section": "utils",
+        "priority": "optional"
+      }
+    }
+  }
+}

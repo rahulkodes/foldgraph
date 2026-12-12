@@ -1,16 +1,24 @@
 # FoldGraph
 
-> **Rewrite in progress.** The app moved from Electron/React to **Tauri 2 + Rust + vanilla
-> JavaScript**. The source of truth is `docs/design/PROMPT.md`; the decision is recorded in
-> `docs/decisions/0002-tauri-rewrite.md`. The Electron implementation is preserved at the
-> `electron-final` tag and is no longer the delivery target.
-
 A cross-platform desktop app that turns a folder into an interactive directory graph. Open a
-folder, see its hierarchy as foldable directory branches, and inspect files and folders without
-changing anything.
+folder, see its hierarchy as foldable directory branches, and reorganize files directly from the
+graph — drag to move or copy, rename, create folders, and undo.
+
+Built on **Tauri 2 + Rust + vanilla JavaScript** at version **0.1.0**. The source of truth is
+`docs/design/PROMPT.md`; the decision is recorded in `docs/decisions/0002-tauri-rewrite.md`.
+The retired Electron/React implementation is preserved at the `electron-final` tag and is no
+longer the delivery target.
 
 Working titles in source material: the original brief calls the app **Branch**; the UI mock is
 labelled **NodeFinder**. This repository calls it **FoldGraph** (the workspace project name).
+
+## Screenshots
+
+The packaged macOS build opening a synthetic fixture (no personal paths or real user files):
+
+![FoldGraph first-run sheet](docs/screenshots/first-run.png)
+
+![FoldGraph showing a folder as a directory graph](docs/screenshots/graph.png)
 
 ## Status
 
@@ -114,6 +122,26 @@ documentation:
   and the macOS folder-permission prompt. The FoldGraph mark replaces the Tauri scaffold icon set;
   macOS uses the overlay titlebar with a traffic-light inset while Windows/Linux keep native frames.
 
+**M4 packaging and release readiness — delivered (T9).** Installers, release metadata, and the
+packaging runbook:
+
+- `APPLE_SIGNING_IDENTITY="-" cargo tauri build` produces an ad-hoc-signed `FoldGraph.app` and
+  `.dmg` on macOS (hardened runtime, macOS 14.0 minimum, DMG layout). A plain `cargo tauri build`
+  leaves the bundle unsigned; see [Build and package](#build-and-package). No signing identity or
+  notarization credentials are committed; the Developer ID path is documented in
+  `docs/packaging.md`.
+- Platform bundle files: macOS `app` + `dmg` (`tauri.macos.conf.json`), Windows NSIS with per-user
+  install and the WebView2 download bootstrapper (`tauri.windows.conf.json`), Linux AppImage +
+  `.deb` with the WebKitGTK/GTK/`gio` dependencies (`tauri.linux.conf.json`).
+- Release metadata: version `0.1.0`, identifier `com.foldgraph.app`, publisher, copyright,
+  `Productivity` category, proprietary `LICENSE`, and `README.md` + `LICENSE` copied into the
+  bundle resources.
+- `src-tauri/Info.plist` adds the five macOS Files-and-Folders usage strings (Desktop, Documents,
+  Downloads, removable volumes, network volumes).
+- README now covers architecture, the command contract, dev/build/package commands, the agent
+  seam, release metadata, screenshots, and the three-platform QA checklist. Windows and Linux
+  packaging are configured but **unverified**: there is no Windows or Linux build host here.
+
 **M2 reactivity and resilience — delivered (T6).** The watcher/focus fallback and the
 error/permission surfaces:
 
@@ -154,29 +182,99 @@ filesystem API.
 - `capabilities/default.json` grants only `core:default`; there is no `fs`, `shell`, or `http`
   plugin and no remote content.
 
+## Architecture
+
+FoldGraph is four layers, with a single command boundary between the UI and the filesystem:
+
+1. **Renderer (`src/`)** — static HTML/CSS/ES modules served as-is. It holds state in
+   `store.js`, computes the layout in `graph.js`, and calls only named Tauri commands through
+   `window.__TAURI__.core.invoke`. It receives no path or filesystem API and does no I/O.
+2. **Command surface (`src-tauri/src/commands.rs`)** — one `#[tauri::command]` per operation,
+   thin wrappers that validate arguments and delegate to the managed `AppState`
+   (`src-tauri/src/state.rs`).
+3. **Core (`src-tauri/src/core/`)** — testable filesystem logic with no `tauri` imports: scanning,
+   root registry, path containment, name validation, plan/apply/undo, cross-volume transfer,
+   journal, settings, window state, icons, watchers, and permission hints. The integration tests
+   in `src-tauri/tests/` exercise this layer directly.
+4. **Native shell (`main.rs`, `menu.rs`, Tauri)** — window creation and restoration, native menus,
+   OS drag-and-drop, app-data paths, and the platform bundle.
+
+Data flows one way through the command bus: a folder is opened into the root registry, the
+renderer lists one directory at a time (`list_children`) or requests a depth-capped `snapshot`,
+and every mutation goes `plan_ops` / `plan_import` → `apply_plan` → `undo`. Plans carry a
+five-minute TTL and are revalidated at apply time; every applied batch writes a JSONL journal
+entry and returns an undo token. Rust emits `icon-ready`, `fs-changed`, `op-progress`, and
+`scan-error` events back to the renderer. The watcher re-lists only changed directories (250 ms
+debounce), with window focus as a fallback.
+
+## Agent adapter
+
+The agent seam is already the app's only mutation path: `snapshot`, `plan_ops`, `plan_import`,
+`apply_plan`, `undo`, and `journal_tail`. A future local process or MCP host would call the same
+Tauri command bus the UI calls — there is no second code path, no HTTP listener, and no network
+surface in v1. `apply_plan` takes `approval: "user" | "automation"`; `"automation"` is refused
+unless the user enabled automation for that root (default off, persisted in
+`app_settings`/`settings.json`). [`docs/agent-adapter.md`](docs/agent-adapter.md) defines the exact
+JSON shapes, plan lifecycle, approval rules, and security boundary.
+
 ## Run locally
 
-Prerequisites: a Rust toolchain and the Tauri CLI 2 (`cargo tauri --version`). There is no Node
-install step.
+Prerequisites: a Rust toolchain and the Tauri CLI 2 (`cargo tauri --version`; install with
+`cargo install tauri-cli --version "^2"`). There is no Node install step.
 
 ```bash
 cd src-tauri
 cargo tauri dev      # compile and open the FoldGraph window
-cargo tauri build    # produce a release bundle for the current platform
 ```
 
 The first `cargo tauri dev` compiles the Tauri dependency tree and can take several minutes.
 Stopping it with Ctrl+C closes the app.
 
+## Build and package
+
+The build command differs on macOS: Tauri only signs the bundle when you pass an identity, so the
+ad-hoc `-` identity is required for a runnable, verifiable local build. Tauri merges the platform
+bundle file next to `tauri.conf.json`:
+
+```bash
+cd src-tauri
+APPLE_SIGNING_IDENTITY="-" cargo tauri build   # macOS: ad-hoc, hardened runtime
+cargo tauri build                              # Windows and Linux
+```
+
+Without `APPLE_SIGNING_IDENTITY`, Tauri leaves the `.app` unsigned: only the executable keeps the
+compiler's linker signature, the code identifier falls back to `foldgraph` instead of
+`com.foldgraph.app`, the hardened-runtime flag is absent, and `codesign --verify --deep --strict`
+fails. `-` is an ad-hoc signature; substitute a Developer ID identity when one is available.
+
+Artifacts land under `src-tauri/target/release/bundle/`:
+
+| Platform | Targets | Artifact | Status |
+| --- | --- | --- | --- |
+| macOS 14+ | `app`, `dmg` | `macos/FoldGraph.app`, `dmg/FoldGraph_0.1.0_aarch64.dmg` | Built and launched here (ad-hoc signed) |
+| Windows 10/11 | `nsis` | `nsis/FoldGraph_0.1.0_x64-setup.exe` | Config only; not built (no Windows host) |
+| Linux (Ubuntu 24.04) | `appimage`, `deb` | `appimage/FoldGraph_0.1.0_amd64.AppImage`, `deb/FoldGraph_0.1.0_amd64.deb` | Config only; not built (no Linux host) |
+
+The local macOS build is ad-hoc signed and **not notarized**, so Gatekeeper rejects it on other
+Macs. A Developer ID build needs an Apple Developer certificate and notarization credentials the
+owner must supply. The exact `APPLE_SIGNING_IDENTITY`, `APPLE_ID` / API-key, `notarytool`, stapling,
+Windows NSIS/WebView2, and Linux `gio`/FUSE commands are in [`docs/packaging.md`](docs/packaging.md).
+No certificates, credentials, or signing environment variables are committed.
+
+Tauri warns that the bundle identifier `com.foldgraph.app` ends in `.app` and is therefore not
+recommended; the identifier is a release requirement here and is kept intentionally.
+
 ## Verify
 
-Run from `src-tauri/` (the Cargo project root):
+Run from `src-tauri/` (the Cargo project root). These are the CI-ready commands; there is no npm
+step:
 
 ```bash
 cd src-tauri
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
+APPLE_SIGNING_IDENTITY="-" cargo tauri build   # macOS; omit the variable on Windows/Linux
 ```
 
 Run the pure layout regression test from the repository root:
@@ -185,7 +283,8 @@ Run the pure layout regression test from the repository root:
 node --test scripts/layout-test.mjs
 ```
 
-Tests create temporary trees only; they never touch real user folders.
+Tests create temporary trees only; they never touch real user folders. The renderer has no
+separate lint/build step because it is plain ES modules served as-is.
 
 ## Command surface
 
@@ -255,6 +354,20 @@ Snapshots read each directory once: a folder's `childCount` is derived from the 
 collected, and a folder at the snapshot depth limit reports an unknown count (`null`) instead of
 triggering a second listing.
 
+## Release metadata
+
+- Version `0.1.0`, kept in sync between `src-tauri/tauri.conf.json` and `src-tauri/Cargo.toml`.
+- Bundle identifier `com.foldgraph.app`; product name `FoldGraph`; publisher `FoldGraph`;
+  category `Productivity`; copyright and proprietary license metadata in `tauri.conf.json`.
+- Icon set in `src-tauri/icons/` (`icon.icns`, `icon.ico`, `32x32`, `64x64`, `128x128`,
+  `128x128@2x` (256 px), and `icon.png` (512 px), plus the Windows Store logo sizes), generated
+  from `src-tauri/app-icon.svg`.
+- The proprietary [`LICENSE`](LICENSE) and this `README.md` are copied into the bundle resources;
+  `LICENSE` is also the bundle license file. No secrets, certificates, or credentials are bundled.
+- Platform targets and installer options live in `tauri.macos.conf.json`,
+  `tauri.windows.conf.json`, and `tauri.linux.conf.json`; `src-tauri/Info.plist` adds the macOS
+  Files-and-Folders usage strings.
+
 ## Layout
 
 ```
@@ -302,7 +415,13 @@ src-tauri/
 docs/                     product brief, decision records, design mocks, adapter guide
 ```
 
-## Manual QA (macOS)
+## Manual QA
+
+The development checklist records what was exercised on macOS during M1–M4. The packaged-app
+checklist covers all three platforms; Windows and Linux are explicitly unverified because there
+is no Windows or Linux host for this machine.
+
+### Development QA (macOS)
 
 Use a temporary folder with nested folders, a few files, `.hidden/`, `Sample.app`,
 `Link -> .`, `loop -> .`, an unreadable folder, and a 1,000-file tree.
@@ -453,6 +572,54 @@ nested folders and `eznity.ai` with fourteen), plus files at every level.
 5. Change initial depth, focus depth, and load batch size in Settings, restart, and confirm all
    three persist. A legacy `settings.json` with explicit `defaultDepth: 2` and
    `showFiles: false` keeps those values.
+
+### Packaged-app QA (T9)
+
+Run on the build machine (macOS 27.2.1, Apple silicon, no Developer ID identity). The app was
+installed from the built DMG into a throwaway `~/Applications` folder and given a clean app-data
+profile; the fixture lived under `/Users/Shared/FoldGraph Demo` and contained only synthetic
+files. This is the same packaged artifact described in `docs/packaging.md`.
+
+**macOS (run here)**
+
+| Check | Result |
+| --- | --- |
+| `APPLE_SIGNING_IDENTITY="-" cargo tauri build` produced `.app` + `.dmg` | Pass |
+| `hdiutil verify` on the DMG | Pass (checksum valid) |
+| App launches from the DMG install and stays alive | Pass |
+| Clean profile shows the welcome state and first-run sheet | Pass (sheet displayed) |
+| Continue dismisses the first-run sheet and persists `firstRunComplete: true` | **Not re-run** — `osascript` has no assistive access (`-1719`) and the session screen was locked (`CGSSessionScreenIsLocked`), so no button click could be delivered. The renderer harness covers the dismissal plus persistence path. |
+| Seeded fixture opens on launch and renders the graph with real icons, columns, filters, files visible by default, and the RKS-46 load HUD (`Loaded 10 levels`, 32 items / 17 folders) | Pass |
+| `codesign -dv` reports ad-hoc + hardened runtime; `spctl --assess` rejects the ad-hoc app (expected for an unnotarized build) | Pass (ad-hoc only) |
+| `Info.plist` has `com.foldgraph.app`, `0.1.0`, `LSMinimumSystemVersion 14.0`, and all five usage strings | Pass |
+| `Contents/Resources` contains `README.md` and `LICENSE` | Pass |
+| Drag a file into a folder and undo with `Cmd+Z` in the packaged GUI | **Not run** — `osascript` is not allowed assistive access (`-1719`); synthetic `CGEvent` clicks were ignored while the screen was locked. The move/apply/undo path is covered by `cargo test` (`apply_test`, `undo_test`, `ops_flow_test`) and the renderer harness; the 60-second manual drag check remains for a human. |
+| Launch restores the seeded root and window rectangle | Pass — the seeded root reopened and a seeded 2600×1600 physical rectangle restored as a 1300×800 window at (300, 200). Save-on-quit was not re-exercised in this pass. |
+| No secrets, certificates, or credentials in the tree | Pass (`git grep` + `git status`) |
+
+**Windows (NOT RUN — no Windows host)**
+
+1. Install Visual Studio Build Tools (C++), Rust MSVC, and Tauri CLI; run
+   `cd src-tauri && cargo tauri build`.
+2. Run `target\release\bundle\nsis\FoldGraph_0.1.0_x64-setup.exe`; confirm per-user install (no
+   elevation), Start-menu shortcut, uninstall entry, and the WebView2 bootstrapper path on a
+   machine without WebView2.
+3. Launch, open the synthetic fixture, exercise the graph, drag + `Ctrl+Z`, Move to Trash
+   (Recycle Bin), rename, and the watcher.
+4. Optional: Authenticode-sign the installer and verify SmartScreen behavior.
+5. Confirm the app icon, version `0.1.0`, and bundled README/LICENSE.
+
+**Linux (NOT RUN — no Linux host/desktop)**
+
+1. Install the WebKitGTK/GTK build prerequisites from `docs/packaging.md`; run
+   `cd src-tauri && cargo tauri build`.
+2. Install the `.deb` with `sudo apt install ./FoldGraph_0.1.0_amd64.deb`; launch from the app
+   grid and repeat the graph/move/undo flow.
+3. Run the AppImage directly (with FUSE 2) and with `--appimage-extract-and-run` (without FUSE).
+4. Move an item to Trash with `gio` present; then hide/remove `libglib2.0-bin` and confirm the
+   install hint instead of a crash.
+5. On a case-sensitive filesystem, verify Keep Both accepts names differing only by case and
+   that the watcher refreshes one directory only.
 
 ### Renderer acceptance harness (dev only)
 

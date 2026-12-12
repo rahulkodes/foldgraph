@@ -29,6 +29,17 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "publisher": "FoldGraph",
+    "copyright": "Copyright © 2026 FoldGraph. All rights reserved.",
+    "category": "Productivity",
+    "shortDescription": "See a folder as an interactive directory graph.",
+    "longDescription": "FoldGraph turns a folder into an interactive directory graph. Fold and expand branches, drag to move or copy, rename, create folders, and undo — with real OS icons and every filesystem operation in Rust.",
+    "license": "Proprietary",
+    "licenseFile": "../LICENSE",
+    "resources": {
+      "../LICENSE": "LICENSE",
+      "../README.md": "README.md"
+    },
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
