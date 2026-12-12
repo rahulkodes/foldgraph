@@ -125,9 +125,11 @@ documentation:
 **M4 packaging and release readiness — delivered (T9).** Installers, release metadata, and the
 packaging runbook:
 
-- `cargo tauri build` produces an ad-hoc-signed `FoldGraph.app` and `.dmg` on macOS (hardened
-  runtime, macOS 14.0 minimum, DMG layout). No signing identity or notarization credentials are
-  committed; the Developer ID path is documented in `docs/packaging.md`.
+- `APPLE_SIGNING_IDENTITY="-" cargo tauri build` produces an ad-hoc-signed `FoldGraph.app` and
+  `.dmg` on macOS (hardened runtime, macOS 14.0 minimum, DMG layout). A plain `cargo tauri build`
+  leaves the bundle unsigned; see [Build and package](#build-and-package). No signing identity or
+  notarization credentials are committed; the Developer ID path is documented in
+  `docs/packaging.md`.
 - Platform bundle files: macOS `app` + `dmg` (`tauri.macos.conf.json`), Windows NSIS with per-user
   install and the WebView2 download bootstrapper (`tauri.windows.conf.json`), Linux AppImage +
   `.deb` with the WebKitGTK/GTK/`gio` dependencies (`tauri.linux.conf.json`).
@@ -230,13 +232,20 @@ Stopping it with Ctrl+C closes the app.
 
 ## Build and package
 
-The build command is the same on every platform; Tauri merges the platform bundle file next to
-`tauri.conf.json`:
+The build command differs on macOS: Tauri only signs the bundle when you pass an identity, so the
+ad-hoc `-` identity is required for a runnable, verifiable local build. Tauri merges the platform
+bundle file next to `tauri.conf.json`:
 
 ```bash
 cd src-tauri
-cargo tauri build
+APPLE_SIGNING_IDENTITY="-" cargo tauri build   # macOS: ad-hoc, hardened runtime
+cargo tauri build                              # Windows and Linux
 ```
+
+Without `APPLE_SIGNING_IDENTITY`, Tauri leaves the `.app` unsigned: only the executable keeps the
+compiler's linker signature, the code identifier falls back to `foldgraph` instead of
+`com.foldgraph.app`, the hardened-runtime flag is absent, and `codesign --verify --deep --strict`
+fails. `-` is an ad-hoc signature; substitute a Developer ID identity when one is available.
 
 Artifacts land under `src-tauri/target/release/bundle/`:
 
@@ -252,6 +261,9 @@ owner must supply. The exact `APPLE_SIGNING_IDENTITY`, `APPLE_ID` / API-key, `no
 Windows NSIS/WebView2, and Linux `gio`/FUSE commands are in [`docs/packaging.md`](docs/packaging.md).
 No certificates, credentials, or signing environment variables are committed.
 
+Tauri warns that the bundle identifier `com.foldgraph.app` ends in `.app` and is therefore not
+recommended; the identifier is a release requirement here and is kept intentionally.
+
 ## Verify
 
 Run from `src-tauri/` (the Cargo project root). These are the CI-ready commands; there is no npm
@@ -260,9 +272,9 @@ step:
 ```bash
 cd src-tauri
 cargo fmt --check
-cargo clippy --all-targets -- -D warnings   # includes `cargo clippy -- -D warnings`
+cargo clippy --all-targets -- -D warnings
 cargo test
-cargo tauri build                          # release bundle for the current platform
+APPLE_SIGNING_IDENTITY="-" cargo tauri build   # macOS; omit the variable on Windows/Linux
 ```
 
 Run the pure layout regression test from the repository root:
@@ -347,8 +359,9 @@ triggering a second listing.
 - Version `0.1.0`, kept in sync between `src-tauri/tauri.conf.json` and `src-tauri/Cargo.toml`.
 - Bundle identifier `com.foldgraph.app`; product name `FoldGraph`; publisher `FoldGraph`;
   category `Productivity`; copyright and proprietary license metadata in `tauri.conf.json`.
-- Icon set in `src-tauri/icons/` (`icon.icns`, `icon.ico`, 32/64/128/256/512/1024 PNGs and the
-  Windows Store logo sizes), generated from `src-tauri/app-icon.svg`.
+- Icon set in `src-tauri/icons/` (`icon.icns`, `icon.ico`, `32x32`, `64x64`, `128x128`,
+  `128x128@2x` (256 px), and `icon.png` (512 px), plus the Windows Store logo sizes), generated
+  from `src-tauri/app-icon.svg`.
 - The proprietary [`LICENSE`](LICENSE) and this `README.md` are copied into the bundle resources;
   `LICENSE` is also the bundle license file. No secrets, certificates, or credentials are bundled.
 - Platform targets and installer options live in `tauri.macos.conf.json`,

@@ -5,6 +5,10 @@ signing, and install guide for version `0.1.0` (bundle identifier `com.foldgraph
 The build has no Node/npm step: Tauri serves the static `src/` folder and the Rust
 binary owns every filesystem operation.
 
+Every build prints a Tauri warning that the bundle identifier ends in `.app` and is
+therefore not recommended. Keep `com.foldgraph.app` anyway: it is the identifier the
+release requires.
+
 What is committed:
 
 | File | Purpose |
