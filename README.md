@@ -260,9 +260,9 @@ step:
 ```bash
 cd src-tauri
 cargo fmt --check
-cargo clippy -- -D warnings          # this repo also verifies --all-targets
+cargo clippy --all-targets -- -D warnings   # includes `cargo clippy -- -D warnings`
 cargo test
-cargo tauri build                    # release bundle for the current platform
+cargo tauri build                          # release bundle for the current platform
 ```
 
 Run the pure layout regression test from the repository root:
@@ -574,13 +574,14 @@ files. This is the same packaged artifact described in `docs/packaging.md`.
 | `APPLE_SIGNING_IDENTITY="-" cargo tauri build` produced `.app` + `.dmg` | Pass |
 | `hdiutil verify` on the DMG | Pass (checksum valid) |
 | App launches from the DMG install and stays alive | Pass |
-| Clean profile shows the welcome state and first-run sheet; Continue dismisses it and persists `firstRunComplete: true` | Pass |
-| Seeded fixture opens on launch and renders the graph with real icons, columns, filters, and status counts (17 items / 8 folders) | Pass |
+| Clean profile shows the welcome state and first-run sheet | Pass (sheet displayed) |
+| Continue dismisses the first-run sheet and persists `firstRunComplete: true` | **Not re-run** — `osascript` has no assistive access (`-1719`) and the session screen was locked (`CGSSessionScreenIsLocked`), so no button click could be delivered. The renderer harness covers the dismissal plus persistence path. |
+| Seeded fixture opens on launch and renders the graph with real icons, columns, filters, files visible by default, and the RKS-46 load HUD (`Loaded 10 levels`, 32 items / 17 folders) | Pass |
 | `codesign -dv` reports ad-hoc + hardened runtime; `spctl --assess` rejects the ad-hoc app (expected for an unnotarized build) | Pass (ad-hoc only) |
 | `Info.plist` has `com.foldgraph.app`, `0.1.0`, `LSMinimumSystemVersion 14.0`, and all five usage strings | Pass |
 | `Contents/Resources` contains `README.md` and `LICENSE` | Pass |
-| Drag a file into a folder and undo with `Cmd+Z` in the packaged GUI | **Not run** — this shell cannot reliably drive the UI: System Events UI scripting returns `-1719/-1728` (no assistive access), and synthetic clicks only reach the app while it owns focus, which the desktop console steals. The move/apply/undo path is covered by `cargo test` (`apply_test`, `undo_test`, `ops_flow_test`) and the renderer harness; the 60-second manual drag check remains for a human. |
-| Quit/relaunch restores the root and window rectangle | Partially observed: the seeded root reopened on launch; window geometry restore was verified in T8 but not repeated against the packaged bundle |
+| Drag a file into a folder and undo with `Cmd+Z` in the packaged GUI | **Not run** — `osascript` is not allowed assistive access (`-1719`); synthetic `CGEvent` clicks were ignored while the screen was locked. The move/apply/undo path is covered by `cargo test` (`apply_test`, `undo_test`, `ops_flow_test`) and the renderer harness; the 60-second manual drag check remains for a human. |
+| Launch restores the seeded root and window rectangle | Pass — the seeded root reopened and a seeded 2600×1600 physical rectangle restored as a 1300×800 window at (300, 200). Save-on-quit was not re-exercised in this pass. |
 | No secrets, certificates, or credentials in the tree | Pass (`git grep` + `git status`) |
 
 **Windows (NOT RUN — no Windows host)**

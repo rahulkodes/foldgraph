@@ -44,7 +44,7 @@ cannot be notarized. This is the intended build when no Developer ID is availabl
 
 Build result on this machine (macOS 27.2.1, Apple silicon, 2026-12-12):
 
-- `target/release/bundle/macos/FoldGraph.app` — 11.34 MiB, `Signature=adhoc` with the
+- `target/release/bundle/macos/FoldGraph.app` — 11.36 MiB, `Signature=adhoc` with the
   hardened-runtime flag.
 - `target/release/bundle/dmg/FoldGraph_0.1.0_aarch64.dmg` — 3.23 MiB, `hdiutil verify`
   reports a valid checksum.
@@ -287,13 +287,16 @@ The build host is macOS 27.2.1 on Apple silicon and has no Developer ID identity
 - The macOS build is ad-hoc signed and **not notarized**. Gatekeeper will reject it on
   other Macs; the commands above are the documented Developer ID path.
 - The macOS app was installed from the DMG into a throwaway `~/Applications` folder,
-  given a clean profile, and launched with a synthetic fixture: the welcome screen,
-  first-run sheet, Continue dismissal, and graph render all worked. The packaged GUI
-  drag + `Cmd+Z` step could not be driven from this shell: System Events UI scripting
-  returns `-1719/-1728` (no assistive access), and synthetic clicks only reach the app
-  while it owns focus, which the desktop console steals. Move/apply/undo is covered by
-  `cargo test` (`apply_test`, `undo_test`, `ops_flow_test`) and the renderer harness;
-  the manual drag check remains for a human.
+  given a clean profile, and launched with a synthetic fixture: the welcome screen and
+  first-run sheet appeared, and the next launch restored the seeded root and opened the
+  graph with files visible by default and the RKS-46 load HUD (`Loaded 10 levels`,
+  32 items / 17 folders). A seeded window rectangle also restored on the packaged
+  bundle. The `docs/screenshots/` images come from that packaged build.
+- The packaged GUI drag + `Cmd+Z` step could not be driven from this shell: `osascript`
+  has no assistive access (`-1719`) and the session screen was locked, so synthetic
+  clicks were ignored. Move/apply/undo is covered by `cargo test` (`apply_test`,
+  `undo_test`, `ops_flow_test`) and the renderer harness; the manual drag check remains
+  for a human. The first-run Continue click was not re-run for the same reason.
 - Windows NSIS packaging was not built or run (no Windows host).
 - Linux AppImage/`.deb` packaging was not built or run (no Linux host/desktop), and the
   `gio`/FUSE behavior was not exercised.
