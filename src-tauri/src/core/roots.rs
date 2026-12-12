@@ -148,6 +148,11 @@ impl RecentsStore {
         }
     }
 
+    fn clear(&mut self) {
+        self.data.recents.clear();
+        self.data.last_root = None;
+    }
+
     fn save(&self) -> io::Result<()> {
         self.write_snapshot()?.write()
     }
@@ -262,6 +267,13 @@ impl RootRegistry {
     /// Most recently opened first.
     pub fn recents(&self) -> Vec<RootInfo> {
         self.store.recents()
+    }
+
+    /// Clear the persisted recents list and launch pointer without detaching
+    /// the roots open in this session. Callers take the recents write and
+    /// flush it after releasing the registry lock.
+    pub fn clear_recents(&mut self) {
+        self.store.clear();
     }
 
     /// Snapshot the recents file. The returned write must be performed after

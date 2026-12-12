@@ -3,7 +3,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod commands;
+mod menu;
 
+use foldgraph::core::window_state::{WindowArea, WindowGeometry};
 use foldgraph::state::AppState;
 use serde_json::json;
 use tauri::{Emitter, Manager};
@@ -152,17 +154,88 @@ fn forward_drag_drop(window: &tauri::Window, event: &tauri::DragDropEvent) {
     }
 }
 
+/// Restore the window from app data, clamped into an available monitor, then
+/// show it. The window starts hidden in `tauri.conf.json` so the restored size
+/// and position are applied before the first frame.
+fn restore_window(app: &tauri::AppHandle) -> tauri::Result<()> {
+    let Some(window) = app.get_webview_window("main") else {
+        return Ok(());
+    };
+
+    if let Some(saved) = app.state::<AppState>().window_state() {
+        let monitors = window.available_monitors()?;
+        let areas: Vec<WindowArea> = monitors
+            .iter()
+            .map(|monitor| {
+                let area = monitor.work_area();
+                WindowArea {
+                    x: area.position.x,
+                    y: area.position.y,
+                    width: area.size.width,
+                    height: area.size.height,
+                }
+            })
+            .collect();
+        let geometry = saved.clamped(&areas);
+        window.set_size(tauri::PhysicalSize::new(geometry.width, geometry.height))?;
+        window.set_position(tauri::PhysicalPosition::new(geometry.x, geometry.y))?;
+    }
+
+    window.show()
+}
+
+/// Persist the window's outer geometry. Minimized, maximized, and fullscreen
+/// states are transient, so the last normal rectangle stays in the file.
+fn save_window_geometry(app: &tauri::AppHandle) {
+    let Some(window) = app.get_webview_window("main") else {
+        return;
+    };
+    if window.is_minimized().unwrap_or(false)
+        || window.is_maximized().unwrap_or(false)
+        || window.is_fullscreen().unwrap_or(false)
+    {
+        return;
+    }
+
+    let (Ok(position), Ok(size)) = (window.outer_position(), window.outer_size()) else {
+        return;
+    };
+    let geometry = WindowGeometry {
+        x: position.x,
+        y: position.y,
+        width: size.width,
+        height: size.height,
+    };
+    if let Err(error) = app.state::<AppState>().save_window_state(geometry) {
+        eprintln!("foldgraph window-state: could not save: {error}");
+    }
+}
+
 fn main() {
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .setup(|app| {
             let app_data_dir = app.path().app_data_dir()?;
             app.manage(AppState::new(app_data_dir));
+
+            let menu = menu::MenuHandles::build(app.handle(), &app.state::<AppState>().recents())?;
+            menu.install()?;
+            app.manage(menu);
+
+            restore_window(app.handle())?;
             Ok(())
         })
-        .on_window_event(|window, event| {
-            if let tauri::WindowEvent::DragDrop(drag) = event {
-                forward_drag_drop(window, drag);
+        .on_menu_event(|app, event| {
+            let action = menu::MenuAction::for_id(app, event.id().as_ref());
+            if let Err(error) = app.emit("menu-action", action) {
+                eprintln!("foldgraph menu-action: could not emit: {error}");
             }
+        })
+        .on_window_event(|window, event| match event {
+            tauri::WindowEvent::DragDrop(drag) => forward_drag_drop(window, drag),
+            tauri::WindowEvent::CloseRequested { .. } => {
+                save_window_geometry(window.app_handle());
+            }
+            _ => {}
         })
         .invoke_handler(tauri::generate_handler![
             commands::app_info,
@@ -187,9 +260,21 @@ fn main() {
             commands::root_settings,
             commands::set_root_automation,
             commands::stop_plan,
+            commands::app_settings,
+            commands::update_settings,
+            commands::reset_recents,
+            commands::window_state,
+            commands::save_window_state,
+            commands::set_menu_state,
         ])
-        .run(tauri::generate_context!())
-        .expect("failed to run the FoldGraph application");
+        .build(tauri::generate_context!())
+        .expect("failed to build the FoldGraph application");
+
+    app.run(|app_handle, event| {
+        if let tauri::RunEvent::ExitRequested { .. } = event {
+            save_window_geometry(app_handle);
+        }
+    });
 }
 
 #[cfg(test)]

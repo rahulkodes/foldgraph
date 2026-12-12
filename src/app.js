@@ -28,6 +28,12 @@ let busy = false;
 let detailsToken = 0;
 let searchTimer = 0;
 let runtimeAvailable = false;
+let historyState = { canUndo: false, canRedo: false };
+let menuSyncTimer = 0;
+let firstRunShown = false;
+
+/** Cross-source de-dupe for a shortcut fired by both the native menu and the webview. */
+const shortcutEvents = new Map();
 
 function invoke(command, args = {}) {
   const call = window.__TAURI__?.core?.invoke;
@@ -56,10 +62,13 @@ async function boot() {
   createFileManagement();
   wireEvents();
   applyTheme(readTheme(), false);
+  await loadSettings();
+  applySettings();
 
   renderChrome();
   renderWelcomeState();
   void listenExternalDrag();
+  void listenMenuActions();
 
   try {
     const info = await invoke("app_info");
@@ -86,6 +95,8 @@ async function boot() {
   }
 
   renderChrome();
+  maybeShowFirstRun();
+  syncMenuState();
 }
 
 function createGraph() {
@@ -122,6 +133,10 @@ function createFileManagement() {
     getRootId: rootId,
     refreshAfter: (mapping) => refreshAfter(mapping),
     onPlanHighlight: (highlight) => graph?.setPlanHighlight(highlight),
+    onHistoryChange: (history) => {
+      historyState = history;
+      syncMenuState();
+    },
   });
   drag = createDragController({
     viewport: document.getElementById("viewport"),
@@ -242,6 +257,7 @@ function renderChrome() {
   });
   ui.setView(state.view);
   ui.setDocumentTitle(root?.name ?? null);
+  syncMenuState();
 }
 
 function renderWelcomeState() {
@@ -255,6 +271,418 @@ function renderWelcomeState() {
   });
   ui.showBanner(null, {});
   renderChrome();
+}
+
+/* --------------------------------------------------------------- settings */
+
+/** Load persisted preferences before the first scan and graphics render. */
+async function loadSettings() {
+  if (!runtimeAvailable) return;
+  try {
+    const settings = await invoke("app_settings");
+    if (settings) store.setSettings(settings);
+  } catch {
+    // Defaults are safe; the Settings sheet will surface a write failure.
+  }
+}
+
+/** Mirror preferences into filters, motion, and the CSS hooks. */
+function applySettings({ rerender = false } = {}) {
+  store.setSettings(state.settings);
+  document.documentElement.dataset.animations = state.settings.animations
+    ? "on"
+    : "off";
+  if (rerender && state.root) {
+    renderStructure();
+    refreshSearchStatus();
+  }
+}
+
+/**
+ * Apply a preference change optimistically and persist it. A failed write
+ * rolls the store back to the previous value, so the UI never claims a setting
+ * that will be gone after a restart.
+ */
+async function updateAppSettings(patch, { rerender = false } = {}) {
+  const previous = { ...state.settings };
+  store.setSettings({ ...state.settings, ...patch });
+  applySettings({ rerender });
+  renderChrome();
+
+  if (!runtimeAvailable) return true;
+  try {
+    const saved = await invoke("update_settings", { patch });
+    if (saved) {
+      store.setSettings(saved);
+      applySettings({ rerender });
+      renderChrome();
+    }
+    return true;
+  } catch (error) {
+    store.setSettings(previous);
+    applySettings({ rerender });
+    renderChrome();
+    toastError(error);
+    return false;
+  }
+}
+
+async function openSettingsSheet() {
+  if (!runtimeAvailable) {
+    ui.showToast("The Tauri runtime is not available.", null, "error");
+    return;
+  }
+  const root = state.root;
+  let automationEnabled = false;
+  if (root) {
+    try {
+      const rootSettings = await invoke("root_settings", {
+        rootId: root.rootId,
+      });
+      automationEnabled = Boolean(rootSettings?.automationEnabled);
+    } catch {
+      // Settings still opens; the automation row starts safely off.
+    }
+  }
+
+  ui.showSettingsSheet({
+    settings: state.settings,
+    root,
+    automationEnabled,
+    onChange: (patch) =>
+      updateAppSettings(patch, {
+        rerender: "showFiles" in patch || "showHidden" in patch,
+      }),
+    onAutomationChange: async (enabled) => {
+      if (!root) return false;
+      try {
+        await invoke("set_root_automation", {
+          rootId: root.rootId,
+          enabled,
+        });
+        ui.announce(
+          `Automation ${enabled ? "enabled" : "disabled"} for ${root.name}`,
+        );
+        return true;
+      } catch (error) {
+        toastError(error);
+        return false;
+      }
+    },
+    onResetRecents: async () => {
+      try {
+        await invoke("reset_recents");
+        store.setRecents([]);
+        if (state.view === "welcome") renderWelcomeState();
+        else renderChrome();
+        ui.showToast("Recent folders were cleared.");
+        ui.announce("Recent folders were cleared.");
+        return true;
+      } catch (error) {
+        toastError(error);
+        return false;
+      }
+    },
+  });
+}
+
+function maybeShowFirstRun() {
+  if (!runtimeAvailable || firstRunShown || state.settings.firstRunComplete) {
+    return;
+  }
+  firstRunShown = true;
+  ui.showFirstRunSheet({
+    onComplete: () => {
+      void updateAppSettings({ firstRunComplete: true });
+    },
+  });
+}
+
+/* ------------------------------------------------------------------ menu */
+
+async function listenMenuActions() {
+  const listen = window.__TAURI__?.event?.listen;
+  if (typeof listen !== "function") return;
+  try {
+    await listen("menu-action", (event) => handleMenuAction(event?.payload));
+  } catch {
+    // Without the event API the DOM shortcuts still work.
+  }
+}
+
+function handleMenuAction(payload) {
+  if (!payload || typeof payload.id !== "string") return;
+  if (payload.id.startsWith("go.recent.")) {
+    if (payload.path) openRecent({ path: payload.path, name: payload.name ?? "" });
+    return;
+  }
+  dispatchMenuAction(payload.id, "native");
+}
+
+/**
+ * One dispatcher for native menu accelerators and webview keydown. A single
+ * physical shortcut can arrive through both channels on Windows/Linux; the
+ * cross-source window collapses that pair without dropping a deliberate repeat.
+ */
+function dispatchMenuAction(id, source = "native") {
+  const now = performance.now();
+  const last = shortcutEvents.get(id);
+  if (last && last.source !== source && now - last.at < 150) return;
+  shortcutEvents.set(id, { source, at: now });
+  runMenuAction(id);
+}
+
+function runMenuAction(id) {
+  if (modalOpen()) return;
+  if (state.editing || isTypingTarget(document.activeElement)) return;
+
+  switch (id) {
+    case "file.open":
+      void openViaPicker();
+      break;
+    case "file.newFolder":
+      void startNewFolder();
+      break;
+    case "file.close":
+      void closeCurrentRoot();
+      break;
+    case "app.settings":
+      void openSettingsSheet();
+      break;
+    case "edit.undo":
+      void ops?.undo().finally(() => focusGraphSelection());
+      break;
+    case "edit.redo":
+      void ops?.redo().finally(() => focusGraphSelection());
+      break;
+    case "edit.rename":
+      if (state.selected) startRename(state.selected);
+      break;
+    case "edit.trash":
+      void ops?.trashSelection().then((outcome) => {
+        if (outcome?.ok) focusGraphSelection();
+      });
+      break;
+    case "view.zoomIn":
+      graph?.zoomBy(1.2);
+      break;
+    case "view.zoomOut":
+      graph?.zoomBy(1 / 1.2);
+      break;
+    case "view.fit":
+      if (state.root) graph?.fit();
+      break;
+    case "view.showFiles":
+      void updateAppSettings(
+        { showFiles: !state.settings.showFiles },
+        { rerender: true },
+      );
+      break;
+    case "view.showHidden":
+      void updateAppSettings(
+        { showHidden: !state.settings.showHidden },
+        { rerender: true },
+      );
+      break;
+    case "view.inspector":
+      ui.showInspector(!ui.isInspectorOpen());
+      renderChrome();
+      break;
+    case "go.up":
+      goUp();
+      break;
+    case "go.root":
+      if (state.root) {
+        selectPath(state.root.path, { focus: true, announce: true });
+      }
+      break;
+    default:
+      break;
+  }
+}
+
+function syncMenuState() {
+  if (!runtimeAvailable) return;
+  clearTimeout(menuSyncTimer);
+  menuSyncTimer = setTimeout(() => {
+    invoke("set_menu_state", { state: currentMenuState() }).catch(() => {});
+  }, 20);
+}
+
+function currentMenuState() {
+  const root = state.root;
+  const node = selectedNode();
+  const paths = store.selectedPaths();
+  const includesRoot = Boolean(root && paths.includes(root.path));
+  const atRoot = Boolean(node && root && node.path === root.path);
+  return {
+    hasRoot: Boolean(root),
+    canRename: Boolean(
+      node && root && node.path !== root.path && paths.length === 1,
+    ),
+    canTrash: Boolean(root && paths.length > 0 && !includesRoot),
+    canUndo: Boolean(historyState.canUndo),
+    canRedo: Boolean(historyState.canRedo),
+    showFiles: Boolean(state.filters.showFiles),
+    showHidden: Boolean(state.filters.showHidden),
+    inspectorOpen: ui.isInspectorOpen(),
+    canGoUp: Boolean(node && root && !atRoot),
+    canGoRoot: Boolean(root && !atRoot),
+  };
+}
+
+function modalOpen() {
+  return (
+    document.getElementById("sheet-layer")?.hidden === false ||
+    document.getElementById("progress-layer")?.hidden === false
+  );
+}
+
+function isTypingTarget(element) {
+  return (
+    element instanceof HTMLElement &&
+    (element.tagName === "INPUT" ||
+      element.tagName === "TEXTAREA" ||
+      element.tagName === "SELECT" ||
+      element.isContentEditable)
+  );
+}
+
+/* ------------------------------------------------------------ keyboard nav */
+
+function activeTreePath() {
+  const focused = document.activeElement;
+  const item = focused?.closest?.(".file-row, .dir-group__header");
+  if (item?.dataset.path) return item.dataset.path;
+  return state.selected ?? store.visibleOrder()[0]?.path ?? null;
+}
+
+function focusGraphSelection() {
+  const order = store.visibleOrder();
+  if (order.length === 0) return;
+  const path =
+    state.selected && order.some((item) => item.path === state.selected)
+      ? state.selected
+      : order[0].path;
+  graph?.focusItem(path);
+}
+
+function moveTreeFocus(delta) {
+  const order = store.visibleOrder();
+  if (order.length === 0) return;
+  const path = activeTreePath();
+  const index = order.findIndex((item) => item.path === path);
+  const next =
+    index === -1
+      ? delta > 0
+        ? 0
+        : order.length - 1
+      : Math.max(0, Math.min(order.length - 1, index + delta));
+  selectPath(order[next].path, { focus: true, announce: true });
+}
+
+function focusTreeBoundary(which) {
+  const order = store.visibleOrder();
+  if (order.length === 0) return;
+  selectPath(
+    which === "first" ? order[0].path : order[order.length - 1].path,
+    { focus: true, announce: true },
+  );
+}
+
+function goUp() {
+  if (!state.root) return;
+  const path = state.selected ?? state.root.path;
+  if (path === state.root.path) return;
+  const parent = store.parentOf(path) ?? state.root.path;
+  selectPath(parent, { focus: true, announce: true });
+}
+
+function collapseTreeItem() {
+  const order = store.visibleOrder();
+  const path = activeTreePath();
+  if (!path) return;
+  const item = order.find((entry) => entry.path === path);
+  if (!item) return;
+
+  if (item.kind === "group") {
+    if (item.path === state.root?.path) return;
+    if (item.expanded) {
+      store.toggleFolded(item.path);
+      renderStructure();
+      graph?.focusItem(item.path);
+      return;
+    }
+    const parent = store.parentOf(item.path);
+    if (parent) selectPath(parent, { focus: true, announce: true });
+    return;
+  }
+
+  if (item.kind === "folder" && item.expanded) {
+    void toggleExpand(item.path, false).then(() => graph?.focusItem(item.path));
+    return;
+  }
+
+  const parent = store.parentOf(item.path);
+  if (parent) selectPath(parent, { focus: true, announce: true });
+}
+
+function expandTreeItem() {
+  const order = store.visibleOrder();
+  const path = activeTreePath();
+  if (!path) return;
+  const index = order.findIndex((entry) => entry.path === path);
+  const item = order[index];
+  if (!item) return;
+
+  if (item.kind === "group") {
+    if (!item.expanded) {
+      store.toggleFolded(item.path);
+      renderStructure();
+      graph?.focusItem(item.path);
+      return;
+    }
+    const child = order[index + 1];
+    if (child && child.depth === item.depth + 1) {
+      selectPath(child.path, { focus: true, announce: true });
+    }
+    return;
+  }
+
+  if (item.kind !== "folder") return;
+  if (item.expanded) {
+    const child = order[index + 1];
+    if (child && child.depth === item.depth + 1) {
+      selectPath(child.path, { focus: true, announce: true });
+    }
+    return;
+  }
+  const node = store.nodeFor(item.path);
+  if (!node || !store.canExpand(node)) return;
+  void toggleExpand(item.path, true).then(() => graph?.focusItem(item.path));
+}
+
+function openInspectorPreview() {
+  if (!state.selected) return;
+  ui.showInspector(true);
+  loadDetails(state.selected);
+  renderChrome();
+  const node = selectedNode();
+  ui.announce(
+    node ? `Inspector preview for ${node.name}` : "Inspector opened",
+  );
+}
+
+function focusDomForPath(path) {
+  const element =
+    [...document.querySelectorAll(".file-row")].find(
+      (candidate) => candidate.dataset.path === path,
+    ) ??
+    [...document.querySelectorAll(".dir-group")].find(
+      (candidate) => candidate.dataset.path === path,
+    )?.querySelector(".dir-group__header");
+  element?.focus({ preventScroll: true });
+  return element ?? null;
 }
 
 /* ------------------------------------------------------- selection + edit */
@@ -341,6 +769,8 @@ async function commitRename(path, value) {
   if (result.ok) {
     store.endEditing();
     renderStructure();
+    focusGraphSelection();
+    ui.announce(`Renamed to ${value}`);
     return;
   }
   if (result.invalidName) {
@@ -418,6 +848,7 @@ function openContextMenu(path, event) {
   if (!store.isSelected(path)) store.selectOnly(path);
   else store.setSelection([...state.selection], path);
   renderSelection();
+  focusDomForPath(path);
 
   const isRoot = path === state.root.path;
   const multiple = state.selection.size > 1;
@@ -604,16 +1035,29 @@ async function activateRoot(root) {
   if (!loaded) {
     state.status = "Folder unavailable";
   } else {
-    const folders = store.depthTwoFolders();
-    for (const folder of folders) {
-      store.setExpanded(folder.path, true);
-      store.setLoading(folder.path, true);
+    const depth = Math.max(1, Math.min(5, Number(state.settings.defaultDepth) || 2));
+    // Depth 1 lists the root only; each extra level expands the folders found
+    // at the previous level, loading one level at a time with bounded I/O.
+    let dirs = [root.path];
+    for (let level = 1; level < depth; level += 1) {
+      const folders = [];
+      for (const dir of dirs) {
+        for (const node of store.expandableChildren(dir)) {
+          folders.push(node.path);
+        }
+      }
+      if (folders.length === 0) break;
+      for (const path of folders) {
+        store.setExpanded(path, true);
+        store.setLoading(path, true);
+      }
+      state.status = "Scanning…";
+      renderStructure();
+      await mapLimit(folders, 8, async (path) => {
+        await loadListing(path);
+      });
+      dirs = folders;
     }
-    state.status = "Scanning…";
-    renderStructure();
-    await mapLimit(folders, 8, async (folder) => {
-      await loadListing(folder.path);
-    });
     state.status = state.banner ? "Folder unavailable" : "Ready";
   }
 
@@ -698,7 +1142,7 @@ async function closeCurrentRoot() {
 /**
  * Select a row, breadcrumb segment, or nothing.
  * @param {string | null} path
- * @param {{ focus?: boolean }} [options]
+ * @param {{ focus?: boolean, announce?: boolean }} [options]
  */
 function selectPath(path, options = {}) {
   if (!path) {
@@ -716,7 +1160,8 @@ function selectPath(path, options = {}) {
   } else {
     renderSelection();
   }
-  if (options.focus) graph?.focusPath(path);
+  if (options.focus) graph?.focusItem(path);
+  if (options.announce) ui.announceSelection(node);
   loadDetails(path);
 }
 
@@ -862,6 +1307,11 @@ async function copySelectedPath() {
       ? "Path copied to the clipboard."
       : `${paths.length} paths copied to the clipboard.`,
   );
+  ui.announce(
+    paths.length === 1
+      ? "Path copied to the clipboard"
+      : `${paths.length} paths copied to the clipboard`,
+  );
 }
 
 function copyFallback(text) {
@@ -925,6 +1375,7 @@ function handleRootError(error) {
   if (!state.root) return;
   if (friendly.kind === "permission") {
     ui.showToast(friendly.message, null, "error");
+    ui.announce(friendly.message, { assertive: true });
     return;
   }
   if (
@@ -943,9 +1394,11 @@ function handleRootError(error) {
       onClose: () => closeCurrentRoot(),
     });
     renderChrome();
+    ui.announce(state.banner.message, { assertive: true });
     return;
   }
   ui.showToast(friendly.message, null, "error");
+  ui.announce(friendly.message, { assertive: true });
 }
 
 function toastError(error) {
@@ -959,6 +1412,7 @@ function toastError(error) {
     return;
   }
   ui.showToast(friendly.message, null, "error");
+  ui.announce(friendly.message, { assertive: true });
 }
 
 /** Open the read-only journal sheet for the whole app. */
@@ -985,16 +1439,22 @@ function wireEvents() {
     ?.addEventListener("click", openViaPicker);
 
   document.getElementById("btn-files")?.addEventListener("click", () => {
-    store.setShowFiles(!state.filters.showFiles);
-    renderStructure();
-    refreshSearchStatus();
+    void updateAppSettings(
+      { showFiles: !state.settings.showFiles },
+      { rerender: true },
+    );
   });
 
   document.getElementById("btn-hidden")?.addEventListener("click", () => {
-    store.setShowHidden(!state.filters.showHidden);
-    renderStructure();
-    refreshSearchStatus();
+    void updateAppSettings(
+      { showHidden: !state.settings.showHidden },
+      { rerender: true },
+    );
   });
+
+  document
+    .getElementById("btn-settings")
+    ?.addEventListener("click", () => void openSettingsSheet());
 
   document.getElementById("btn-theme")?.addEventListener("click", cycleTheme);
 
@@ -1048,19 +1508,15 @@ function wireEvents() {
 function onKeyDown(event) {
   const meta = event.metaKey || event.ctrlKey;
   const target = event.target;
-  const typing =
+  const typing = isTypingTarget(target);
+  const onControl =
     target instanceof HTMLElement &&
-    (target.tagName === "INPUT" ||
-      target.tagName === "TEXTAREA" ||
-      target.tagName === "SELECT" ||
-      target.isContentEditable);
+    Boolean(target.closest("button, a, input, select, textarea")) &&
+    !target.closest(".file-row, .dir-group__header");
   const key = event.key.toLowerCase();
-  const modalOpen =
-    document.getElementById("sheet-layer")?.hidden === false ||
-    document.getElementById("progress-layer")?.hidden === false;
 
   if (event.key === "Escape") {
-    if (modalOpen || state.editing) return;
+    if (modalOpen() || state.editing) return;
     if (document.getElementById("context-menu")?.hidden === false) {
       ui.hideContextMenu();
       return;
@@ -1080,19 +1536,14 @@ function onKeyDown(event) {
     return;
   }
 
-  if (modalOpen || typing || state.editing) return;
+  if (modalOpen() || typing || state.editing) return;
+  if (document.getElementById("context-menu")?.hidden === false) return;
 
   if (event.key === "F10" && event.shiftKey) {
     event.preventDefault();
-    const path = state.selected;
+    const path = activeTreePath() ?? state.selected;
     if (!path) return;
-    const element =
-      [...document.querySelectorAll(".file-row")].find(
-        (candidate) => candidate.dataset.path === path,
-      ) ??
-      [...document.querySelectorAll(".dir-group")].find(
-        (candidate) => candidate.dataset.path === path,
-      )?.querySelector(".dir-group__header");
+    const element = focusDomForPath(path);
     const rect = element?.getBoundingClientRect?.() ?? {
       left: window.innerWidth / 2,
       top: window.innerHeight / 2,
@@ -1105,32 +1556,39 @@ function onKeyDown(event) {
     return;
   }
 
+  // Menu accelerator equivalents. The native menu still owns the label and
+  // fires these too; dispatchMenuAction collapses the pair.
   if (meta && !event.shiftKey && key === "z") {
     event.preventDefault();
-    ops?.undo();
+    dispatchMenuAction("edit.undo", "keyboard");
     return;
   }
   if (
     (meta && event.shiftKey && key === "z") ||
-    (event.ctrlKey && !event.metaKey && key === "y")
+    (event.ctrlKey && !event.metaKey && !event.shiftKey && key === "y")
   ) {
     event.preventDefault();
-    ops?.redo();
+    dispatchMenuAction("edit.redo", "keyboard");
     return;
   }
   if (meta && event.shiftKey && key === "n") {
     event.preventDefault();
-    startNewFolder();
+    dispatchMenuAction("file.newFolder", "keyboard");
     return;
   }
   if (meta && event.key === "0") {
     event.preventDefault();
-    if (state.root) graph?.fit();
+    dispatchMenuAction("view.fit", "keyboard");
     return;
   }
   if (meta && key === "o") {
     event.preventDefault();
-    openViaPicker();
+    dispatchMenuAction("file.open", "keyboard");
+    return;
+  }
+  if (meta && key === ",") {
+    event.preventDefault();
+    dispatchMenuAction("app.settings", "keyboard");
     return;
   }
   if (meta && key === "f") {
@@ -1140,7 +1598,77 @@ function onKeyDown(event) {
   }
   if (meta && key === "i") {
     event.preventDefault();
-    showInfo();
+    dispatchMenuAction("view.inspector", "keyboard");
+    return;
+  }
+  if (meta && (event.key === "Backspace" || event.key === "Delete")) {
+    event.preventDefault();
+    dispatchMenuAction("edit.trash", "keyboard");
+    return;
+  }
+  if (meta && event.key === "ArrowUp") {
+    event.preventDefault();
+    dispatchMenuAction(event.shiftKey ? "go.root" : "go.up", "keyboard");
+    return;
+  }
+  if (meta && event.key === "ArrowDown") {
+    event.preventDefault();
+    if (state.selected) void openSelected();
+    return;
+  }
+  if (event.key === "F2") {
+    event.preventDefault();
+    dispatchMenuAction("edit.rename", "keyboard");
+    return;
+  }
+
+  if (event.key === "Enter") {
+    if (event.location === 3 || meta) {
+      event.preventDefault();
+      if (state.selected) void openSelected();
+      return;
+    }
+    if (state.selected) {
+      event.preventDefault();
+      startRename(activeTreePath() ?? state.selected);
+    }
+    return;
+  }
+
+  if (event.key === " ") {
+    event.preventDefault();
+    openInspectorPreview();
+    return;
+  }
+
+  if (event.key === "ArrowDown") {
+    event.preventDefault();
+    moveTreeFocus(1);
+    return;
+  }
+  if (event.key === "ArrowUp") {
+    event.preventDefault();
+    moveTreeFocus(-1);
+    return;
+  }
+  if (event.key === "ArrowLeft") {
+    event.preventDefault();
+    collapseTreeItem();
+    return;
+  }
+  if (event.key === "ArrowRight") {
+    event.preventDefault();
+    expandTreeItem();
+    return;
+  }
+  if (event.key === "Home") {
+    event.preventDefault();
+    focusTreeBoundary("first");
+    return;
+  }
+  if (event.key === "End") {
+    event.preventDefault();
+    focusTreeBoundary("last");
   }
 }
 

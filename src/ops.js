@@ -25,8 +25,15 @@ const MAX_HISTORY = 20;
  * @param {() => string | null} options.getRootId
  * @param {(mapping: { moves?: { from: string, to: string }[], remove?: string[] }) => Promise<void>} options.refreshAfter
  * @param {(highlight: { sources: string[], destinations: string[] } | null) => void} [options.onPlanHighlight]
+ * @param {(history: { canUndo: boolean, canRedo: boolean }) => void} [options.onHistoryChange]
  */
-export function createOperations({ invoke, getRootId, refreshAfter, onPlanHighlight }) {
+export function createOperations({
+  invoke,
+  getRootId,
+  refreshAfter,
+  onPlanHighlight,
+  onHistoryChange,
+}) {
   /** @type {{ token: string, request: any, label: string, moves: { from: string, to: string }[] }[]} */
   const undoStack = [];
   /** @type {{ token: string, request: any, label: string, moves: { from: string, to: string }[] }[]} */
@@ -34,16 +41,20 @@ export function createOperations({ invoke, getRootId, refreshAfter, onPlanHighli
   let busy = false;
 
   function notifyHistory() {
-    ui.renderHistory({
+    const history = {
       canUndo: undoStack.length > 0,
       canRedo: redoStack.length > 0,
       undoLabel: undoStack.at(-1)?.label,
       redoLabel: redoStack.at(-1)?.label,
-    });
+    };
+    ui.renderHistory(history);
+    onHistoryChange?.(history);
   }
 
   function toastError(error) {
-    ui.showToast(friendlyError(error).message, null, "error");
+    const message = friendlyError(error).message;
+    ui.showToast(message, null, "error");
+    ui.announce(message, { assertive: true });
   }
 
   function rootId() {
@@ -382,28 +393,33 @@ export function createOperations({ invoke, getRootId, refreshAfter, onPlanHighli
           redoStack.length = 0;
         }
         if ((result.failed ?? 0) > 0) {
-          ui.showToast(
-            closing(
-              `${result.completed} done, ${result.failed} failed. Open the progress list for details.`,
-            ),
-            null,
-            "error",
+          const message = closing(
+            `${result.completed} done, ${result.failed} failed. Open the progress list for details.`,
           );
+          ui.showToast(message, null, "error");
+          ui.announce(message, { assertive: true });
         } else if (request.trash) {
-          ui.showToast(closing(request.label ?? "Moved items to Trash"), {
+          const message = closing(request.label ?? "Moved items to Trash");
+          ui.showToast(message, {
             label: "Reveal",
             onClick: () => revealTrash(request.trashParent),
           });
+          ui.announce(message);
         } else if (result.undoToken && !request.noUndo) {
-          ui.showToast(closing(request.label ?? "Done"), {
+          const message = closing(request.label ?? "Done");
+          ui.showToast(message, {
             label: "Undo",
             onClick: () => undo(),
           });
+          ui.announce(message);
         } else {
-          ui.showToast(closing(request.label ?? "Done"));
+          const message = closing(request.label ?? "Done");
+          ui.showToast(message);
+          ui.announce(message);
         }
       } else if (warningNote) {
         ui.showToast(warningNote);
+        ui.announce(warningNote);
       }
       return { ok: true, result, plan, request: finalRequest };
     } catch (error) {
@@ -543,20 +559,17 @@ export function createOperations({ invoke, getRootId, refreshAfter, onPlanHighli
     });
   }
 
-  /** Move the selection to Trash, confirming folders and batches. */
+  /** Move the selection to Trash, honoring the confirm-trash preference. */
   async function trashSelection() {
     const paths = store.selectedPaths().filter(
       (path) => path !== store.state.root?.path,
     );
     if (paths.length === 0) return { ok: false };
-    const hasFolder = paths.some(
-      (path) => store.nodeFor(path)?.kind === "folder",
-    );
-    if (paths.length > 1 || hasFolder) {
+    if (store.state.settings.confirmTrash) {
       const confirmed = await ui.showConfirmSheet({
         title: `Move ${plural(paths.length, "item")} to Trash?`,
         message:
-          "Trash is not undoable. The items stay recoverable from the system Trash.",
+          "Trash is not undoable. The items stay recoverable from the system Trash. You can turn this confirmation off in Settings.",
         confirmLabel: "Move to Trash",
         destructive: true,
       });
@@ -592,6 +605,7 @@ export function createOperations({ invoke, getRootId, refreshAfter, onPlanHighli
         moves: entry.moves.map((move) => ({ from: move.to, to: move.from })),
       });
       ui.showToast(`Undid ${entry.label}.`);
+      ui.announce(`Undid ${entry.label}.`);
     } catch (error) {
       // The backend keeps a failed token while steps remain; keep the entry so
       // the user can retry.
@@ -646,6 +660,8 @@ export function createOperations({ invoke, getRootId, refreshAfter, onPlanHighli
     redo,
     journal,
     notifyHistory,
+    canUndo: () => undoStack.length > 0,
+    canRedo: () => redoStack.length > 0,
     resetHistory() {
       undoStack.length = 0;
       redoStack.length = 0;

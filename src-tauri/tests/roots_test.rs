@@ -184,3 +184,29 @@ fn root_ids_are_stable_for_a_path() {
     assert!(first.starts_with("root-"));
     assert_ne!(first, root_id_for_path(&tree.path().join("other")));
 }
+
+#[test]
+fn reset_recents_clears_the_list_and_launch_pointer_only() {
+    let tree = build_small_tree();
+    let data = TestDir::new("reset-recents-appdata");
+    let state = AppState::new(data.path());
+    let info = state.open_root(tree.path()).expect("open root");
+    assert_eq!(state.recents().len(), 1);
+
+    state.reset_recents().expect("reset recents");
+    assert!(state.recents().is_empty());
+    assert!(
+        state.current_root().is_none(),
+        "a reset must clear the launch pointer"
+    );
+    assert!(
+        state.list_children(&info.root_id, "").is_ok(),
+        "the root stays attached for this session"
+    );
+    drop(state);
+
+    let relaunched = AppState::new(data.path());
+    assert!(relaunched.recents().is_empty());
+    assert!(relaunched.current_root().is_none());
+    assert!(relaunched.list_children(&info.root_id, "").is_err());
+}

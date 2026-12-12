@@ -11,7 +11,7 @@
   </head>
   <body>
     <div class="app-shell" id="app" data-view="welcome" data-inspector="closed">
-      <header class="toolbar" id="toolbar">
+      <header class="toolbar" id="toolbar" data-tauri-drag-region>
         <div class="toolbar__left">
           <button
             type="button"
@@ -107,6 +107,15 @@
 
           <button
             type="button"
+            id="btn-settings"
+            class="pill pill--icon"
+            aria-label="Settings"
+            title="Settings (⌘,)"
+            data-icon="settings"
+            data-icon-size="16"
+          ></button>
+          <button
+            type="button"
             id="btn-theme"
             class="pill pill--icon"
             aria-label="Switch appearance"
@@ -141,7 +150,13 @@
         <main class="viewport canvas-dot-grid" id="viewport">
           <div class="world" id="world">
             <svg class="edge-layer" id="edge-layer" aria-hidden="true"></svg>
-            <div class="groups-layer" id="groups-layer"></div>
+            <div
+              class="groups-layer"
+              id="groups-layer"
+              role="tree"
+              aria-label="Folder graph"
+              aria-multiselectable="true"
+            ></div>
           </div>
 
           <section class="welcome" id="welcome" aria-labelledby="welcome-title">
@@ -230,6 +245,13 @@
         <span class="toast__text" id="toast-text"></span>
         <button type="button" class="toast__action" id="toast-action" hidden></button>
       </div>
+
+      <div
+        class="sr-only"
+        id="announcer"
+        aria-live="polite"
+        aria-atomic="true"
+      ></div>
     </div>
 
     <div class="drag-ghost" id="drag-ghost" aria-hidden="true" hidden>

@@ -11,10 +11,24 @@ use foldgraph::core::journal::JournalEntry;
 use foldgraph::core::plan::{ApplyResult, ImportItem, Operation, OperationPlan};
 use foldgraph::core::roots::RootInfo;
 use foldgraph::core::scan::{DirListing, GraphSnapshot};
-use foldgraph::core::settings::RootSettings;
+use foldgraph::core::settings::{AppSettings, RootSettings, SettingsPatch};
+use foldgraph::core::window_state::WindowGeometry;
 use foldgraph::state::AppState;
 use serde::Serialize;
 use tauri::{Emitter, Manager, State};
+
+use crate::menu::{MenuHandles, MenuState};
+
+/// Rebuild the Go → Recents submenu from the registry after a change.
+fn refresh_recents_menu(app: &tauri::AppHandle) {
+    let Some(handles) = app.try_state::<MenuHandles>() else {
+        return;
+    };
+    let recents = app.state::<AppState>().recents();
+    if let Err(error) = handles.set_recents(&recents) {
+        eprintln!("foldgraph menu: could not refresh recents: {error}");
+    }
+}
 
 /// Application identity returned to the renderer.
 #[derive(Debug, Serialize)]
@@ -35,29 +49,48 @@ pub fn app_info() -> AppInfo {
 
 /// Show the native folder picker and open the chosen folder.
 #[tauri::command]
-pub fn pick_folder(state: State<'_, AppState>) -> Result<Option<RootInfo>, String> {
+pub fn pick_folder(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Option<RootInfo>, String> {
     match rfd::FileDialog::new()
         .set_title("Open Folder")
         .pick_folder()
     {
-        Some(path) => state.open_root(path).map(Some),
+        Some(path) => {
+            let info = state.open_root(path).map(Some)?;
+            refresh_recents_menu(&app);
+            Ok(info)
+        }
         None => Ok(None),
     }
 }
 
 /// Open a folder by path.
 #[tauri::command]
-pub fn open_root(path: String, state: State<'_, AppState>) -> Result<RootInfo, String> {
+pub fn open_root(
+    app: tauri::AppHandle,
+    path: String,
+    state: State<'_, AppState>,
+) -> Result<RootInfo, String> {
     if path.trim().is_empty() {
         return Err("open_root: choose a folder first".to_owned());
     }
-    state.open_root(Path::new(&path))
+    let info = state.open_root(Path::new(&path))?;
+    refresh_recents_menu(&app);
+    Ok(info)
 }
 
 /// Close an open root.
 #[tauri::command]
-pub fn close_root(root_id: String, state: State<'_, AppState>) -> Result<(), String> {
-    state.close_root(&root_id)
+pub fn close_root(
+    app: tauri::AppHandle,
+    root_id: String,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    state.close_root(&root_id)?;
+    refresh_recents_menu(&app);
+    Ok(())
 }
 
 /// Recent roots, most recently opened first.
@@ -224,4 +257,49 @@ pub fn set_root_automation(
 pub fn stop_plan(plan_id: String, state: State<'_, AppState>) -> Result<(), String> {
     state.stop_plan(&plan_id);
     Ok(())
+}
+
+/// App preferences (depth, filters, trash confirmation, animations, first run).
+#[tauri::command]
+pub fn app_settings(state: State<'_, AppState>) -> Result<AppSettings, String> {
+    Ok(state.app_settings())
+}
+
+/// Apply a partial preferences update and persist it in app data.
+#[tauri::command]
+pub fn update_settings(
+    patch: SettingsPatch,
+    state: State<'_, AppState>,
+) -> Result<AppSettings, String> {
+    state.update_settings(patch)
+}
+
+/// Clear the recent-folder list and launch pointer without closing the root.
+#[tauri::command]
+pub fn reset_recents(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    state.reset_recents()?;
+    refresh_recents_menu(&app);
+    Ok(())
+}
+
+/// Saved window geometry, or `null` on a fresh profile.
+#[tauri::command]
+pub fn window_state(state: State<'_, AppState>) -> Result<Option<WindowGeometry>, String> {
+    Ok(state.window_state())
+}
+
+/// Persist window geometry in app data.
+#[tauri::command]
+pub fn save_window_state(
+    geometry: WindowGeometry,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    state.save_window_state(geometry)
+}
+
+/// Update the native menu's enabled and checked state from the renderer.
+#[tauri::command]
+pub fn set_menu_state(menu: State<'_, MenuHandles>, state: MenuState) -> Result<(), String> {
+    menu.set_state(&state)
+        .map_err(|error| format!("set_menu_state: {error}"))
 }

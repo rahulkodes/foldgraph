@@ -511,6 +511,36 @@ export function hideToast() {
   clearTimeout(toastTimer);
 }
 
+/* -------------------------------------------------------------- announcer */
+
+let announceTimer = 0;
+
+/**
+ * Speak one short message through the single live region. Toasts stay visual;
+ * this is the screen-reader channel, so a message is never announced twice.
+ * @param {string} message
+ * @param {{ assertive?: boolean }} [options]
+ */
+export function announce(message, { assertive = false } = {}) {
+  const region = document.getElementById("announcer");
+  if (!region || !message) return;
+  region.setAttribute("aria-live", assertive ? "assertive" : "polite");
+  region.textContent = "";
+  clearTimeout(announceTimer);
+  announceTimer = setTimeout(() => {
+    region.textContent = String(message);
+  }, 40);
+}
+
+/** Announce a selection change with the row's kind. */
+export function announceSelection(node) {
+  if (!node) {
+    announce("Selection cleared");
+    return;
+  }
+  announce(`Selected ${node.name}, ${kindLabel(node)}`);
+}
+
 /**
  * Show the root-recovery banner, or hide it with `null`.
  * @param {{ kind: string, message: string } | null} banner
@@ -574,6 +604,7 @@ export function renderHistory({ canUndo, canRedo, undoLabel, redoLabel }) {
 /* ---------------------------------------------------------- context menu */
 
 let contextMenuCleanup = null;
+let contextMenuOpener = null;
 
 /**
  * Show the DOM context menu at a viewport position.
@@ -584,6 +615,8 @@ export function showContextMenu({ x, y, items }) {
   const menu = document.getElementById("context-menu");
   if (!menu) return;
   menu.replaceChildren();
+  contextMenuOpener =
+    document.activeElement instanceof HTMLElement ? document.activeElement : null;
 
   for (const item of items) {
     if (item.separator) {
@@ -611,6 +644,7 @@ export function showContextMenu({ x, y, items }) {
       hideContextMenu();
       item.action?.();
     });
+    button.addEventListener("focus", () => button.scrollIntoView({ block: "nearest" }));
     menu.appendChild(button);
   }
 
@@ -622,11 +656,38 @@ export function showContextMenu({ x, y, items }) {
   const onPointer = (event) => {
     if (!menu.contains(event.target)) hideContextMenu();
   };
+  const menuItems = () =>
+    [...menu.querySelectorAll(".context-menu__item:not(:disabled)")];
   const onKey = (event) => {
     if (event.key === "Escape") {
       event.preventDefault();
       event.stopPropagation();
       hideContextMenu();
+      return;
+    }
+    if (event.key === "Tab") {
+      // A menu is one focus scope; Tab cycles inside it instead of leaving.
+      event.preventDefault();
+      const items = menuItems();
+      if (items.length === 0) return;
+      const index = items.indexOf(document.activeElement);
+      const delta = event.shiftKey ? -1 : 1;
+      items[(index + delta + items.length) % items.length]?.focus();
+      return;
+    }
+    if (["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) {
+      event.preventDefault();
+      const items = menuItems();
+      if (items.length === 0) return;
+      const index = items.indexOf(document.activeElement);
+      const next =
+        event.key === "Home"
+          ? 0
+          : event.key === "End"
+            ? items.length - 1
+            : (index + (event.key === "ArrowDown" ? 1 : -1) + items.length) %
+              items.length;
+      items[next]?.focus();
     }
   };
   const onBlur = () => hideContextMenu();
@@ -649,18 +710,62 @@ export function showContextMenu({ x, y, items }) {
   menu.querySelector(".context-menu__item:not(:disabled)")?.focus();
 }
 
-/** Hide the DOM context menu. */
+/** Hide the DOM context menu and return focus to its opener. */
 export function hideContextMenu() {
   const menu = document.getElementById("context-menu");
+  const wasOpen = Boolean(menu && !menu.hidden);
   if (menu) menu.hidden = true;
   contextMenuCleanup?.();
   contextMenuCleanup = null;
+  if (wasOpen && contextMenuOpener?.isConnected) {
+    contextMenuOpener.focus({ preventScroll: true });
+  }
+  contextMenuOpener = null;
 }
 
 /* ------------------------------------------------------------------ sheets */
 
 let sheetState = null;
 let sheetWired = false;
+
+/**
+ * Keep Tab inside a modal layer and remember what to focus on close. Returns a
+ * release function; the caller owns Escape handling.
+ */
+function trapFocus(layer) {
+  const previous =
+    document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  const focusables = () =>
+    [...layer.querySelectorAll(
+      'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])',
+    )].filter((element) => element.getClientRects().length > 0);
+
+  const onKey = (event) => {
+    if (event.key !== "Tab") return;
+    const elements = focusables();
+    if (elements.length === 0) {
+      event.preventDefault();
+      return;
+    }
+    const first = elements[0];
+    const last = elements[elements.length - 1];
+    if (event.shiftKey && document.activeElement === first) {
+      event.preventDefault();
+      last.focus();
+    } else if (!event.shiftKey && document.activeElement === last) {
+      event.preventDefault();
+      first.focus();
+    }
+  };
+  document.addEventListener("keydown", onKey, true);
+
+  return () => {
+    document.removeEventListener("keydown", onKey, true);
+    if (previous?.isConnected) {
+      previous.focus({ preventScroll: true });
+    }
+  };
+}
 
 function ensureSheetWiring() {
   if (sheetWired) return;
@@ -713,7 +818,8 @@ function openSheet({ title, body, footer = [], dismissible = true, onDismiss }) 
     }
   };
   document.addEventListener("keydown", onKey, true);
-  sheetState = { dismissible, onDismiss, onKey };
+  const releaseFocus = trapFocus(layer);
+  sheetState = { dismissible, onDismiss, onKey, releaseFocus };
   const focusTarget =
     footer.find((button) => button.classList?.contains("button--primary")) ??
     footer.find((button) => !button.disabled);
@@ -726,9 +832,10 @@ export function closeSheet() {
   const layer = document.getElementById("sheet-layer");
   if (layer) layer.hidden = true;
   if (!sheetState) return;
-  const { onDismiss, onKey } = sheetState;
+  const { onDismiss, onKey, releaseFocus } = sheetState;
   sheetState = null;
   document.removeEventListener("keydown", onKey, true);
+  releaseFocus?.();
   onDismiss?.();
 }
 
@@ -1205,6 +1312,260 @@ export function showMoveToSheet({ folders, exclude, currentDir = null }) {
   });
 }
 
+/**
+ * Settings sheet. Controls update the store only through the callbacks, and
+ * each callback resolves `true` when the change persisted; a rejected change
+ * puts the control back where it was.
+ *
+ * @param {object} options
+ * @param {{ defaultDepth: number, showFiles: boolean, showHidden: boolean, confirmTrash: boolean, animations: boolean }} options.settings
+ * @param {{ name: string, path: string } | null} options.root
+ * @param {boolean} options.automationEnabled
+ * @param {(patch: object) => Promise<boolean>} options.onChange
+ * @param {(enabled: boolean) => Promise<boolean>} options.onAutomationChange
+ * @param {() => Promise<boolean>} options.onResetRecents
+ */
+export function showSettingsSheet({
+  settings,
+  root,
+  automationEnabled,
+  onChange,
+  onAutomationChange,
+  onResetRecents,
+}) {
+  const body = document.createElement("div");
+  body.className = "settings-sheet";
+
+  const section = (title) => {
+    const element = document.createElement("section");
+    element.className = "settings-section";
+    const heading = document.createElement("h3");
+    heading.className = "settings-section__title";
+    heading.textContent = title;
+    element.appendChild(heading);
+    body.appendChild(element);
+    return element;
+  };
+
+  const row = (parent, label, note) => {
+    const wrapper = document.createElement("label");
+    wrapper.className = "settings-row";
+    const text = document.createElement("span");
+    text.className = "settings-row__text";
+    const name = document.createElement("span");
+    name.className = "settings-row__label";
+    name.textContent = label;
+    text.appendChild(name);
+    if (note) {
+      const detail = document.createElement("span");
+      detail.className = "settings-row__note";
+      detail.textContent = note;
+      text.appendChild(detail);
+    }
+    wrapper.appendChild(text);
+    parent.appendChild(wrapper);
+    return wrapper;
+  };
+
+  const toggle = (parent, label, note, initial, apply) => {
+    const wrapper = row(parent, label, note);
+    const input = document.createElement("input");
+    input.type = "checkbox";
+    input.className = "settings-toggle";
+    input.checked = Boolean(initial);
+    let current = Boolean(initial);
+    input.addEventListener("change", async () => {
+      const next = input.checked;
+      input.disabled = true;
+      const saved = await apply(next);
+      input.disabled = false;
+      if (saved === false) input.checked = current;
+      else current = next;
+    });
+    wrapper.appendChild(input);
+    return input;
+  };
+
+  const view = section("View");
+  const depthRow = row(
+    view,
+    "Initial depth",
+    "How many folder levels open when you choose a folder. Applies to the next folder you open.",
+  );
+  const depth = document.createElement("select");
+  depth.className = "settings-select";
+  depth.setAttribute("aria-label", "Initial depth");
+  for (let value = 1; value <= 5; value += 1) {
+    const option = document.createElement("option");
+    option.value = String(value);
+    option.textContent = `${value} level${value === 1 ? "" : "s"}`;
+    depth.appendChild(option);
+  }
+  let currentDepth = Number(settings.defaultDepth) || 2;
+  depth.value = String(currentDepth);
+  depth.addEventListener("change", async () => {
+    const next = Number(depth.value);
+    depth.disabled = true;
+    const saved = await onChange({ defaultDepth: next });
+    depth.disabled = false;
+    if (saved === false) depth.value = String(currentDepth);
+    else currentDepth = next;
+  });
+  depthRow.appendChild(depth);
+
+  toggle(
+    view,
+    "Show files",
+    "Include files as leaves in the graph.",
+    settings.showFiles,
+    (value) => onChange({ showFiles: value }),
+  );
+  toggle(
+    view,
+    "Show hidden items",
+    "Include dotfiles and other hidden items.",
+    settings.showHidden,
+    (value) => onChange({ showHidden: value }),
+  );
+  toggle(
+    view,
+    "Animate the graph",
+    "Turn off to remove transitions. The system reduced-motion preference always wins.",
+    settings.animations,
+    (value) => onChange({ animations: value }),
+  );
+
+  const safety = section("Safety");
+  toggle(
+    safety,
+    "Confirm before moving to Trash",
+    "Ask every time, including single files. Trash steps are not undoable; the items stay in the system Trash.",
+    settings.confirmTrash,
+    (value) => onChange({ confirmTrash: value }),
+  );
+
+  const automation = section("Automation");
+  if (root) {
+    toggle(
+      automation,
+      `Allow automation for ${root.name}`,
+      `${root.path}. Off by default; an agent plan still needs this opt-in before it can apply.`,
+      automationEnabled,
+      (value) => onAutomationChange(value),
+    );
+  } else {
+    const empty = document.createElement("p");
+    empty.className = "settings-empty";
+    empty.textContent = "Open a folder to choose its automation opt-in.";
+    automation.appendChild(empty);
+  }
+
+  const maintenance = section("Recent folders");
+  const resetRow = document.createElement("div");
+  resetRow.className = "settings-row";
+  const resetText = document.createElement("span");
+  resetText.className = "settings-row__text";
+  const resetLabel = document.createElement("span");
+  resetLabel.className = "settings-row__label";
+  resetLabel.textContent = "Reset recents";
+  const resetNote = document.createElement("span");
+  resetNote.className = "settings-row__note";
+  resetNote.textContent =
+    "Clear the recent-folder list and the folder that reopens at launch. The open folder stays open until you quit.";
+  resetText.append(resetLabel, resetNote);
+  const reset = sheetButton("Reset…", {
+    destructive: true,
+    onClick: async () => {
+      reset.disabled = true;
+      const saved = await onResetRecents();
+      if (saved) {
+        reset.textContent = "Reset";
+        reset.disabled = true;
+        resetNote.textContent = "Recents cleared. The next launch starts at the welcome screen.";
+      } else {
+        reset.disabled = false;
+      }
+    },
+  });
+  resetRow.append(resetText, reset);
+  maintenance.appendChild(resetRow);
+
+  openSheet({
+    title: "Settings",
+    body,
+    footer: [sheetButton("Close", { primary: true, onClick: () => closeSheet() })],
+    dismissible: true,
+  });
+}
+
+/**
+ * One-time first-run sheet. Dismissal (Continue, Escape, close button, or a
+ * click outside) is the completion signal, so it never opens twice.
+ * @param {{ onComplete: () => void }} options
+ */
+export function showFirstRunSheet({ onComplete }) {
+  let completed = false;
+  const finish = () => {
+    if (completed) return;
+    completed = true;
+    onComplete?.();
+  };
+
+  const body = document.createElement("div");
+  body.className = "first-run";
+
+  const intro = document.createElement("p");
+  intro.className = "first-run__lede";
+  intro.textContent =
+    "FoldGraph shows a folder as a graph you can fold, navigate, and reorganize.";
+  body.appendChild(intro);
+
+  const points = [
+    [
+      "It reads only the folders you choose",
+      "The app lists one directory at a time through Rust commands. It never scans the rest of your disk.",
+    ],
+    [
+      "Changes are planned, then approved",
+      "Moves, copies, renames, new folders, and trash steps are validated in Rust. Nothing is applied until you approve the plan.",
+    ],
+    [
+      "Everything stays on this Mac",
+      "There are no accounts, no uploads, no telemetry, and no network listeners. Settings and the journal live in the app-data folder.",
+    ],
+    [
+      "macOS may ask for folder access",
+      `The first time you open Desktop, Documents, Downloads, or another protected folder, macOS may show a permission prompt. If access is denied, grant it in System Settings → Privacy & Security → Files and Folders; the app will not loop prompts.`,
+    ],
+  ];
+  const list = document.createElement("dl");
+  list.className = "first-run__points";
+  for (const [title, text] of points) {
+    const term = document.createElement("dt");
+    term.textContent = title;
+    const detail = document.createElement("dd");
+    detail.textContent = text;
+    list.append(term, detail);
+  }
+  body.appendChild(list);
+
+  const note = document.createElement("p");
+  note.className = "first-run__note";
+  note.textContent =
+    "You can change the initial depth, filters, trash confirmation, and animations later in Settings.";
+  body.appendChild(note);
+
+  openSheet({
+    title: "Welcome to FoldGraph",
+    body,
+    footer: [
+      sheetButton("Continue", { primary: true, onClick: () => closeSheet() }),
+    ],
+    dismissible: true,
+    onDismiss: finish,
+  });
+}
+
 /* --------------------------------------------------------------- progress */
 
 let activeProgressClose = null;
@@ -1272,6 +1633,7 @@ export function openProgress({ plan, onStop }) {
 
   layer.hidden = false;
   timer = 0;
+  const releaseFocus = trapFocus(layer);
 
   const onKey = (event) => {
     if (event.key === "Escape") {
@@ -1355,6 +1717,7 @@ export function openProgress({ plan, onStop }) {
     closed = true;
     clearTimeout(timer);
     document.removeEventListener("keydown", onKey, true);
+    releaseFocus();
     layer.hidden = true;
     list.replaceChildren();
     footer.replaceChildren();
