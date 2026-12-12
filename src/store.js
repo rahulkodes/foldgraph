@@ -57,15 +57,17 @@ export const state = {
   details: null,
   detailsError: null,
   detailsLoading: false,
-  filters: { showFiles: false, showHidden: false },
+  filters: { showFiles: true, showHidden: false },
   /**
    * Persisted app preferences. `app.js` loads these from Rust before the first
    * scan; the sheet writes them straight back through `update_settings`.
-   * @type {{ defaultDepth: number, showFiles: boolean, showHidden: boolean, confirmTrash: boolean, animations: boolean, firstRunComplete: boolean }}
+   * @type {{ defaultDepth: number, focusDepth: number, loadBatchSize: number, showFiles: boolean, showHidden: boolean, confirmTrash: boolean, animations: boolean, firstRunComplete: boolean }}
    */
   settings: {
-    defaultDepth: 2,
-    showFiles: false,
+    defaultDepth: 10,
+    focusDepth: 4,
+    loadBatchSize: 10,
+    showFiles: true,
     showHidden: false,
     confirmTrash: true,
     animations: true,

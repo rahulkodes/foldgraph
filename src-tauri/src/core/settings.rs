@@ -18,13 +18,31 @@ pub const SETTINGS_FILE: &str = "settings.json";
 
 /// Smallest and largest accepted initial auto-expansion depth.
 pub const MIN_DEFAULT_DEPTH: u8 = 1;
-pub const MAX_DEFAULT_DEPTH: u8 = 5;
+pub const MAX_DEFAULT_DEPTH: u8 = 20;
 
-/// Root plus one level of children, matching the M1 default view.
-pub const DEFAULT_DEPTH: u8 = 2;
+/// Files and folders down to ten levels are loaded when a root opens.
+pub const DEFAULT_DEPTH: u8 = 10;
+
+/// Smallest and largest accepted focus depth (levels fitted on open).
+pub const MIN_FOCUS_DEPTH: u8 = 1;
+pub const MAX_FOCUS_DEPTH: u8 = 20;
+pub const DEFAULT_FOCUS_DEPTH: u8 = 4;
+
+/// Smallest and largest accepted "Load more" batch size.
+pub const MIN_LOAD_BATCH_SIZE: u8 = 1;
+pub const MAX_LOAD_BATCH_SIZE: u8 = 20;
+pub const DEFAULT_LOAD_BATCH_SIZE: u8 = 10;
 
 fn default_depth() -> u8 {
     DEFAULT_DEPTH
+}
+
+fn default_focus_depth() -> u8 {
+    DEFAULT_FOCUS_DEPTH
+}
+
+fn default_load_batch_size() -> u8 {
+    DEFAULT_LOAD_BATCH_SIZE
 }
 
 fn default_true() -> bool {
@@ -42,7 +60,11 @@ pub struct SettingsData {
     pub automation_roots: Vec<String>,
     #[serde(default = "default_depth")]
     pub default_depth: u8,
-    #[serde(default)]
+    #[serde(default = "default_focus_depth")]
+    pub focus_depth: u8,
+    #[serde(default = "default_load_batch_size")]
+    pub load_batch_size: u8,
+    #[serde(default = "default_true")]
     pub show_files: bool,
     #[serde(default)]
     pub show_hidden: bool,
@@ -59,7 +81,9 @@ impl Default for SettingsData {
         Self {
             automation_roots: Vec::new(),
             default_depth: DEFAULT_DEPTH,
-            show_files: false,
+            focus_depth: DEFAULT_FOCUS_DEPTH,
+            load_batch_size: DEFAULT_LOAD_BATCH_SIZE,
+            show_files: true,
             show_hidden: false,
             confirm_trash: true,
             animations: true,
@@ -72,6 +96,8 @@ impl From<&SettingsData> for AppSettings {
     fn from(data: &SettingsData) -> Self {
         Self {
             default_depth: data.default_depth,
+            focus_depth: data.focus_depth,
+            load_batch_size: data.load_batch_size,
             show_files: data.show_files,
             show_hidden: data.show_hidden,
             confirm_trash: data.confirm_trash,
@@ -86,6 +112,8 @@ impl From<&SettingsData> for AppSettings {
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
     pub default_depth: u8,
+    pub focus_depth: u8,
+    pub load_batch_size: u8,
     pub show_files: bool,
     pub show_hidden: bool,
     pub confirm_trash: bool,
@@ -99,6 +127,10 @@ pub struct AppSettings {
 pub struct SettingsPatch {
     #[serde(default)]
     pub default_depth: Option<u8>,
+    #[serde(default)]
+    pub focus_depth: Option<u8>,
+    #[serde(default)]
+    pub load_batch_size: Option<u8>,
     #[serde(default)]
     pub show_files: Option<bool>,
     #[serde(default)]
@@ -168,10 +200,14 @@ impl SettingsStore {
             .and_then(|bytes| serde_json::from_slice::<SettingsData>(&bytes).ok())
             .unwrap_or_default();
         // A hand-edited or older file may carry an out-of-range depth; the UI
-        // only offers 1–5, so normalize instead of serving an impossible view.
+        // only offers 1–20, so normalize instead of serving an impossible view.
         data.default_depth = data
             .default_depth
             .clamp(MIN_DEFAULT_DEPTH, MAX_DEFAULT_DEPTH);
+        data.focus_depth = data.focus_depth.clamp(MIN_FOCUS_DEPTH, MAX_FOCUS_DEPTH);
+        data.load_batch_size = data
+            .load_batch_size
+            .clamp(MIN_LOAD_BATCH_SIZE, MAX_LOAD_BATCH_SIZE);
         let roots = roots_from(&data);
         Self { file, data, roots }
     }
@@ -215,10 +251,30 @@ impl SettingsStore {
                 ));
             }
         }
+        if let Some(depth) = patch.focus_depth {
+            if !(MIN_FOCUS_DEPTH..=MAX_FOCUS_DEPTH).contains(&depth) {
+                return Err(format!(
+                    "focus depth must be between {MIN_FOCUS_DEPTH} and {MAX_FOCUS_DEPTH}"
+                ));
+            }
+        }
+        if let Some(size) = patch.load_batch_size {
+            if !(MIN_LOAD_BATCH_SIZE..=MAX_LOAD_BATCH_SIZE).contains(&size) {
+                return Err(format!(
+                    "load batch size must be between {MIN_LOAD_BATCH_SIZE} and {MAX_LOAD_BATCH_SIZE}"
+                ));
+            }
+        }
 
         let mut next = self.data.clone();
         if let Some(depth) = patch.default_depth {
             next.default_depth = depth;
+        }
+        if let Some(depth) = patch.focus_depth {
+            next.focus_depth = depth;
+        }
+        if let Some(size) = patch.load_batch_size {
+            next.load_batch_size = size;
         }
         if let Some(show_files) = patch.show_files {
             next.show_files = show_files;
