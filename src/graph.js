@@ -73,28 +73,47 @@ function measure(group, editing) {
     : HEADER_HEIGHT + GROUP_PADDING * 2 + slots * ROW_HEIGHT;
 
   const children = [];
-  let subtreeHeight = ownHeight;
   if (!group.folded) {
-    let previousBottom = 0;
+    let cursor = 0;
     for (const child of group.children) {
       const childMeasure = measure(child, editing);
-      const rowIndex = group.rows.findIndex((row) => row.node.path === child.path);
-      const anchor = HEADER_HEIGHT + GROUP_PADDING + Math.max(rowIndex, 0) * ROW_HEIGHT;
-      const top =
-        children.length === 0 ? anchor : Math.max(anchor, previousBottom + SIBLING_GAP);
-      childMeasure.relTop = top;
-      previousBottom = top + childMeasure.subtreeHeight;
-      subtreeHeight = Math.max(subtreeHeight, previousBottom);
+      childMeasure.relTop = cursor;
+      cursor += childMeasure.subtreeHeight + SIBLING_GAP;
       children.push(childMeasure);
     }
   }
 
-  return { group, ownHeight, subtreeHeight, children, relTop: 0 };
+  // A parent card is centred on the span of its direct children's cards, not
+  // anchored to its first row. The span can sit above the subtree origin when
+  // children extend further down than up; normalize so every subtree starts
+  // at y=0 and the root render needs no negative-coordinate clipping.
+  let ownTop = 0;
+  if (children.length > 0) {
+    const first = children[0];
+    const last = children[children.length - 1];
+    const spanTop = first.relTop + first.ownTop;
+    const spanBottom = last.relTop + last.ownTop + last.ownHeight;
+    ownTop = (spanTop + spanBottom) / 2 - HEADER_HEIGHT / 2;
+  }
+  if (ownTop < 0) {
+    const shift = -ownTop;
+    ownTop = 0;
+    for (const child of children) child.relTop += shift;
+  }
+
+  let subtreeHeight = ownTop + ownHeight;
+  if (children.length > 0) {
+    const last = children[children.length - 1];
+    subtreeHeight = Math.max(subtreeHeight, last.relTop + last.subtreeHeight);
+  }
+
+  return { group, ownHeight, ownTop, subtreeHeight, children, relTop: 0 };
 }
 
 function place(measured, x, y, groups, rows, edges) {
   const group = measured.group;
-  groups.push({ ...group, x, y, width: COLUMN_WIDTH, height: measured.ownHeight });
+  const top = y + measured.ownTop;
+  groups.push({ ...group, x, y: top, width: COLUMN_WIDTH, height: measured.ownHeight });
 
   if (group.folded) return;
 
@@ -104,7 +123,7 @@ function place(measured, x, y, groups, rows, edges) {
       dir: group.path,
       expanded: row.expanded,
       x: x + ROW_INSET,
-      y: y + HEADER_HEIGHT + GROUP_PADDING + index * ROW_HEIGHT,
+      y: top + HEADER_HEIGHT + GROUP_PADDING + index * ROW_HEIGHT,
       width: COLUMN_WIDTH - ROW_INSET * 2,
       height: ROW_HEIGHT,
     });
@@ -112,20 +131,21 @@ function place(measured, x, y, groups, rows, edges) {
 
   for (const child of measured.children) {
     const rowIndex = group.rows.findIndex((row) => row.node.path === child.group.path);
+    const childOrigin = y + child.relTop;
     edges.push({
       from: group.path,
       childPath: child.group.path,
       x1: x + COLUMN_WIDTH - ROW_INSET,
       y1:
-        y +
+        top +
         HEADER_HEIGHT +
         GROUP_PADDING +
         Math.max(rowIndex, 0) * ROW_HEIGHT +
         ROW_HEIGHT / 2,
       x2: x + COLUMN_PITCH,
-      y2: y + child.relTop + HEADER_HEIGHT / 2,
+      y2: childOrigin + child.ownTop + HEADER_HEIGHT / 2,
     });
-    place(child, x + COLUMN_PITCH, y + child.relTop, groups, rows, edges);
+    place(child, x + COLUMN_PITCH, childOrigin, groups, rows, edges);
   }
 }
 
@@ -350,10 +370,17 @@ export function createGraphView(options) {
     onZoomChange?.(Math.round(scale * 100));
   }
 
-  function fit() {
+  /**
+   * Fit the viewport. Pass `maxDepth` to frame only group cards at or above
+   * that layout depth (0 is the root); the Fit button and Cmd/Ctrl+0 fit the
+   * whole loaded tree.
+   * @param {{ maxDepth?: number | null }} [options]
+   */
+  function fit({ maxDepth = null } = {}) {
     const rect = viewport.getBoundingClientRect();
-    const width = Math.max(layout.width, 1);
-    const height = Math.max(layout.height, 1);
+    const bounds = fitBounds(maxDepth);
+    const width = Math.max(bounds.width, 1);
+    const height = Math.max(bounds.height, 1);
     const padding = 56;
     const fitScale = Math.min(
       1,
@@ -362,10 +389,32 @@ export function createGraphView(options) {
     );
     scale = clampScale(fitScale);
     pan = {
-      x: (rect.width - width * scale) / 2,
-      y: (rect.height - height * scale) / 2,
+      x: (rect.width - width * scale) / 2 - bounds.x * scale,
+      y: (rect.height - height * scale) / 2 - bounds.y * scale,
     };
     applyTransform();
+  }
+
+  /** Bounding box of all cards, or just the shallow ones for a focus fit. */
+  function fitBounds(maxDepth) {
+    const groups =
+      maxDepth == null
+        ? layout.groups
+        : layout.groups.filter((group) => group.depth <= maxDepth);
+    if (groups.length === 0) {
+      return { x: 0, y: 0, width: layout.width, height: layout.height };
+    }
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (const group of groups) {
+      minX = Math.min(minX, group.x);
+      minY = Math.min(minY, group.y);
+      maxX = Math.max(maxX, group.x + COLUMN_WIDTH);
+      maxY = Math.max(maxY, group.y + group.height);
+    }
+    return { x: minX, y: minY, width: maxX - minX, height: maxY - minY };
   }
 
   function zoomBy(factor) {

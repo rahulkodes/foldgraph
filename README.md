@@ -26,7 +26,13 @@ The packaged macOS build opening a synthetic fixture (no personal paths or real 
 branch-group graph:
 
 - Deterministic post-order layout over the visible tree (204 px columns, 28 px rows, 290 px
-  column pitch, 12 px sibling gap, 4 px group padding).
+  column pitch, 12 px sibling gap, 4 px group padding). Every parent card is centred on the span
+  of its direct children's cards and stays centred through expansion, collapse, fold, drag, and
+  filter changes.
+- Files are visible by default. Opening a root loads files and folders down to 10 levels (1–20
+  configurable), fits the viewport to the first 4 levels (focus depth configurable), and shows a
+  load HUD with `Loaded N levels`, `Load 10 more` (batch size configurable), and `Load all` under
+  a 20-level / 10,000-node safety cap.
 - One DOM group per directory and one inline `<svg>` for edges; real OS icons from `get_icon`;
   symlink, package, hidden, lock, and cloud badges.
 - Fold controls, lazy folder expansion, pan, wheel zoom 0.25×–2×, fit, `Cmd/Ctrl+0`, 20 px dot
@@ -95,9 +101,11 @@ documentation:
   channels cannot double-fire. Enabled and checked items follow selection, undo/redo, filters,
   inspector, and root state; Go → Recents is rebuilt whenever the recents list changes.
 - The node context menu keeps the nine T5 actions and adds arrow/Home/End/Enter/Tab/Escape handling.
-- Settings sheet: initial depth 1–5, show files, show hidden, confirm before Trash, animations,
-  per-root automation, and reset recents. Values persist to `app_data_dir/settings.json`; a file
-  written before M4 (automation roots only) still loads. Failed writes roll the UI back.
+- Settings sheet: initial depth 1–20 (default 10), focus depth 1–20 (default 4), load batch size
+  1–20 (default 10), show files (on by default), show hidden, confirm before Trash, animations,
+  per-root automation, and reset recents. Values persist to `app_data_dir/settings.json`; an
+  older file with explicit `defaultDepth` or `showFiles` keeps those values, while missing fields
+  take the new defaults. Failed writes roll the UI back.
 - Keyboard navigation over the visible graph in layout order: Up/Down, Left/Right
   (collapse-or-parent, expand-or-first-child), Home/End, Return rename, Space opens the inspector
   preview, Numpad Enter or Cmd/Ctrl+Down opens the item, Cmd/Ctrl+Delete trashes with confirmation,
@@ -162,8 +170,9 @@ filesystem API.
 ## Stack
 
 - **Tauri 2** desktop shell; the Rust backend owns every OS and filesystem operation.
-- **Vanilla JavaScript (ES modules) + plain CSS** in `src/`, served as static assets. No npm,
-  bundler, TypeScript, or React/Vue/Svelte.
+- **Vanilla JavaScript (ES modules) + plain CSS** in `src/`, served as static assets. No npm
+  dependencies, bundler, TypeScript, or React/Vue/Svelte. The root `package.json` only marks the
+  sources as ES modules for `node --test`; there is no install step.
 - Rust crates: `tauri` 2, `serde`, `serde_json`, `rfd`, `file_icon_provider`, `trash`, `notify`,
   `uuid`, `chrono`, and `opener` (validated paths only). `tauri-build` is the build dependency.
 - `src-tauri/src/core` stays free of `tauri` imports so scanning and the future agent adapter
@@ -254,6 +263,12 @@ cargo fmt --check
 cargo clippy -- -D warnings          # this repo also verifies --all-targets
 cargo test
 cargo tauri build                    # release bundle for the current platform
+```
+
+Run the pure layout regression test from the repository root:
+
+```bash
+node --test scripts/layout-test.mjs
 ```
 
 Tests create temporary trees only; they never touch real user folders. The renderer has no
@@ -506,10 +521,11 @@ exercise a clean profile.
 3. Focus: use Shift+F10 for the context menu, then arrow/Home/End/Tab/Enter/Escape. Tab into the
    graph reaches one tree item, and focus returns to the affected node after rename, move, undo,
    and sheet dismissal.
-4. Settings: set initial depth 1 and reopen a folder (root only), then depth 5 (four expanded
-   levels). Toggle files, hidden, trash confirmation, and animations; restart and confirm each
-   survives. Confirm the animations toggle stops transitions, and with macOS Reduce Motion on,
-   stops them regardless. Reset recents: the next launch shows the welcome screen with no recents.
+4. Settings: set initial depth 1 and reopen a folder (root only), then depth 10 (nine expanded
+   levels) with focus depth 4 and load batch size 2; toggle files, hidden, trash confirmation,
+   and animations; restart and confirm each survives. Confirm the animations toggle stops
+   transitions, and with macOS Reduce Motion on, stops them regardless. Reset recents: the next
+   launch shows the welcome screen with no recents.
 5. First run: with a clean profile the sheet appears once; Continue/Escape/close/outside-click all
    dismiss it, `settings.json` then has `firstRunComplete: true`, and it never appears again.
 6. Accessibility: VoiceOver reads tree level/expanded/selected state, the polite announcements for
@@ -522,6 +538,27 @@ exercise a clean profile.
    not swallow its buttons; Windows/Linux keep native frames. The Dock/Finder icon is the
    FoldGraph mark on every platform.
 9. Regression: rerun the T3/T5/T6 checks above and the renderer harness below.
+
+### Graph loading and centred parents QA (RKS-46)
+
+Create a fixture with a `EZNITY` root, two expanded child groups (`ai-video-editor` with four
+nested folders and `eznity.ai` with fourteen), plus files at every level.
+
+1. Open `EZNITY`: files and folders appear without touching the toolbar; the load HUD reads
+   `Loaded 10 levels` (or the deepest real level for a shallow tree) and the viewport is fitted to
+   levels 1–4 while deeper data is already rendered.
+2. Click `Load 10 more`: exactly one more batch is listed, the HUD count advances, and the
+   viewport keeps its pan/zoom. Click `Load all`: loading continues to 20 levels or 10,000 nodes
+   and the HUD shows the matching safety-cap note.
+3. Select rows, pan, and zoom while a batch is running; the graph stays interactive and the
+   window never blocks.
+4. Confirm the `EZNITY` header sits at the vertical midpoint of the `ai-video-editor` and
+   `eznity.ai` cards (attach a before/after screenshot), and that nested parents are centred
+   recursively. Fold, unfold, expand, collapse, drag, rename, and toggle files/hidden; the
+   centring recomputes with no overlapping cards.
+5. Change initial depth, focus depth, and load batch size in Settings, restart, and confirm all
+   three persist. A legacy `settings.json` with explicit `defaultDepth: 2` and
+   `showFiles: false` keeps those values.
 
 ### Packaged-app QA (T9)
 

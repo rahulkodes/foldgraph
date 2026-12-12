@@ -7,8 +7,9 @@ use std::fs;
 
 use fixtures::TestDir;
 use foldgraph::core::settings::{
-    AppSettings, SettingsData, SettingsPatch, SettingsStore, DEFAULT_DEPTH, MAX_DEFAULT_DEPTH,
-    MIN_DEFAULT_DEPTH, SETTINGS_FILE,
+    AppSettings, SettingsData, SettingsPatch, SettingsStore, DEFAULT_DEPTH, DEFAULT_FOCUS_DEPTH,
+    DEFAULT_LOAD_BATCH_SIZE, MAX_DEFAULT_DEPTH, MAX_FOCUS_DEPTH, MAX_LOAD_BATCH_SIZE,
+    MIN_DEFAULT_DEPTH, MIN_FOCUS_DEPTH, MIN_LOAD_BATCH_SIZE, SETTINGS_FILE,
 };
 
 fn save(store: &mut SettingsStore) {
@@ -110,13 +111,17 @@ fn app_preferences_have_safe_defaults() {
         store.app_settings(),
         AppSettings {
             default_depth: DEFAULT_DEPTH,
-            show_files: false,
+            focus_depth: DEFAULT_FOCUS_DEPTH,
+            load_batch_size: DEFAULT_LOAD_BATCH_SIZE,
+            show_files: true,
             show_hidden: false,
             confirm_trash: true,
             animations: true,
             first_run_complete: false,
         }
     );
+    assert_eq!(DEFAULT_DEPTH, 10);
+    assert_eq!(DEFAULT_FOCUS_DEPTH, 4);
 }
 
 #[test]
@@ -131,7 +136,9 @@ fn a_legacy_file_with_only_automation_roots_still_loads() {
     let store = SettingsStore::load(data.path());
     let settings = store.app_settings();
     assert_eq!(settings.default_depth, DEFAULT_DEPTH);
-    assert!(!settings.show_files);
+    assert_eq!(settings.focus_depth, DEFAULT_FOCUS_DEPTH);
+    assert_eq!(settings.load_batch_size, DEFAULT_LOAD_BATCH_SIZE);
+    assert!(settings.show_files);
     assert!(!settings.show_hidden);
     assert!(settings.confirm_trash);
     assert!(settings.animations);
@@ -140,13 +147,32 @@ fn a_legacy_file_with_only_automation_roots_still_loads() {
 }
 
 #[test]
+fn explicit_legacy_preferences_are_preserved() {
+    let data = TestDir::new("settings-legacy-explicit");
+    fs::write(
+        data.path().join(SETTINGS_FILE),
+        br#"{"defaultDepth":2,"showFiles":false}"#,
+    )
+    .expect("legacy settings");
+
+    let store = SettingsStore::load(data.path());
+    let settings = store.app_settings();
+    assert_eq!(settings.default_depth, 2);
+    assert!(!settings.show_files);
+    assert_eq!(settings.focus_depth, DEFAULT_FOCUS_DEPTH);
+    assert_eq!(settings.load_batch_size, DEFAULT_LOAD_BATCH_SIZE);
+}
+
+#[test]
 fn preferences_round_trip_through_the_file() {
     let data = TestDir::new("settings-preferences-roundtrip");
     let mut store = SettingsStore::load(data.path());
     store
         .update(&SettingsPatch {
-            default_depth: Some(5),
-            show_files: Some(true),
+            default_depth: Some(20),
+            focus_depth: Some(6),
+            load_batch_size: Some(8),
+            show_files: Some(false),
             show_hidden: Some(true),
             confirm_trash: Some(false),
             animations: Some(false),
@@ -159,8 +185,10 @@ fn preferences_round_trip_through_the_file() {
     assert_eq!(
         loaded.app_settings(),
         AppSettings {
-            default_depth: 5,
-            show_files: true,
+            default_depth: 20,
+            focus_depth: 6,
+            load_batch_size: 8,
+            show_files: false,
             show_hidden: true,
             confirm_trash: false,
             animations: false,
@@ -182,6 +210,8 @@ fn partial_updates_keep_unmentioned_fields() {
     let settings = store.app_settings();
     assert!(settings.show_files);
     assert_eq!(settings.default_depth, DEFAULT_DEPTH);
+    assert_eq!(settings.focus_depth, DEFAULT_FOCUS_DEPTH);
+    assert_eq!(settings.load_batch_size, DEFAULT_LOAD_BATCH_SIZE);
     assert!(settings.confirm_trash);
 }
 
@@ -201,6 +231,28 @@ fn an_out_of_range_depth_is_rejected_without_mutating() {
         assert!(error.contains("between"), "unexpected error: {error}");
     }
 
+    for depth in [0, MIN_FOCUS_DEPTH - 1, MAX_FOCUS_DEPTH + 1, 99] {
+        let error = store
+            .update(&SettingsPatch {
+                focus_depth: Some(depth),
+                show_files: Some(true),
+                ..SettingsPatch::default()
+            })
+            .expect_err("invalid focus depth must fail");
+        assert!(error.contains("between"), "unexpected error: {error}");
+    }
+
+    for size in [0, MIN_LOAD_BATCH_SIZE - 1, MAX_LOAD_BATCH_SIZE + 1, 99] {
+        let error = store
+            .update(&SettingsPatch {
+                load_batch_size: Some(size),
+                show_files: Some(true),
+                ..SettingsPatch::default()
+            })
+            .expect_err("invalid batch size must fail");
+        assert!(error.contains("between"), "unexpected error: {error}");
+    }
+
     assert_eq!(
         store.app_settings(),
         AppSettings::from(&SettingsData::default())
@@ -212,16 +264,23 @@ fn an_out_of_range_depth_in_the_file_is_normalized() {
     let data = TestDir::new("settings-normalize");
     fs::write(
         data.path().join(SETTINGS_FILE),
-        br#"{"defaultDepth":0,"showFiles":true}"#,
+        br#"{"defaultDepth":0,"focusDepth":42,"loadBatchSize":0,"showFiles":true}"#,
     )
     .expect("out-of-range settings");
 
     let store = SettingsStore::load(data.path());
     assert_eq!(store.app_settings().default_depth, MIN_DEFAULT_DEPTH);
+    assert_eq!(store.app_settings().focus_depth, MAX_FOCUS_DEPTH);
+    assert_eq!(store.app_settings().load_batch_size, MIN_LOAD_BATCH_SIZE);
     assert!(store.app_settings().show_files);
 
-    fs::write(data.path().join(SETTINGS_FILE), br#"{"defaultDepth":42}"#)
-        .expect("out-of-range settings");
+    fs::write(
+        data.path().join(SETTINGS_FILE),
+        br#"{"defaultDepth":42,"focusDepth":0,"loadBatchSize":42}"#,
+    )
+    .expect("out-of-range settings");
     let store = SettingsStore::load(data.path());
     assert_eq!(store.app_settings().default_depth, MAX_DEFAULT_DEPTH);
+    assert_eq!(store.app_settings().focus_depth, MIN_FOCUS_DEPTH);
+    assert_eq!(store.app_settings().load_batch_size, MAX_LOAD_BATCH_SIZE);
 }

@@ -17,6 +17,13 @@ const THEME_KEY = "foldgraph.theme";
 const THEME_ORDER = ["light", "dark", "system"];
 const SEARCH_DEBOUNCE = 120;
 
+/** Auto-expansion safety caps. Shared with the HUD renderer. */
+const MAX_LOAD_DEPTH = 20;
+const MAX_LOAD_NODES = 10_000;
+const DEFAULT_LOAD_DEPTH = 10;
+const DEFAULT_FOCUS_DEPTH = 4;
+const DEFAULT_LOAD_BATCH_SIZE = 10;
+
 const state = store.state;
 const themeMedia = window.matchMedia("(prefers-color-scheme: dark)");
 
@@ -35,6 +42,15 @@ let watchSignature = "";
 let focusTimer = 0;
 let lastFocusRescan = 0;
 let grantPending = false;
+
+/**
+ * Progressive-loading state. Kept apart from the global `busy` flag so
+ * selection, pan, and zoom stay live while a batch is being listed.
+ */
+let loadedDepth = 0;
+let loadBusy = false;
+let loadWarning = "";
+let loadComplete = false;
 
 /** Cross-source de-dupe for a shortcut fired by both the native menu and the webview. */
 const shortcutEvents = new Map();
@@ -221,6 +237,8 @@ function handleFsChanged(payload) {
   if (state.blocked.has(dir)) return;
   void refreshDirectory(dir, { force: true }).then((changed) => {
     if (changed && state.root && state.root.rootId === payload.rootId) {
+      loadedDepth = deepestLoadedDepth();
+      refreshLoadComplete();
       renderStructure();
       refreshSearchStatus();
       if (state.selected) void loadDetails(state.selected);
@@ -250,7 +268,16 @@ function renderStructure(options = {}) {
     matches,
     query: state.search,
   });
-  if (options.fit) graph.fit();
+  if (options.fit) {
+    const focusDepth = settingNumber(
+      state.settings.focusDepth,
+      DEFAULT_FOCUS_DEPTH,
+      1,
+      MAX_LOAD_DEPTH,
+    );
+    // Level 1 is the root (layout depth 0), so a focus of 4 fits depths 0–3.
+    graph.fit({ maxDepth: focusDepth - 1 });
+  }
   renderChrome();
   syncWatches();
 }
@@ -299,6 +326,21 @@ function renderChrome() {
     error: state.detailsError,
     loading: state.detailsLoading,
     iconFor: (path, image, isFolder) => graph?.requestIcon(path, image, isFolder),
+  });
+
+  ui.renderLoadControl({
+    hasRoot: Boolean(root),
+    depth: root ? loadedDepth : 0,
+    batchSize: settingNumber(
+      state.settings.loadBatchSize,
+      DEFAULT_LOAD_BATCH_SIZE,
+      1,
+      MAX_LOAD_DEPTH,
+    ),
+    maxDepth: MAX_LOAD_DEPTH,
+    busy: loadBusy || (Boolean(root) && loadedDepth === 0),
+    done: loadComplete || (root ? loadedDepth >= MAX_LOAD_DEPTH : false),
+    warning: loadWarning,
   });
 
   ui.showBanner(state.banner, {
@@ -1040,6 +1082,8 @@ async function refreshAfter({ moves = [], remove = [] } = {}) {
 
   store.pruneSelection();
   if (state.selected) loadDetails(state.selected);
+  loadedDepth = deepestLoadedDepth();
+  refreshLoadComplete();
   state.status = state.banner ? "Folder unavailable" : "Ready";
   renderStructure();
 }
@@ -1224,7 +1268,215 @@ function onWindowFocus() {
 }
 
 /**
- * Open a root, load its first two levels, and fit the graph.
+ * Clamp a persisted numeric preference into its supported range.
+ * @param {unknown} value
+ * @param {number} fallback
+ * @param {number} min
+ * @param {number} max
+ */
+function settingNumber(value, fallback, min, max) {
+  const number = Number(value);
+  if (!Number.isFinite(number)) return fallback;
+  return Math.min(max, Math.max(min, Math.round(number)));
+}
+
+/**
+ * Deepest level with a loaded listing, counting the root as level 1. Walks the
+ * expanded tree from the root rather than trusting parent ids, so a manually
+ * expanded branch keeps the count honest and inconsistent fixture data cannot
+ * stall a batch.
+ */
+function deepestLoadedDepth() {
+  if (!state.root || !state.listings.has(state.root.path)) return 0;
+  let depth = 1;
+  let dirs = [state.root.path];
+  while (dirs.length > 0 && depth < MAX_LOAD_DEPTH) {
+    const next = [];
+    for (const dir of dirs) {
+      for (const node of store.expandableChildren(dir)) {
+        if (!state.expanded.has(node.path) || !state.listings.has(node.path)) continue;
+        next.push(node.path);
+      }
+    }
+    if (next.length === 0) break;
+    depth += 1;
+    dirs = next;
+  }
+  return depth;
+}
+
+/**
+ * Directories at one loaded level (level 1 is the root). Only expanded
+ * folders are considered, so the frontier never jumps into an unloaded branch.
+ * Blocked and errored directories are skipped so a permission prompt is not
+ * re-triggered by an automatic batch.
+ * @param {number} level
+ * @returns {string[]}
+ */
+function dirsAtLevel(level) {
+  if (!state.root || level <= 0) return [];
+  let dirs = [state.root.path];
+  for (let current = 1; current < level; current += 1) {
+    const next = [];
+    for (const dir of dirs) {
+      if (dir !== state.root.path && !state.expanded.has(dir)) continue;
+      for (const node of store.expandableChildren(dir)) {
+        if (state.blocked.has(node.path) || node.error) continue;
+        next.push(node.path);
+      }
+    }
+    dirs = next;
+  }
+  return dirs;
+}
+
+/** Folders that would be expanded to load one more level. @returns {string[]} */
+function frontierFolders() {
+  if (!state.root || loadedDepth <= 0) return [];
+  const folders = [];
+  for (const dir of dirsAtLevel(loadedDepth)) {
+    if (state.blocked.has(dir)) continue;
+    for (const node of store.expandableChildren(dir)) {
+      if (state.blocked.has(node.path) || node.error) continue;
+      folders.push(node.path);
+    }
+  }
+  return folders;
+}
+
+/** Recompute whether another batch can still add anything. */
+function refreshLoadComplete() {
+  loadComplete =
+    loadedDepth >= MAX_LOAD_DEPTH || frontierFolders().length === 0;
+}
+
+function levelCapMessage() {
+  return `Stopped at the ${MAX_LOAD_DEPTH}-level safety cap.`;
+}
+
+function nodeCapMessage() {
+  return `Stopped at the ${MAX_LOAD_NODES.toLocaleString()}-node safety cap.`;
+}
+
+/**
+ * Expand and list folders level by level until `targetLevel` is loaded or a
+ * safety cap stops the batch. Reuses the bounded `mapLimit(8)` path, renders
+ * once per level, and never sets the global `busy` flag, so the graph stays
+ * interactive while a batch runs.
+ * @param {number} targetLevel
+ * @param {{ warnAtCap?: boolean }} [options]
+ */
+async function expandToDepth(targetLevel, { warnAtCap = false } = {}) {
+  if (!state.root || loadBusy) return;
+  const id = state.root.rootId;
+  const requested = Math.max(1, Math.round(Number(targetLevel) || 1));
+  const target = Math.min(MAX_LOAD_DEPTH, requested);
+  loadWarning = requested > MAX_LOAD_DEPTH ? levelCapMessage() : "";
+  if (target <= loadedDepth) {
+    if (warnAtCap && loadedDepth >= MAX_LOAD_DEPTH) {
+      loadWarning = `Showing the ${MAX_LOAD_DEPTH}-level safety cap.`;
+    }
+    renderChrome();
+    return;
+  }
+
+  loadBusy = true;
+  renderChrome();
+  let nodeCapHit = false;
+
+  try {
+    while (state.root && state.root.rootId === id && loadedDepth < target) {
+      if (loadedDepth >= MAX_LOAD_DEPTH) {
+        loadWarning = levelCapMessage();
+        break;
+      }
+      const folders = [];
+      for (const dir of dirsAtLevel(loadedDepth)) {
+        if (state.blocked.has(dir)) continue;
+        for (const node of store.expandableChildren(dir)) {
+          if (state.blocked.has(node.path) || node.error) continue;
+          folders.push(node.path);
+        }
+      }
+      if (folders.length === 0) {
+        loadComplete = true;
+        break;
+      }
+      if (store.loadedStats().total >= MAX_LOAD_NODES) {
+        nodeCapHit = true;
+        loadComplete = true;
+        break;
+      }
+
+      for (const path of folders) {
+        store.setExpanded(path, true);
+        store.setLoading(path, true);
+      }
+      state.status = "Scanning…";
+      renderStructure();
+      await mapLimit(folders, 8, async (path) => {
+        if (!state.root || state.root.rootId !== id) return;
+        await loadListing(path);
+      });
+      if (!state.root || state.root.rootId !== id) return;
+
+      loadedDepth = deepestLoadedDepth();
+      if (store.loadedStats().total >= MAX_LOAD_NODES) {
+        nodeCapHit = true;
+        loadComplete = true;
+        break;
+      }
+      state.status = state.banner
+        ? "Folder unavailable"
+        : loadedDepth < target
+          ? "Scanning…"
+          : "Ready";
+      renderStructure();
+    }
+
+    if (state.root && state.root.rootId === id) {
+      loadedDepth = deepestLoadedDepth();
+      if (nodeCapHit) loadComplete = true;
+      else refreshLoadComplete();
+      if (nodeCapHit) {
+        loadWarning = nodeCapMessage();
+      } else if (
+        loadedDepth >= MAX_LOAD_DEPTH &&
+        (warnAtCap || requested > MAX_LOAD_DEPTH)
+      ) {
+        loadWarning = warnAtCap
+          ? `Showing the ${MAX_LOAD_DEPTH}-level safety cap.`
+          : levelCapMessage();
+      }
+    }
+  } finally {
+    if (state.root && state.root.rootId === id) {
+      loadBusy = false;
+      state.status = state.banner ? "Folder unavailable" : "Ready";
+      renderStructure();
+    }
+  }
+}
+
+async function loadMoreLevels() {
+  if (!state.root || loadBusy || loadedDepth < 1) return;
+  const batch = settingNumber(
+    state.settings.loadBatchSize,
+    DEFAULT_LOAD_BATCH_SIZE,
+    1,
+    MAX_LOAD_DEPTH,
+  );
+  await expandToDepth(loadedDepth + batch);
+}
+
+async function loadAllLevels() {
+  if (!state.root || loadBusy || loadedDepth < 1) return;
+  await expandToDepth(MAX_LOAD_DEPTH, { warnAtCap: true });
+}
+
+/**
+ * Open a root, load its first levels (default 10), and fit the viewport to the
+ * focus depth (default levels 1–4).
  * @param {{ rootId: string, path: string, name: string, lastOpenedAt: number }} root
  */
 async function activateRoot(root) {
@@ -1245,6 +1497,10 @@ async function activateRoot(root) {
   lastFocusRescan = 0;
   clearTimeout(focusTimer);
   focusTimer = 0;
+  loadedDepth = 0;
+  loadBusy = false;
+  loadWarning = "";
+  loadComplete = false;
   store.setRoot(root);
   store.setLoading(root.path, true);
   ops?.resetHistory();
@@ -1264,32 +1520,23 @@ async function activateRoot(root) {
   if (!loaded) {
     state.status = "Folder unavailable";
   } else {
-    const depth = Math.max(1, Math.min(5, Number(state.settings.defaultDepth) || 2));
-    // Depth 1 lists the root only; each extra level expands the folders found
-    // at the previous level, loading one level at a time with bounded I/O.
-    let dirs = [root.path];
-    for (let level = 1; level < depth; level += 1) {
-      const folders = [];
-      for (const dir of dirs) {
-        for (const node of store.expandableChildren(dir)) {
-          folders.push(node.path);
-        }
-      }
-      if (folders.length === 0) break;
-      for (const path of folders) {
-        store.setExpanded(path, true);
-        store.setLoading(path, true);
-      }
-      state.status = "Scanning…";
-      renderStructure();
-      await mapLimit(folders, 8, async (path) => {
-        await loadListing(path);
-      });
-      dirs = folders;
-    }
-    state.status = state.banner ? "Folder unavailable" : "Ready";
+    loadedDepth = 1;
+    const depth = settingNumber(
+      state.settings.defaultDepth,
+      DEFAULT_LOAD_DEPTH,
+      1,
+      MAX_LOAD_DEPTH,
+    );
+    state.status = "Scanning…";
+    renderStructure();
+    await expandToDepth(depth);
   }
 
+  if (!state.root || state.root.rootId !== root.rootId) {
+    busy = false;
+    ui.setBusy(false);
+    return;
+  }
   renderStructure({ fit: true });
   busy = false;
   ui.setBusy(false);
@@ -1363,6 +1610,10 @@ async function closeCurrentRoot() {
   permissionNotices.clear();
   permissionDismissed.clear();
   grantPending = false;
+  loadedDepth = 0;
+  loadBusy = false;
+  loadWarning = "";
+  loadComplete = false;
   clearTimeout(focusTimer);
   focusTimer = 0;
   state.status = "Ready";
@@ -1432,7 +1683,12 @@ async function toggleExpand(path, expanded) {
   }
 
   store.setExpanded(path, true);
+  const recordLoadedDepth = () => {
+    loadedDepth = Math.max(loadedDepth, deepestLoadedDepth());
+    refreshLoadComplete();
+  };
   if (state.listings.get(path)?.loaded) {
+    recordLoadedDepth();
     renderStructure();
     return;
   }
@@ -1441,6 +1697,7 @@ async function toggleExpand(path, expanded) {
   state.status = "Scanning…";
   renderStructure();
   await loadListing(path);
+  recordLoadedDepth();
   state.status = state.banner ? "Folder unavailable" : "Ready";
   renderStructure();
 }
@@ -1811,6 +2068,12 @@ function wireEvents() {
     .getElementById("btn-zoom-out")
     ?.addEventListener("click", () => graph?.zoomBy(1 / 1.2));
   document.getElementById("btn-fit")?.addEventListener("click", () => graph?.fit());
+  document
+    .getElementById("btn-load-more")
+    ?.addEventListener("click", () => void loadMoreLevels());
+  document
+    .getElementById("btn-load-all")
+    ?.addEventListener("click", () => void loadAllLevels());
 
   document.getElementById("btn-reveal")?.addEventListener("click", revealSelected);
   document

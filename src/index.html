@@ -188,6 +188,23 @@
 
           <div class="banner" id="banner" role="alert" hidden></div>
 
+          <div class="load-hud" id="load-hud" aria-label="Loading depth" hidden>
+            <span class="load-hud__label" id="load-depth-label">Loaded 0 levels</span>
+            <button
+              type="button"
+              id="btn-load-more"
+              class="pill pill--labeled pill--small"
+              title="Load one more depth batch"
+            >Load 10 more</button>
+            <button
+              type="button"
+              id="btn-load-all"
+              class="pill pill--labeled pill--small"
+              title="Load until the safety cap"
+            >Load all</button>
+            <span class="load-hud__warning" id="load-warning" role="status" hidden></span>
+          </div>
+
           <div class="zoom-hud" id="zoom-hud" aria-label="Zoom and fit">
             <button
               type="button"

@@ -129,6 +129,49 @@ const FIXTURE = {
   [O]: [node({ name: "notes.md", path: `${O}/notes.md`, size: 120 })],
 };
 
+const DEEP_ROOT = {
+  rootId: "root-deep",
+  path: "/Users/tester/deep",
+  name: "deep",
+  lastOpenedAt: 1765000000,
+};
+const DP = DEEP_ROOT.path;
+
+/** A 24-level chain so Load more batches and the 20-level cap are exercised. */
+const DEEP_FIXTURE = (() => {
+  const fixture = {};
+  let chain = `${DP}/Chain`;
+  fixture[DP] = [
+    node({ parentId: DP, name: "Chain", path: chain, kind: "folder", hasChildren: true, childCount: 1, size: null }),
+    node({ parentId: DP, name: "root.txt", path: `${DP}/root.txt` }),
+  ];
+  for (let level = 2; level <= 24; level += 1) {
+    const children = [
+      node({
+        parentId: chain,
+        name: `level-${level}.txt`,
+        path: `${chain}/level-${level}.txt`,
+      }),
+    ];
+    if (level < 24) {
+      children.unshift(
+        node({
+          parentId: chain,
+          name: `level-${level + 1}`,
+          path: `${chain}/level-${level + 1}`,
+          kind: "folder",
+          hasChildren: true,
+          childCount: 1,
+          size: null,
+        }),
+      );
+    }
+    fixture[chain] = children;
+    chain = `${chain}/level-${level + 1}`;
+  }
+  return fixture;
+})();
+
 /** Fake command bus installed before the app modules run. */
 function installStub({ fixture, ROOT }) {
   const calls = {
@@ -150,17 +193,20 @@ function installStub({ fixture, ROOT }) {
   const dirs = JSON.parse(JSON.stringify(fixture));
   const journalEntries = [];
   const automationRoots = new Set();
+  const params = new URLSearchParams(window.location.search);
+  const defaultsProfile = params.has("defaults");
+  const deepProfile = params.has("batch") || params.has("all");
   const settings = {
-    defaultDepth: 2,
-    showFiles: false,
+    defaultDepth: defaultsProfile ? 10 : deepProfile ? 5 : 2,
+    focusDepth: 4,
+    loadBatchSize: defaultsProfile || deepProfile ? 10 : 2,
+    showFiles: defaultsProfile || deepProfile,
     showHidden: false,
     confirmTrash: true,
     animations: true,
     // The main passes simulate a returning user; `?firstRun=1` exercises the
     // clean-profile sheet and its dismissal.
-    firstRunComplete: !new URLSearchParams(window.location.search).has(
-      "firstRun",
-    ),
+    firstRunComplete: !params.has("firstRun"),
   };
   let permissionHint = null;
   let planSequence = 0;
@@ -1843,15 +1889,21 @@ async function runPass(deviceScaleFactor) {
   );
   const settingsView = await page.evaluate(() => ({
     title: document.getElementById("sheet-title")?.textContent ?? "",
-    depthOptions: document.querySelectorAll(".settings-select option").length,
+    selects: [...document.querySelectorAll(".settings-select")].map(
+      (select) => select.options.length,
+    ),
     rows: [...document.querySelectorAll(".settings-row__label")].map(
       (label) => label.textContent,
     ),
   }));
   check(
-    `${prefix}: native Settings menu opens the sheet with depth 1–5`,
+    `${prefix}: native Settings menu opens the view controls (three 1–20 selects)`,
     settingsView.title === "Settings" &&
-      settingsView.depthOptions === 5 &&
+      settingsView.selects.length === 3 &&
+      settingsView.selects.every((count) => count === 20) &&
+      settingsView.rows.some((label) => label === "Initial depth") &&
+      settingsView.rows.some((label) => label === "Focus depth") &&
+      settingsView.rows.some((label) => label === "Load batch size") &&
       settingsView.rows.some((label) => label === "Show files") &&
       settingsView.rows.some((label) => label === "Confirm before moving to Trash"),
     settingsView,
@@ -1914,6 +1966,148 @@ async function runPass(deviceScaleFactor) {
     firstRunSettings.firstRunComplete === true,
   );
   await firstRunPage.close();
+
+  // Defaults: a fresh profile shows files without toggling, loads the tree to
+  // the configured depth, and reports that depth in the load HUD.
+  const defaultsPage = await browser.newPage({
+    viewport: { width: 1600, height: 1000 },
+    deviceScaleFactor,
+  });
+  await defaultsPage.addInitScript(installStub, { fixture: FIXTURE, ROOT });
+  await defaultsPage.goto(`http://127.0.0.1:${port}/index.html?defaults=1`);
+  await defaultsPage.waitForSelector(`[data-path="${R}/one.txt"]`, {
+    timeout: 10000,
+  });
+  await defaultsPage.waitForTimeout(300);
+  const defaultsView = await defaultsPage.evaluate(() => ({
+    settingsShowFiles: window.foldgraph.state.settings.showFiles,
+    filterShowFiles: window.foldgraph.state.filters.showFiles,
+    fileRows: document.querySelectorAll(".file-row").length,
+    loadHidden: document.getElementById("load-hud")?.hidden,
+    loadLabel: document.getElementById("load-depth-label")?.textContent ?? "",
+    moreText: document.getElementById("btn-load-more")?.textContent ?? "",
+    moreDisabled: document.getElementById("btn-load-more")?.disabled,
+    allDisabled: document.getElementById("btn-load-all")?.disabled,
+  }));
+  check(
+    `${prefix}: a fresh profile shows files by default`,
+    defaultsView.settingsShowFiles === true &&
+      defaultsView.filterShowFiles === true &&
+      defaultsView.fileRows > 0,
+    defaultsView,
+  );
+  check(
+    `${prefix}: load HUD reports the fully loaded depth and disables at the leaf`,
+    defaultsView.loadHidden === false &&
+      defaultsView.loadLabel === "Loaded 3 levels" &&
+      defaultsView.moreText === "Load 10 more" &&
+      defaultsView.moreDisabled === true &&
+      defaultsView.allDisabled === true,
+    defaultsView,
+  );
+  await defaultsPage.close();
+
+  // Deep tree: Load 10 more adds exactly one batch, then the level cap stops it.
+  const batchPage = await browser.newPage({
+    viewport: { width: 1600, height: 1000 },
+    deviceScaleFactor,
+  });
+  await batchPage.addInitScript(installStub, {
+    fixture: DEEP_FIXTURE,
+    ROOT: DEEP_ROOT,
+  });
+  await batchPage.goto(`http://127.0.0.1:${port}/index.html?batch=1`);
+  await batchPage.waitForFunction(
+    () => document.getElementById("load-depth-label")?.textContent === "Loaded 5 levels",
+    undefined,
+    { timeout: 15000 },
+  );
+  const batchStart = await batchPage.evaluate(() => ({
+    label: document.getElementById("load-depth-label")?.textContent,
+    more: document.getElementById("btn-load-more")?.textContent,
+    moreDisabled: document.getElementById("btn-load-more")?.disabled,
+  }));
+  await batchPage.click("#btn-load-more");
+  await batchPage.waitForFunction(
+    () => document.getElementById("load-depth-label")?.textContent === "Loaded 15 levels",
+    undefined,
+    { timeout: 15000 },
+  );
+  const batchSecond = await batchPage.evaluate(() => ({
+    label: document.getElementById("load-depth-label")?.textContent,
+    moreDisabled: document.getElementById("btn-load-more")?.disabled,
+  }));
+  await batchPage.click("#btn-load-more");
+  await batchPage.waitForFunction(
+    () => document.getElementById("load-depth-label")?.textContent === "Loaded 20 levels",
+    undefined,
+    { timeout: 15000 },
+  );
+  const batchCapped = await batchPage.evaluate(() => ({
+    label: document.getElementById("load-depth-label")?.textContent,
+    warning: document.getElementById("load-warning")?.textContent,
+    warningHidden: document.getElementById("load-warning")?.hidden,
+    moreDisabled: document.getElementById("btn-load-more")?.disabled,
+    allDisabled: document.getElementById("btn-load-all")?.disabled,
+  }));
+  check(
+    `${prefix}: Load more adds exactly one batch and updates the count`,
+    batchStart.label === "Loaded 5 levels" &&
+      batchStart.more === "Load 10 more" &&
+      batchStart.moreDisabled === false &&
+      batchSecond.label === "Loaded 15 levels" &&
+      batchSecond.moreDisabled === false,
+    { batchStart, batchSecond },
+  );
+  check(
+    `${prefix}: Load more stops at the 20-level cap and disables both actions`,
+    batchCapped.label === "Loaded 20 levels" &&
+      batchCapped.warningHidden === false &&
+      batchCapped.warning.includes("20-level safety cap") &&
+      batchCapped.moreDisabled === true &&
+      batchCapped.allDisabled === true,
+    batchCapped,
+  );
+  await batchPage.close();
+
+  // Load all runs straight to the safety cap and says so.
+  const allPage = await browser.newPage({
+    viewport: { width: 1600, height: 1000 },
+    deviceScaleFactor,
+  });
+  await allPage.addInitScript(installStub, {
+    fixture: DEEP_FIXTURE,
+    ROOT: DEEP_ROOT,
+  });
+  await allPage.goto(`http://127.0.0.1:${port}/index.html?all=1`);
+  await allPage.waitForFunction(
+    () => document.getElementById("load-depth-label")?.textContent === "Loaded 5 levels",
+    undefined,
+    { timeout: 15000 },
+  );
+  await allPage.click("#btn-load-all");
+  await allPage.waitForFunction(
+    () => document.getElementById("load-depth-label")?.textContent === "Loaded 20 levels",
+    undefined,
+    { timeout: 30000 },
+  );
+  const allView = await allPage.evaluate(() => ({
+    label: document.getElementById("load-depth-label")?.textContent,
+    warning: document.getElementById("load-warning")?.textContent,
+    warningHidden: document.getElementById("load-warning")?.hidden,
+    moreDisabled: document.getElementById("btn-load-more")?.disabled,
+    allDisabled: document.getElementById("btn-load-all")?.disabled,
+  }));
+  check(
+    `${prefix}: Load all reaches the cap and shows the warning`,
+    allView.label === "Loaded 20 levels" &&
+      allView.warningHidden === false &&
+      allView.warning === "Showing the 20-level safety cap." &&
+      allView.moreDisabled === true &&
+      allView.allDisabled === true,
+    allView,
+  );
+  await allPage.close();
 
   check(`${prefix}: no console errors`, consoleErrors.length === 0, consoleErrors);
 
