@@ -1,0 +1,9 @@
+{
+  "name": "foldgraph",
+  "private": true,
+  "type": "module",
+  "description": "See a folder as an interactive directory graph.",
+  "scripts": {
+    "test:layout": "node --test scripts/layout-test.mjs"
+  }
+}
