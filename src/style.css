@@ -1224,6 +1224,67 @@ html[data-platform="macos"] .toolbar {
   color: var(--on-primary);
 }
 
+/* Load HUD */
+
+.load-hud {
+  position: absolute;
+  left: 16px;
+  bottom: 64px;
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  max-width: calc(100% - 32px);
+  padding: 4px 6px;
+  border-radius: var(--radius-pill);
+  background: var(--surface-container-lowest);
+  box-shadow: var(--shadow-pill);
+}
+
+.load-hud__label {
+  padding: 0 6px;
+  color: var(--on-surface-variant);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.load-hud .pill {
+  box-shadow: none;
+  background: transparent;
+}
+
+.load-hud .pill:hover:not(:disabled) {
+  background: var(--surface-container);
+}
+
+.load-hud__warning {
+  padding: 0 8px 0 4px;
+  color: var(--error);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.load-hud.is-busy .load-hud__label {
+  animation: foldgraph-pulse 1.2s ease-in-out infinite;
+}
+
+@keyframes foldgraph-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.45;
+  }
+}
+
+.app-shell[data-view="welcome"] .load-hud {
+  display: none;
+}
+
 /* Zoom HUD */
 
 .zoom-hud {

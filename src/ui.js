@@ -469,6 +469,48 @@ export function renderZoom(percent) {
   if (label) label.textContent = `${percent}%`;
 }
 
+/**
+ * Update the progressive-loading HUD. It reports the deepest loaded level,
+ * offers one batch or a full expansion, and shows a safety-cap warning.
+ * @param {object} options
+ * @param {boolean} options.hasRoot
+ * @param {number} options.depth
+ * @param {number} options.batchSize
+ * @param {number} options.maxDepth
+ * @param {boolean} options.busy
+ * @param {boolean} options.done
+ * @param {string} [options.warning]
+ */
+export function renderLoadControl(options) {
+  const { hasRoot, depth, batchSize, maxDepth, busy, done, warning } = options;
+  const hud = document.getElementById("load-hud");
+  if (!hud) return;
+  hud.hidden = !hasRoot;
+
+  const label = document.getElementById("load-depth-label");
+  if (label) {
+    const levels = Number(depth) || 0;
+    label.textContent = `Loaded ${levels} level${levels === 1 ? "" : "s"}`;
+  }
+
+  const more = document.getElementById("btn-load-more");
+  if (more) {
+    const batch = Number(batchSize) || 10;
+    more.textContent = `Load ${batch} more`;
+    more.disabled = Boolean(busy || done || depth >= maxDepth);
+  }
+
+  const all = document.getElementById("btn-load-all");
+  if (all) all.disabled = Boolean(busy || done || depth >= maxDepth);
+
+  const note = document.getElementById("load-warning");
+  if (note) {
+    note.hidden = !warning;
+    note.textContent = warning ?? "";
+  }
+  hud.classList.toggle("is-busy", Boolean(busy));
+}
+
 /** Show a small match count beside the search field, or clear it. */
 export function setSearchStatus(text) {
   const status = document.getElementById("search-status");
@@ -1333,7 +1375,7 @@ export function showMoveToSheet({ folders, exclude, currentDir = null }) {
  * puts the control back where it was.
  *
  * @param {object} options
- * @param {{ defaultDepth: number, showFiles: boolean, showHidden: boolean, confirmTrash: boolean, animations: boolean }} options.settings
+ * @param {{ defaultDepth: number, focusDepth: number, loadBatchSize: number, showFiles: boolean, showHidden: boolean, confirmTrash: boolean, animations: boolean }} options.settings
  * @param {{ name: string, path: string } | null} options.root
  * @param {boolean} options.automationEnabled
  * @param {(patch: object) => Promise<boolean>} options.onChange
@@ -1401,32 +1443,56 @@ export function showSettingsSheet({
     return input;
   };
 
+  const numberSelect = (parent, label, note, initial, fallback, apply) => {
+    const wrapper = row(parent, label, note);
+    const select = document.createElement("select");
+    select.className = "settings-select";
+    select.setAttribute("aria-label", label);
+    for (let value = 1; value <= 20; value += 1) {
+      const option = document.createElement("option");
+      option.value = String(value);
+      option.textContent = `${value} level${value === 1 ? "" : "s"}`;
+      select.appendChild(option);
+    }
+    let current = Math.min(20, Math.max(1, Number(initial) || fallback));
+    select.value = String(current);
+    select.addEventListener("change", async () => {
+      const next = Number(select.value);
+      select.disabled = true;
+      const saved = await apply(next);
+      select.disabled = false;
+      if (saved === false) select.value = String(current);
+      else current = next;
+    });
+    wrapper.appendChild(select);
+    return select;
+  };
+
   const view = section("View");
-  const depthRow = row(
+  numberSelect(
     view,
     "Initial depth",
-    "How many folder levels open when you choose a folder. Applies to the next folder you open.",
+    "Folder levels loaded when you open a folder (1–20).",
+    settings.defaultDepth,
+    10,
+    (value) => onChange({ defaultDepth: value }),
   );
-  const depth = document.createElement("select");
-  depth.className = "settings-select";
-  depth.setAttribute("aria-label", "Initial depth");
-  for (let value = 1; value <= 5; value += 1) {
-    const option = document.createElement("option");
-    option.value = String(value);
-    option.textContent = `${value} level${value === 1 ? "" : "s"}`;
-    depth.appendChild(option);
-  }
-  let currentDepth = Number(settings.defaultDepth) || 2;
-  depth.value = String(currentDepth);
-  depth.addEventListener("change", async () => {
-    const next = Number(depth.value);
-    depth.disabled = true;
-    const saved = await onChange({ defaultDepth: next });
-    depth.disabled = false;
-    if (saved === false) depth.value = String(currentDepth);
-    else currentDepth = next;
-  });
-  depthRow.appendChild(depth);
+  numberSelect(
+    view,
+    "Focus depth",
+    "Levels fitted into view after the initial load (1–20).",
+    settings.focusDepth,
+    4,
+    (value) => onChange({ focusDepth: value }),
+  );
+  numberSelect(
+    view,
+    "Load batch size",
+    "Levels added by each Load more action (1–20).",
+    settings.loadBatchSize,
+    10,
+    (value) => onChange({ loadBatchSize: value }),
+  );
 
   toggle(
     view,
