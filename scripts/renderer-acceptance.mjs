@@ -149,6 +149,14 @@ function installStub({ fixture, ROOT }) {
   const dirs = JSON.parse(JSON.stringify(fixture));
   const journalEntries = [];
   const automationRoots = new Set();
+  const settings = {
+    defaultDepth: 2,
+    showFiles: false,
+    showHidden: false,
+    confirmTrash: true,
+    animations: true,
+    firstRunComplete: true,
+  };
   let permissionHint = null;
   let planSequence = 0;
   let undoSequence = 0;
@@ -553,6 +561,15 @@ function installStub({ fixture, ROOT }) {
           path: ROOT.path,
           automationEnabled: automationRoots.has(ROOT.path),
         };
+      case "app_settings":
+        return { ...settings };
+      case "update_settings":
+        Object.assign(settings, args.patch ?? {});
+        return { ...settings };
+      case "reset_recents":
+        return null;
+      case "set_menu_state":
+        return null;
       case "set_root_automation": {
         if (args.enabled) automationRoots.add(ROOT.path);
         else automationRoots.delete(ROOT.path);

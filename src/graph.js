@@ -485,6 +485,7 @@ export function createGraphView(options) {
     header.setAttribute("role", "treeitem");
     header.setAttribute("aria-level", String(group.depth + 1));
     header.setAttribute("aria-expanded", String(!group.folded));
+    header.setAttribute("aria-describedby", "graph-help");
     header.setAttribute(
       "aria-label",
       groupAccessibleName(group),
@@ -653,6 +654,7 @@ export function createGraphView(options) {
     element.setAttribute("role", "treeitem");
     element.setAttribute("aria-level", String(group.depth + 2));
     element.setAttribute("aria-label", rowAccessibleName(node, row.expanded));
+    element.setAttribute("aria-describedby", "graph-help");
     if (node.kind === "folder") {
       element.setAttribute("aria-expanded", String(Boolean(row.expanded)));
       element.classList.add("is-folder");

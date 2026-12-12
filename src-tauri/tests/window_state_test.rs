@@ -181,6 +181,8 @@ fn negative_monitor_origins_are_supported() {
 
 #[test]
 fn min_size_is_smaller_than_every_supported_monitor() {
-    assert!(MIN_WIDTH >= 800);
-    assert!(MIN_HEIGHT >= 560);
+    const {
+        assert!(MIN_WIDTH >= 800);
+        assert!(MIN_HEIGHT >= 560);
+    }
 }

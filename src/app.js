@@ -484,7 +484,7 @@ function dispatchMenuAction(id, source = "native") {
 
 function runMenuAction(id) {
   if (modalOpen()) return;
-  if (state.editing || isTypingTarget(document.activeElement)) return;
+  if (state.editing) return;
 
   switch (id) {
     case "file.open":
@@ -565,14 +565,19 @@ function currentMenuState() {
   const paths = store.selectedPaths();
   const includesRoot = Boolean(root && paths.includes(root.path));
   const atRoot = Boolean(node && root && node.path === root.path);
+  // While a text field or the inline editor owns the keyboard, app-level
+  // Undo/Redo/Rename/Trash must be disabled so the native menu accelerator
+  // does not steal Cmd/Ctrl+Z from the field.
+  const typing =
+    Boolean(state.editing) || isTypingTarget(document.activeElement);
   return {
     hasRoot: Boolean(root),
     canRename: Boolean(
-      node && root && node.path !== root.path && paths.length === 1,
+      !typing && node && root && node.path !== root.path && paths.length === 1,
     ),
-    canTrash: Boolean(root && paths.length > 0 && !includesRoot),
-    canUndo: Boolean(historyState.canUndo),
-    canRedo: Boolean(historyState.canRedo),
+    canTrash: Boolean(!typing && root && paths.length > 0 && !includesRoot),
+    canUndo: Boolean(!typing && historyState.canUndo),
+    canRedo: Boolean(!typing && historyState.canRedo),
     showFiles: Boolean(state.filters.showFiles),
     showHidden: Boolean(state.filters.showHidden),
     inspectorOpen: ui.isInspectorOpen(),
@@ -1796,6 +1801,8 @@ function wireEvents() {
 
   window.addEventListener("keydown", onKeyDown);
   window.addEventListener("focus", onWindowFocus);
+  document.addEventListener("focusin", syncMenuState);
+  document.addEventListener("focusout", () => setTimeout(syncMenuState, 0));
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden) onWindowFocus();
   });
@@ -1924,6 +1931,10 @@ function onKeyDown(event) {
     dispatchMenuAction("edit.rename", "keyboard");
     return;
   }
+
+  // A focused toolbar control owns Enter and Space; only the graph rows and
+  // the background use navigation keys. Accelerators above still apply.
+  if (onControl) return;
 
   if (event.key === "Enter") {
     if (event.location === 3 || meta) {

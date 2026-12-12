@@ -154,7 +154,7 @@ impl MenuHandles {
         let edit_redo =
             MenuItem::with_id(app, EDIT_REDO, "Redo", false, Some("CmdOrCtrl+Shift+Z"))?;
         let edit_separator = PredefinedMenuItem::separator(app)?;
-        let edit_rename = MenuItem::with_id(app, EDIT_RENAME, "Rename", false, Some("Enter"))?;
+        let edit_rename = MenuItem::with_id(app, EDIT_RENAME, "Rename", false, Some("F2"))?;
         let trash_accelerator = if cfg!(target_os = "macos") {
             "CmdOrCtrl+Backspace"
         } else {
