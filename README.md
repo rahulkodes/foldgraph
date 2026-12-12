@@ -79,6 +79,33 @@ documentation:
 - `docs/agent-adapter.md` documents the exact command signatures, JSON shapes, approval semantics,
   plan lifecycle, and security boundary for a future local process or MCP host. No server is
   implemented; there is no HTTP listener or network surface.
+
+**M4 interaction and polish — delivered (T8).** The native shell around the graph:
+
+- Native Tauri menus (App, File, Edit, View, Go) with platform accelerators. `on_menu_event` emits
+  one `menu-action` event that shares a single dispatcher with the webview shortcuts, so the two
+  channels cannot double-fire. Enabled and checked items follow selection, undo/redo, filters,
+  inspector, and root state; Go → Recents is rebuilt whenever the recents list changes.
+- The node context menu keeps the nine T5 actions and adds arrow/Home/End/Enter/Tab/Escape handling.
+- Settings sheet: initial depth 1–5, show files, show hidden, confirm before Trash, animations,
+  per-root automation, and reset recents. Values persist to `app_data_dir/settings.json`; a file
+  written before M4 (automation roots only) still loads. Failed writes roll the UI back.
+- Keyboard navigation over the visible graph in layout order: Up/Down, Left/Right
+  (collapse-or-parent, expand-or-first-child), Home/End, Return rename, Space opens the inspector
+  preview, Numpad Enter or Cmd/Ctrl+Down opens the item, Cmd/Ctrl+Delete trashes with confirmation,
+  Cmd/Ctrl+0 fits, and Cmd/Ctrl+Z / Shift+Cmd/Ctrl+Z undo/redo. Navigation is ignored while typing
+  or while a sheet or menu owns focus.
+- Accessibility: `tree`/`treeitem`/`group` roles with levels, expanded/selected state and readable
+  labels; one polite `aria-live` announcer (assertive for errors); labelled icon-only controls;
+  visible focus rings across toolbar, graph, menus, inspector, and sheets; modal focus trapping;
+  `prefers-reduced-motion` plus the in-app animations toggle.
+- Window size and position are saved to `app_data_dir/window-state.json` in physical pixels,
+  clamped into a live monitor's work area and never below 800×560, and restored before the first
+  frame. Transient minimized/maximized/fullscreen geometry is not saved.
+- A one-time first-run sheet explains what the app reads and writes, that everything stays local,
+  and the macOS folder-permission prompt. The FoldGraph mark replaces the Tauri scaffold icon set;
+  macOS uses the overlay titlebar with a traffic-light inset while Windows/Linux keep native frames.
+
 **M2 reactivity and resilience — delivered (T6).** The watcher/focus fallback and the
 error/permission surfaces:
 
@@ -111,8 +138,6 @@ filesystem API.
 - **Tauri 2** desktop shell; the Rust backend owns every OS and filesystem operation.
 - **Vanilla JavaScript (ES modules) + plain CSS** in `src/`, served as static assets. No npm,
   bundler, TypeScript, or React/Vue/Svelte.
-- Rust crates: `tauri` 2, `serde`, `serde_json`, `rfd`, `file_icon_provider`, `opener`
-  (validated paths only), `uuid`, `chrono`, and `trash`. `tauri-build` is the build dependency.
 - Rust crates: `tauri` 2, `serde`, `serde_json`, `rfd`, `file_icon_provider`, `trash`, `notify`,
   `uuid`, `chrono`, and `opener` (validated paths only). `tauri-build` is the build dependency.
 - `src-tauri/src/core` stays free of `tauri` imports so scanning and the future agent adapter
@@ -179,6 +204,12 @@ with `#[tauri::command(async)]` so filesystem work does not block the webview lo
 | `journal_tail(limit)` | Newest-first JSONL journal entries, capped at 500 |
 | `root_settings(rootId)` | Automation opt-in for one root |
 | `set_root_automation(rootId, enabled)` | Persist a root's automation opt-in (`settings.json`) |
+| `app_settings()` | Persisted app preferences (depth, filters, trash confirm, animations, first-run) |
+| `update_settings(patch)` | Validate and persist a partial preferences update |
+| `reset_recents()` | Clear recents and the launch pointer without closing the open root |
+| `window_state()` | Saved window geometry, or `null` on first run |
+| `save_window_state(geometry)` | Persist outer window geometry in app data |
+| `set_menu_state(state)` | Enable/check native menu items from the renderer's selection/history snapshot |
 
 `plan_ops`/`plan_import` accept only paths (or recorded drop indices) inside the open root and
 store the normalized plan in Rust. Each `PlannedStep` carries `conflict`, `warning`, and
@@ -232,7 +263,9 @@ src-tauri/
   capabilities/           least-privilege window capability
   icons/                  generated app icons
   src/
-    main.rs               builder, managed state, command registration, window drag-drop
+    main.rs               builder, managed state, command registration, window drag-drop,
+                          menu install, window-geometry restore/save
+    menu.rs               native menu construction, ids, accelerators, recents, enabled/checked state
     state.rs              testable service layer behind the commands
     commands.rs           the Tauri command surface
     core/
@@ -249,7 +282,8 @@ src-tauri/
       undo.rs             reverse completed steps newest-first
       names.rs            platform name validation and case-only rename support
       journal.rs          JSONL append + rotation
-      settings.rs         persisted per-root automation opt-in, canonical-path keyed
+      settings.rs         app preferences + persisted per-root automation opt-in
+      window_state.rs     window geometry parse/save/clamp, pure and testable
 docs/                     product brief, decision records, design mocks, adapter guide
 ```
 
@@ -322,6 +356,7 @@ folder for a no-conflict move.
    `root_settings` still reports it enabled; disable and confirm it stays off.
 9. `grep -R "TcpListener\|HttpServer\|axum\|warp" src-tauri/src src` returns nothing; the command
    surface in `docs/agent-adapter.md` matches `commands.rs`.
+
 ### M2 reactivity/resilience QA (T6)
 
 Create a fixture under `$TMPDIR/foldgraph-t6` with nested folders and a file. Keep the app window
@@ -348,11 +383,46 @@ visible next to Finder and watch the terminal log for one `list_children` per ch
    are accepted. On Windows, open a file in another program, rename it, and confirm one retry
    after 150 ms then a readable lock error.
 
+### M4 menus, keyboard, and window QA (T8)
+
+Create a fixture under `$TMPDIR/foldgraph-t8` with nested folders and files. Delete
+`~/Library/Application Support/com.foldgraph.app/settings.json` and `window-state.json` first to
+exercise a clean profile.
+
+1. Native menus: App/File/Edit/View/Go contain every listed item with the platform accelerators.
+   Selection, undo/redo, filters, inspector, and root state enable/check the right items; Go →
+   Recents lists saved roots and reopens one.
+2. Keyboard only: `Cmd/Ctrl+O` opens a folder, arrows move through the visible tree, Left collapses
+   or jumps to the parent, Right expands or enters the first child, Home/End jump to the ends,
+   Return starts an inline rename, Space opens the inspector preview, Numpad Enter or
+   `Cmd/Ctrl+Down` opens the item, `Cmd/Ctrl+Delete` trashes after confirmation, `Cmd/Ctrl+Z`
+   undoes it, and `Cmd/Ctrl+0` fits. Repeat with the same shortcuts from the native menu.
+3. Focus: use Shift+F10 for the context menu, then arrow/Home/End/Tab/Enter/Escape. Tab into the
+   graph reaches one tree item, and focus returns to the affected node after rename, move, undo,
+   and sheet dismissal.
+4. Settings: set initial depth 1 and reopen a folder (root only), then depth 5 (four expanded
+   levels). Toggle files, hidden, trash confirmation, and animations; restart and confirm each
+   survives. Confirm the animations toggle stops transitions, and with macOS Reduce Motion on,
+   stops them regardless. Reset recents: the next launch shows the welcome screen with no recents.
+5. First run: with a clean profile the sheet appears once; Continue/Escape/close/outside-click all
+   dismiss it, `settings.json` then has `firstRunComplete: true`, and it never appears again.
+6. Accessibility: VoiceOver reads tree level/expanded/selected state, the polite announcements for
+   selection/move/undo, and assertive errors. Every icon-only control has a name; focus rings are
+   visible on toolbar, graph rows, menus, inspector, and sheets; Tab is trapped in sheets.
+7. Window: resize and move the window, quit, and relaunch (size/position restore); move it fully
+   off-screen, relaunch, and confirm it is clamped onto a live monitor; unplug a second monitor
+   and relaunch; minimize/maximize then quit and confirm the normal rectangle is what restores.
+8. macOS shows the overlay titlebar with the traffic-light inset and a draggable toolbar that does
+   not swallow its buttons; Windows/Linux keep native frames. The Dock/Finder icon is the
+   FoldGraph mark on every platform.
+9. Regression: rerun the T3/T5/T6 checks above and the renderer harness below.
+
 ### Renderer acceptance harness (dev only)
 
 The M2/M3 renderer flows can be replayed in Chromium without a build. The script serves the real
-`src/` modules and stubs the Tauri command bus with plan/apply/undo/journal semantics; Playwright
-is the only peer dependency and is not installed by this repository:
+`src/` modules and stubs the Tauri command bus with plan/apply/undo/journal semantics, including
+returning-user app settings so the M4 first-run sheet stays closed; Playwright is the only peer
+dependency and is not installed by this repository:
 
 ```bash
 PLAYWRIGHT_MODULE=/path/to/node_modules/playwright node scripts/renderer-acceptance.mjs
@@ -369,6 +439,10 @@ one directory and patches the row; focus re-lists root + expanded folders withou
 selection or the pan/zoom transform; a denied folder shows one Grant Access banner, is skipped by
 focus until Grant Access + focus, and then retries; a missing root shows Locate/Close and Close
 returns to the welcome state.
+
+The M4 checks cover a returning profile (no first-run sheet), a clean `?firstRun=1` profile (sheet
+once, dismissal persisted), the native Settings menu action, the visually hidden live region, and a
+menu filter toggle reaching the settings store.
 
 ## Security baseline
 

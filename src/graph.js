@@ -216,6 +216,7 @@ export function createGraphView(options) {
   let selectedPath = null;
   let selectedPaths = new Set();
   let selectedAncestors = new Set();
+  let tabStop = null;
   let editing = null;
   let matchPaths = new Set();
   let searchQuery = "";
@@ -389,6 +390,16 @@ export function createGraphView(options) {
     return true;
   }
 
+  /** Center a node and move DOM focus to its row or group header. */
+  function focusItem(path) {
+    if (!focusPath(path)) return false;
+    const element = elementFor(path);
+    if (!element) return false;
+    setTabStop(path);
+    element.focus({ preventScroll: true });
+    return true;
+  }
+
   function render(tree, renderOptions = {}) {
     layout = computeLayout(tree, renderOptions.editing ?? null);
     // A structural rerender replaces any inline editor; mark the old input so
@@ -408,6 +419,7 @@ export function createGraphView(options) {
     editing = renderOptions.editing ?? null;
     matchPaths = renderOptions.matches ?? matchPaths;
     searchQuery = renderOptions.query ?? searchQuery;
+    tabStop = renderOptions.tabStop ?? tabStop;
 
     world.style.width = `${Math.max(layout.width, 1)}px`;
     world.style.height = `${Math.max(layout.height, 1)}px`;
@@ -452,12 +464,14 @@ export function createGraphView(options) {
     applySelection(selectedPaths, selectedPath, selectedAncestors);
     applySearch(searchQuery, matchPaths);
     applyPlanHighlight();
+    applyTabStop();
     applyTransform();
   }
 
   function buildGroupElement(group) {
     const section = document.createElement("section");
     section.className = "dir-group";
+    section.setAttribute("role", "none");
     if (group.folded) section.classList.add("is-folded");
     section.dataset.path = group.path;
     section.dataset.dropPath = group.path;
@@ -467,9 +481,16 @@ export function createGraphView(options) {
 
     const header = document.createElement("header");
     header.className = "dir-group__header";
-    header.tabIndex = 0;
+    header.tabIndex = group.path === tabStop ? 0 : -1;
     header.setAttribute("role", "treeitem");
-    header.setAttribute("aria-label", group.node.name);
+    header.setAttribute("aria-level", String(group.depth + 1));
+    header.setAttribute("aria-expanded", String(!group.folded));
+    header.setAttribute("aria-describedby", "graph-help");
+    header.setAttribute(
+      "aria-label",
+      groupAccessibleName(group),
+    );
+    header.addEventListener("focus", () => setTabStop(group.path));
 
     const title = document.createElement("div");
     title.className = "dir-group__title";
@@ -480,24 +501,14 @@ export function createGraphView(options) {
     icon.width = 14;
     icon.height = 14;
     requestIcon(group.path, icon, true);
-    if (editing?.kind === "rename" && editing.path === group.path) {
-      title.append(
-        icon,
-        buildEditor({
-          kind: "rename",
-          value: editing.value ?? group.node.name,
-          error: editing.error,
-          onCommit: (value) => onRenameCommit?.(group.path, value),
-          onCancel: () => onRenameCancel?.(),
-        }),
-      );
-    } else {
-      const name = document.createElement("span");
-      name.className = "dir-group__name";
-      name.textContent = group.node.name;
-      name.title = group.path;
-      title.append(icon, name);
-    }
+    // Rename is edited on the folder's row (see buildRowElement); a group
+    // header editor here would put a second input on the same path and the
+    // pair would cancel each other through their blur handlers.
+    const name = document.createElement("span");
+    name.className = "dir-group__name";
+    name.textContent = group.node.name;
+    name.title = group.path;
+    title.append(icon, name);
 
     const meta = document.createElement("div");
     meta.className = "dir-group__meta";
@@ -524,15 +535,6 @@ export function createGraphView(options) {
       if (event.target.closest("button, input")) return;
       onSelect(group.path, event);
     });
-    header.addEventListener("keydown", (event) => {
-      if (event.key === "Enter" || event.key === " ") {
-        event.preventDefault();
-        onSelect(group.path, event);
-      } else if (event.key === "F2") {
-        event.preventDefault();
-        onRenameRequested?.(group.path);
-      }
-    });
     header.addEventListener("contextmenu", (event) => {
       event.preventDefault();
       event.stopPropagation();
@@ -548,6 +550,7 @@ export function createGraphView(options) {
 
     const body = document.createElement("div");
     body.className = "dir-group__body";
+    body.setAttribute("role", "group");
     for (const row of group.rows) body.appendChild(buildRowElement(row, group));
     if (editing?.kind === "new" && editing.dir === group.path) {
       body.appendChild(buildNewFolderRow(group));
@@ -637,12 +640,18 @@ export function createGraphView(options) {
     const element = document.createElement("div");
     element.className = "file-row";
     element.dataset.path = node.path;
-    element.tabIndex = 0;
+    element.tabIndex = node.path === tabStop ? 0 : -1;
     element.setAttribute("role", "treeitem");
-    element.setAttribute("aria-label", node.name);
-    if (node.kind === "folder") element.classList.add("is-folder");
-    if (node.kind === "folder") element.dataset.dropPath = node.path;
+    element.setAttribute("aria-level", String(group.depth + 2));
+    element.setAttribute("aria-label", rowAccessibleName(node, row.expanded));
+    element.setAttribute("aria-describedby", "graph-help");
+    if (node.kind === "folder") {
+      element.setAttribute("aria-expanded", String(Boolean(row.expanded)));
+      element.classList.add("is-folder");
+      element.dataset.dropPath = node.path;
+    }
     if (row.expanded) element.classList.add("is-expanded");
+    element.addEventListener("focus", () => setTabStop(node.path));
 
     const lead = document.createElement("div");
     lead.className = "file-row__lead";
@@ -712,19 +721,6 @@ export function createGraphView(options) {
       event.stopPropagation();
       onContextMenu?.(node.path, event);
     });
-    element.addEventListener("keydown", (event) => {
-      if (event.key === "Enter") {
-        event.preventDefault();
-        onSelect(node.path, event);
-        onRenameRequested?.(node.path);
-      } else if (event.key === " ") {
-        event.preventDefault();
-        onSelect(node.path, event);
-      } else if (event.key === "F2") {
-        event.preventDefault();
-        onRenameRequested?.(node.path);
-      }
-    });
 
     rowElements.set(node.path, element);
     if (selectedPaths.has(node.path)) element.classList.add("is-selected");
@@ -786,6 +782,59 @@ export function createGraphView(options) {
     if (node.name.endsWith(".icloud")) add("cloud", "Cloud placeholder");
   }
 
+  function groupAccessibleName(group) {
+    const parts = [group.node.name, "folder"];
+    if (group.folded) parts.push("minimized");
+    else if (group.rows.length > 0) parts.push("expanded");
+    if (group.total > 0) parts.push(`${group.total} items`);
+    if (group.truncated) parts.push("list truncated");
+    return parts.join(", ");
+  }
+
+  function rowAccessibleName(node, expanded) {
+    const parts = [node.name];
+    parts.push(node.isPackage ? "package" : node.kind);
+    if (node.kind === "folder") parts.push(expanded ? "expanded" : "collapsed");
+    if (node.isSymlink) parts.push("symbolic link");
+    if (node.isHidden) parts.push("hidden");
+    if (isPermissionError(node.error)) parts.push("permission denied");
+    if (node.name.endsWith(".icloud")) parts.push("cloud placeholder");
+    return parts.join(", ");
+  }
+
+  /**
+   * Keep exactly one visible tree item in the Tab order. If the saved stop is
+   * no longer visible (a folder was collapsed, an item moved), the primary
+   * selection or the root header takes over.
+   */
+  function applyTabStop() {
+    if (!tabStop || (!rowElements.has(tabStop) && !groupElements.has(tabStop))) {
+      tabStop = selectedPath && rowElements.has(selectedPath)
+        ? selectedPath
+        : groupElements.keys().next().value ?? rowElements.keys().next().value ?? null;
+    }
+    for (const [path, element] of rowElements) {
+      element.tabIndex = path === tabStop ? 0 : -1;
+    }
+    for (const [path, element] of groupElements) {
+      const header = element.querySelector(".dir-group__header");
+      if (header) header.tabIndex = path === tabStop ? 0 : -1;
+    }
+  }
+
+  function setTabStop(path) {
+    if (!path) return;
+    if (!rowElements.has(path) && !groupElements.has(path)) return;
+    tabStop = path;
+    applyTabStop();
+  }
+
+  function elementFor(path) {
+    const row = rowElements.get(path);
+    if (row) return row;
+    return groupElements.get(path)?.querySelector(".dir-group__header") ?? null;
+  }
+
   function applySelection(
     paths,
     primary = selectedPath,
@@ -796,12 +845,18 @@ export function createGraphView(options) {
     selectedPath = primary ?? null;
     selectedAncestors = ancestors instanceof Set ? ancestors : new Set(ancestors ?? []);
     for (const [rowPath, element] of rowElements) {
-      element.classList.toggle("is-selected", selectedPaths.has(rowPath));
+      const selected = selectedPaths.has(rowPath);
+      element.classList.toggle("is-selected", selected);
       element.classList.toggle("is-primary", rowPath === selectedPath);
+      element.setAttribute("aria-selected", String(selected));
     }
     for (const [groupPath, element] of groupElements) {
-      element.classList.toggle("is-selected", selectedPaths.has(groupPath));
+      const selected = selectedPaths.has(groupPath);
+      element.classList.toggle("is-selected", selected);
       element.classList.toggle("is-primary", groupPath === selectedPath);
+      element
+        .querySelector(".dir-group__header")
+        ?.setAttribute("aria-selected", String(selected));
     }
     for (const edge of edgeElements) {
       const active = Boolean(selectedPath) && selectedAncestors.has(edge.childPath);
@@ -865,6 +920,9 @@ export function createGraphView(options) {
     fit,
     zoomBy,
     focusPath,
+    focusItem,
+    setTabStop,
+    getTabStop: () => tabStop,
     applySelection,
     applySearch,
     setPlanHighlight,

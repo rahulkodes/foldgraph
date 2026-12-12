@@ -1,6 +1,6 @@
 {
   "identifier": "default",
-  "description": "Default capability for the FoldGraph main window: core APIs only.",
+  "description": "Default capability for the FoldGraph main window: core APIs, plus window dragging from the macOS overlay titlebar.",
   "windows": ["main"],
-  "permissions": ["core:default"]
+  "permissions": ["core:default", "core:window:allow-start-dragging"]
 }

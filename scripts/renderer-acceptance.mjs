@@ -139,6 +139,7 @@ function installStub({ fixture, ROOT }) {
     nextNames: [],
     lists: [],
     watches: [],
+    menuStates: [],
     privacy: 0,
   };
   const listeners = new Map();
@@ -149,6 +150,18 @@ function installStub({ fixture, ROOT }) {
   const dirs = JSON.parse(JSON.stringify(fixture));
   const journalEntries = [];
   const automationRoots = new Set();
+  const settings = {
+    defaultDepth: 2,
+    showFiles: false,
+    showHidden: false,
+    confirmTrash: true,
+    animations: true,
+    // The main passes simulate a returning user; `?firstRun=1` exercises the
+    // clean-profile sheet and its dismissal.
+    firstRunComplete: !new URLSearchParams(window.location.search).has(
+      "firstRun",
+    ),
+  };
   let permissionHint = null;
   let planSequence = 0;
   let undoSequence = 0;
@@ -553,6 +566,16 @@ function installStub({ fixture, ROOT }) {
           path: ROOT.path,
           automationEnabled: automationRoots.has(ROOT.path),
         };
+      case "app_settings":
+        return { ...settings };
+      case "update_settings":
+        Object.assign(settings, args.patch ?? {});
+        return { ...settings };
+      case "reset_recents":
+        return null;
+      case "set_menu_state":
+        calls.menuStates.push(args.state);
+        return null;
       case "set_root_automation": {
         if (args.enabled) automationRoots.add(ROOT.path);
         else automationRoots.delete(ROOT.path);
@@ -1203,6 +1226,317 @@ async function runPass(deviceScaleFactor) {
   );
   await page.keyboard.press("Escape");
 
+  // M4 keyboard navigation. The earlier harness never pressed a navigation
+  // key, so a ReferenceError in visibleOrder() shipped green; these checks run
+  // the real handlers on real rows.
+  async function focusTreeRow(target) {
+    return page.evaluate((path) => {
+      const row =
+        [...document.querySelectorAll(".file-row")].find(
+          (candidate) => candidate.dataset.path === path,
+        ) ??
+        [...document.querySelectorAll(".dir-group")].find(
+          (candidate) => candidate.dataset.path === path,
+        )?.querySelector(".dir-group__header");
+      row?.focus({ preventScroll: true });
+      return Boolean(row);
+    }, target);
+  }
+
+  async function lastMenuState() {
+    await page.waitForTimeout(120);
+    return page.evaluate(
+      () => window.__TAURI_CALLS__.menuStates.at(-1) ?? null,
+    );
+  }
+
+  const workPath = `${R}/Work`;
+  const deepPath = `${R}/Work/Deep`;
+  const orderView = await page.evaluate(() => ({
+    paths: window.foldgraph.store.visibleOrder().map((entry) => entry.path),
+  }));
+  check(
+    `${prefix}: visible order is one keyboard stop per item`,
+    orderView.paths[0] === R &&
+      orderView.paths.includes(workPath) &&
+      orderView.paths.includes(deepPath) &&
+      orderView.paths.filter((path) => path === workPath).length === 1,
+    orderView.paths,
+  );
+
+  await focusTreeRow(workPath);
+  const archiveMenu = await lastMenuState();
+  check(
+    `${prefix}: menu state enables Rename and Trash for a folder selection`,
+    archiveMenu?.canRename === true &&
+      archiveMenu?.canTrash === true &&
+      archiveMenu?.canGoUp === true,
+    archiveMenu,
+  );
+
+  await page.keyboard.press("ArrowDown");
+  await page.waitForTimeout(80);
+  const downView = await page.evaluate(() => ({
+    selected: window.foldgraph.state.selected,
+    focused: document.activeElement?.dataset.path ?? null,
+  }));
+  check(
+    `${prefix}: ArrowDown moves to the next visible row`,
+    downView.selected === deepPath && downView.focused === deepPath,
+    downView,
+  );
+
+  await page.keyboard.press("ArrowUp");
+  await page.waitForTimeout(80);
+  check(
+    `${prefix}: ArrowUp returns to the previous row`,
+    await page.evaluate(
+      (path) =>
+        window.foldgraph.state.selected === path &&
+        document.activeElement?.dataset.path === path,
+      workPath,
+    ),
+  );
+
+  await page.keyboard.press("ArrowRight");
+  await page.waitForTimeout(80);
+  check(
+    `${prefix}: ArrowRight enters the first child of an expanded folder`,
+    await page.evaluate(
+      (path) => window.foldgraph.state.selected === path,
+      deepPath,
+    ),
+  );
+
+  await page.keyboard.press("ArrowLeft");
+  await page.waitForTimeout(80);
+  check(
+    `${prefix}: ArrowLeft on a collapsed folder selects its parent`,
+    await page.evaluate(
+      (path) => window.foldgraph.state.selected === path,
+      workPath,
+    ),
+  );
+
+  await page.keyboard.press("ArrowLeft");
+  await page.waitForTimeout(150);
+  check(
+    `${prefix}: ArrowLeft collapses an expanded folder`,
+    await page.evaluate(
+      (path) => window.foldgraph.state.selected === path,
+      workPath,
+    ) &&
+      (await page.locator(`[data-path="${deepPath}"]`).count()) === 0,
+  );
+
+  await page.keyboard.press("ArrowRight");
+  await page.waitForSelector(`[data-path="${deepPath}"]`, { timeout: 5000 });
+  check(
+    `${prefix}: ArrowRight re-expands the folder`,
+    await page.evaluate(
+      (path) => window.foldgraph.state.selected === path,
+      workPath,
+    ),
+  );
+
+  await page.keyboard.press("Home");
+  await page.waitForTimeout(80);
+  const homeView = await page.evaluate(() => ({
+    selected: window.foldgraph.state.selected,
+    header: Boolean(document.activeElement?.closest(".dir-group__header")),
+  }));
+  check(
+    `${prefix}: Home focuses the root group header`,
+    homeView.selected === R && homeView.header === true,
+    homeView,
+  );
+
+  await page.keyboard.press("End");
+  await page.waitForTimeout(80);
+  const endView = await page.evaluate(() => ({
+    selected: window.foldgraph.state.selected,
+    focused: document.activeElement?.dataset.path ?? null,
+    last: window.foldgraph.store.visibleOrder().at(-1)?.path ?? null,
+  }));
+  check(
+    `${prefix}: End focuses the last visible row`,
+    endView.selected === endView.last && endView.focused === endView.last,
+    endView,
+  );
+
+  // Space previews the inspector for the selected node; Escape closes it.
+  await focusTreeRow(workPath);
+  await page.keyboard.press("ArrowDown");
+  await page.waitForTimeout(80);
+  await page.keyboard.press("Space");
+  await page.waitForTimeout(80);
+  const previewOpen = await page.evaluate(() => ({
+    open: document.getElementById("app")?.dataset.inspector === "open",
+    selected: window.foldgraph.state.selected,
+  }));
+  check(
+    `${prefix}: Space opens the inspector preview`,
+    previewOpen.open === true && previewOpen.selected === deepPath,
+    previewOpen,
+  );
+  await page.keyboard.press("Escape");
+  await page.waitForTimeout(80);
+  check(
+    `${prefix}: Escape closes the inspector preview`,
+    await page.evaluate(
+      () => document.getElementById("app")?.dataset.inspector === "closed",
+    ),
+  );
+
+  // A focused fold button keeps its native Space activation instead of the
+  // app handler stealing Space for the inspector.
+  async function foldButton() {
+    return page.evaluate((path) => {
+      const button = document.querySelector(
+        `.dir-group[data-path="${path}"] .dir-group__fold`,
+      );
+      button?.focus();
+      return Boolean(button);
+    }, workPath);
+  }
+
+  const foldFocused = await foldButton();
+  await page.keyboard.press("Space");
+  await page.waitForTimeout(120);
+  const folded = await page.evaluate(
+    (path) => ({
+      folded: window.foldgraph.state.folded.has(path),
+      inspector: document.getElementById("app")?.dataset.inspector,
+    }),
+    workPath,
+  );
+  check(
+    `${prefix}: Space on a fold button folds the group instead of opening the inspector`,
+    foldFocused === true &&
+      folded.folded === true &&
+      folded.inspector === "closed",
+    folded,
+  );
+  await foldButton();
+  await page.keyboard.press("Space");
+  await page.waitForTimeout(120);
+  check(
+    `${prefix}: Space again unfolds the group`,
+    await page.evaluate(
+      (path) => !window.foldgraph.state.folded.has(path),
+      workPath,
+    ),
+  );
+
+  // Cmd/Ctrl+Delete asks before trashing; Escape cancels the confirm sheet.
+  await focusTreeRow(workPath);
+  await page.keyboard.press("ArrowDown");
+  await page.waitForTimeout(80);
+  const appliesBeforeTrash = await page.evaluate(
+    () => window.__TAURI_CALLS__.applies.length,
+  );
+  await page.keyboard.press("Meta+Delete");
+  await page.waitForFunction(
+    () =>
+      document.getElementById("sheet-layer")?.hidden === false &&
+      document.getElementById("sheet-title")?.textContent ===
+        "Move 1 item to Trash?",
+    undefined,
+    { timeout: 5000 },
+  );
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(
+    () => document.getElementById("sheet-layer")?.hidden === true,
+    undefined,
+    { timeout: 5000 },
+  );
+  const trashCancelled = await page.evaluate(
+    (path) => ({
+      exists: window.__FAKE__.exists(path),
+      applies: window.__TAURI_CALLS__.applies.length,
+    }),
+    deepPath,
+  );
+  check(
+    `${prefix}: Escape cancels the trash confirmation without applying`,
+    trashCancelled.exists === true &&
+      trashCancelled.applies === appliesBeforeTrash,
+    trashCancelled,
+  );
+
+  // Return rename on an expanded folder: exactly one inline editor, then the
+  // edit commits and Cmd/Ctrl+Z restores the old name. Return targets the row
+  // that owns focus (`activeTreePath`), not the current selection.
+  await focusTreeRow(`${R}/Archive`);
+  const renameMenu = await lastMenuState();
+  check(
+    `${prefix}: menu state follows a single row selection`,
+    renameMenu?.canRename === true && renameMenu?.canTrash === true,
+    renameMenu,
+  );
+  await page.keyboard.press("Enter");
+  await page.waitForFunction(
+    () => document.activeElement?.classList?.contains("inline-editor"),
+    undefined,
+    { timeout: 5000 },
+  );
+  const editorCount = await page.locator(".inline-editor").count();
+  const editorValue = await page.evaluate(
+    () => document.activeElement?.value ?? null,
+  );
+  check(
+    `${prefix}: Return opens exactly one inline editor for an expanded folder`,
+    editorCount === 1 && editorValue === "Archive",
+    { editorCount, editorValue },
+  );
+  const editingMenu = await lastMenuState();
+  check(
+    `${prefix}: menu state disables rename and trash while typing`,
+    editingMenu?.canRename === false && editingMenu?.canTrash === false,
+    editingMenu,
+  );
+  await page.keyboard.type("Archive 2");
+  await page.keyboard.press("Enter");
+  await page.waitForSelector(`[data-path="${R}/Archive 2"]`, {
+    timeout: 8000,
+  });
+  await page.waitForFunction(
+    () =>
+      (document.getElementById("announcer")?.textContent ?? "").includes(
+        "Renamed to Archive 2",
+      ),
+    undefined,
+    { timeout: 5000 },
+  );
+  check(
+    `${prefix}: Return rename commits and announces the new name`,
+    (await page.locator(".inline-editor").count()) === 0 &&
+      (await page.evaluate(
+        (path) => window.__FAKE__.exists(path),
+        `${R}/Archive 2`,
+      )),
+  );
+  await page
+    .waitForFunction(
+      () => document.getElementById("progress-layer")?.hidden !== false,
+      undefined,
+      { timeout: 8000 },
+    )
+    .catch(() => {});
+  await page.keyboard.press("Meta+z");
+  await page.waitForSelector(`[data-path="${R}/Archive"]`, { timeout: 8000 });
+  const undoMenu = await lastMenuState();
+  check(
+    `${prefix}: Cmd/Ctrl+Z undoes the rename and restores the old name`,
+    (await page.locator(`[data-path="${R}/Archive 2"]`).count()) === 0 &&
+      (await page.evaluate(
+        (path) => window.__FAKE__.exists(path),
+        `${R}/Archive`,
+      )) &&
+      undoMenu?.canRedo === true,
+    undoMenu,
+  );
+
   // The watcher set is the root plus expanded folders, never the whole tree.
   const watchSet = await page.evaluate(
     (root) => window.__TAURI_CALLS__.watches.at(-1) ?? null,
@@ -1476,6 +1810,110 @@ async function runPass(deviceScaleFactor) {
         document.getElementById("welcome")?.hidden === false,
     ),
   );
+
+  // M4: a returning profile has no first-run sheet, the native menu action
+  // reaches the Settings sheet, and a menu toggle persists through the bus.
+  check(
+    `${prefix}: returning profile skips the first-run sheet`,
+    await page.evaluate(
+      () =>
+        document.getElementById("sheet-layer")?.hidden === true &&
+        window.foldgraph.state.settings.firstRunComplete === true,
+    ),
+  );
+  check(
+    `${prefix}: the live announcer is visually hidden`,
+    await page.evaluate(() => {
+      const region = document.getElementById("announcer");
+      return (
+        Boolean(region) &&
+        region.classList.contains("sr-only") &&
+        getComputedStyle(region).position === "absolute" &&
+        getComputedStyle(region).width === "1px"
+      );
+    }),
+  );
+  await page.evaluate(() => window.__emit("menu-action", { id: "app.settings" }));
+  await page.waitForFunction(
+    () =>
+      document.getElementById("sheet-layer")?.hidden === false &&
+      document.getElementById("sheet-title")?.textContent === "Settings",
+    undefined,
+    { timeout: 5000 },
+  );
+  const settingsView = await page.evaluate(() => ({
+    title: document.getElementById("sheet-title")?.textContent ?? "",
+    depthOptions: document.querySelectorAll(".settings-select option").length,
+    rows: [...document.querySelectorAll(".settings-row__label")].map(
+      (label) => label.textContent,
+    ),
+  }));
+  check(
+    `${prefix}: native Settings menu opens the sheet with depth 1–5`,
+    settingsView.title === "Settings" &&
+      settingsView.depthOptions === 5 &&
+      settingsView.rows.some((label) => label === "Show files") &&
+      settingsView.rows.some((label) => label === "Confirm before moving to Trash"),
+    settingsView,
+  );
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(
+    () => document.getElementById("sheet-layer")?.hidden === true,
+    undefined,
+    { timeout: 5000 },
+  );
+  const filesBefore = await page.evaluate(
+    () => window.foldgraph.state.settings.showFiles,
+  );
+  await page.evaluate(() => window.__emit("menu-action", { id: "view.showFiles" }));
+  await page.waitForFunction(
+    (before) => window.foldgraph.state.settings.showFiles !== before,
+    filesBefore,
+    { timeout: 5000 },
+  );
+  check(
+    `${prefix}: native menu toggle updates the persisted setting`,
+    await page.evaluate(
+      () =>
+        window.foldgraph.state.settings.showFiles ===
+        window.foldgraph.state.filters.showFiles,
+    ),
+  );
+  await page.evaluate(() => window.__emit("menu-action", { id: "view.showFiles" }));
+
+  // M4 first run: a clean profile shows the sheet exactly once and dismissal
+  // writes firstRunComplete, so the same profile stops showing it.
+  const firstRunPage = await browser.newPage({
+    viewport: { width: 1600, height: 1000 },
+    deviceScaleFactor,
+  });
+  await firstRunPage.addInitScript(installStub, { fixture: FIXTURE, ROOT });
+  await firstRunPage.goto(`http://127.0.0.1:${port}/index.html?firstRun=1`);
+  await firstRunPage.waitForSelector(".first-run", { timeout: 10000 });
+  check(
+    `${prefix}: clean profile shows the first-run sheet`,
+    await firstRunPage.evaluate(
+      () =>
+        document.getElementById("sheet-layer")?.hidden === false &&
+        document.getElementById("sheet-title")?.textContent ===
+          "Welcome to FoldGraph",
+    ),
+  );
+  await firstRunPage.click('#sheet-footer button:has-text("Continue")');
+  await firstRunPage.waitForFunction(
+    () => document.getElementById("sheet-layer")?.hidden === true,
+    undefined,
+    { timeout: 5000 },
+  );
+  await firstRunPage.waitForTimeout(200);
+  const firstRunSettings = await firstRunPage.evaluate(() =>
+    window.__TAURI__.core.invoke("app_settings"),
+  );
+  check(
+    `${prefix}: first-run dismissal persists firstRunComplete`,
+    firstRunSettings.firstRunComplete === true,
+  );
+  await firstRunPage.close();
 
   check(`${prefix}: no console errors`, consoleErrors.length === 0, consoleErrors);
 

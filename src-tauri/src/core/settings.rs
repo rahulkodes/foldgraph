@@ -1,9 +1,10 @@
 //! Persisted user settings.
 //!
-//! Automation approval is the only setting so far. It is stored in
-//! `app_data_dir/settings.json`, keyed by canonical root path rather than the
-//! transient root id, and defaults to off: a missing, empty, or corrupt file
-//! reads as "no root has automation enabled".
+//! Preferences live in `app_data_dir/settings.json`. Automation approval is
+//! keyed by canonical root path rather than the transient root id and defaults
+//! to off: a missing, empty, or corrupt file reads as "no root has automation
+//! enabled". Every preference has a serde default so a file written by an older
+//! or newer version still loads.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -15,16 +16,99 @@ use serde::{Deserialize, Serialize};
 /// File name under the app data directory.
 pub const SETTINGS_FILE: &str = "settings.json";
 
+/// Smallest and largest accepted initial auto-expansion depth.
+pub const MIN_DEFAULT_DEPTH: u8 = 1;
+pub const MAX_DEFAULT_DEPTH: u8 = 5;
+
+/// Root plus one level of children, matching the M1 default view.
+pub const DEFAULT_DEPTH: u8 = 2;
+
+fn default_depth() -> u8 {
+    DEFAULT_DEPTH
+}
+
+fn default_true() -> bool {
+    true
+}
+
 /// The on-disk settings document.
 ///
 /// Every field has a serde default so a file written by an older or newer
-/// version still loads; a future settings ticket can add preferences without
-/// breaking this file.
-#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// version still loads; adding a preference never breaks an existing file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SettingsData {
     #[serde(default)]
     pub automation_roots: Vec<String>,
+    #[serde(default = "default_depth")]
+    pub default_depth: u8,
+    #[serde(default)]
+    pub show_files: bool,
+    #[serde(default)]
+    pub show_hidden: bool,
+    #[serde(default = "default_true")]
+    pub confirm_trash: bool,
+    #[serde(default = "default_true")]
+    pub animations: bool,
+    #[serde(default)]
+    pub first_run_complete: bool,
+}
+
+impl Default for SettingsData {
+    fn default() -> Self {
+        Self {
+            automation_roots: Vec::new(),
+            default_depth: DEFAULT_DEPTH,
+            show_files: false,
+            show_hidden: false,
+            confirm_trash: true,
+            animations: true,
+            first_run_complete: false,
+        }
+    }
+}
+
+impl From<&SettingsData> for AppSettings {
+    fn from(data: &SettingsData) -> Self {
+        Self {
+            default_depth: data.default_depth,
+            show_files: data.show_files,
+            show_hidden: data.show_hidden,
+            confirm_trash: data.confirm_trash,
+            animations: data.animations,
+            first_run_complete: data.first_run_complete,
+        }
+    }
+}
+
+/// The preferences the renderer reads and writes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppSettings {
+    pub default_depth: u8,
+    pub show_files: bool,
+    pub show_hidden: bool,
+    pub confirm_trash: bool,
+    pub animations: bool,
+    pub first_run_complete: bool,
+}
+
+/// A partial update from the Settings sheet. Omitted fields keep their value.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SettingsPatch {
+    #[serde(default)]
+    pub default_depth: Option<u8>,
+    #[serde(default)]
+    pub show_files: Option<bool>,
+    #[serde(default)]
+    pub show_hidden: Option<bool>,
+    #[serde(default)]
+    pub confirm_trash: Option<bool>,
+    #[serde(default)]
+    pub animations: Option<bool>,
+    #[serde(default)]
+    pub first_run_complete: Option<bool>,
 }
 
 /// One root's settings as the renderer sees them.
@@ -79,15 +163,16 @@ impl SettingsStore {
     /// Load settings, treating a missing or unreadable file as the defaults.
     pub fn load(app_data_dir: &Path) -> Self {
         let file = app_data_dir.join(SETTINGS_FILE);
-        let data = fs::read(&file)
+        let mut data = fs::read(&file)
             .ok()
             .and_then(|bytes| serde_json::from_slice::<SettingsData>(&bytes).ok())
             .unwrap_or_default();
-        let roots = data
-            .automation_roots
-            .iter()
-            .map(|path| canonical_key(Path::new(path)))
-            .collect();
+        // A hand-edited or older file may carry an out-of-range depth; the UI
+        // only offers 1–5, so normalize instead of serving an impossible view.
+        data.default_depth = data
+            .default_depth
+            .clamp(MIN_DEFAULT_DEPTH, MAX_DEFAULT_DEPTH);
+        let roots = roots_from(&data);
         Self { file, data, roots }
     }
 
@@ -113,6 +198,58 @@ impl SettingsStore {
         self.data.automation_roots = self.roots.iter().cloned().collect();
     }
 
+    /// The app preferences as the renderer sees them.
+    pub fn app_settings(&self) -> AppSettings {
+        AppSettings::from(&self.data)
+    }
+
+    /// Apply a partial update in memory. Invalid values are rejected before
+    /// anything changes, so a bad patch can never leave half-applied settings.
+    /// Call [`Self::write_snapshot`] to persist the result after the settings
+    /// lock is released.
+    pub fn update(&mut self, patch: &SettingsPatch) -> Result<(), String> {
+        if let Some(depth) = patch.default_depth {
+            if !(MIN_DEFAULT_DEPTH..=MAX_DEFAULT_DEPTH).contains(&depth) {
+                return Err(format!(
+                    "default depth must be between {MIN_DEFAULT_DEPTH} and {MAX_DEFAULT_DEPTH}"
+                ));
+            }
+        }
+
+        let mut next = self.data.clone();
+        if let Some(depth) = patch.default_depth {
+            next.default_depth = depth;
+        }
+        if let Some(show_files) = patch.show_files {
+            next.show_files = show_files;
+        }
+        if let Some(show_hidden) = patch.show_hidden {
+            next.show_hidden = show_hidden;
+        }
+        if let Some(confirm_trash) = patch.confirm_trash {
+            next.confirm_trash = confirm_trash;
+        }
+        if let Some(animations) = patch.animations {
+            next.animations = animations;
+        }
+        if let Some(first_run_complete) = patch.first_run_complete {
+            next.first_run_complete = first_run_complete;
+        }
+        self.data = next;
+        Ok(())
+    }
+
+    /// A copy of the persisted document, used to roll back a failed write.
+    pub fn data(&self) -> &SettingsData {
+        &self.data
+    }
+
+    /// Restore a document after a failed write so memory matches the file.
+    pub fn restore(&mut self, data: SettingsData) {
+        self.roots = roots_from(&data);
+        self.data = data;
+    }
+
     /// Snapshot the settings file. The returned write must be performed after
     /// the settings lock is released, so filesystem I/O never runs under the
     /// mutex.
@@ -122,6 +259,13 @@ impl SettingsStore {
             data: self.data.clone(),
         })
     }
+}
+
+fn roots_from(data: &SettingsData) -> BTreeSet<String> {
+    data.automation_roots
+        .iter()
+        .map(|path| canonical_key(Path::new(path)))
+        .collect()
 }
 
 /// Key roots by canonical path: a root id can take a `-2` suffix when two

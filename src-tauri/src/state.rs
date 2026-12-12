@@ -22,9 +22,10 @@ use crate::core::plan::{
 };
 use crate::core::roots::{RootInfo, RootRegistry};
 use crate::core::scan::{self, DirListing, GraphSnapshot, DEFAULT_ENTRY_LIMIT};
-use crate::core::settings::{RootSettings, SettingsStore};
+use crate::core::settings::{AppSettings, RootSettings, SettingsPatch, SettingsStore};
 use crate::core::undo::{self, UndoRecord};
 use crate::core::watch::{self, FsSink, WatchManager};
+use crate::core::window_state::{self, WindowGeometry};
 use uuid::Uuid;
 
 /// Maximum number of unconsumed plans kept in memory.
@@ -162,6 +163,7 @@ impl DropStore {
 /// The registry mutex is held only while roots and recents are updated. Icon
 /// extraction, planning, applying, and undo run outside every lock.
 pub struct AppState {
+    app_data_dir: PathBuf,
     roots: Mutex<RootRegistry>,
     icons: Mutex<IconCache>,
     plans: Mutex<PlanStore>,
@@ -169,6 +171,9 @@ pub struct AppState {
     drops: Mutex<DropStore>,
     journal: Mutex<Journal>,
     settings: Mutex<SettingsStore>,
+    /// Serializes settings apply+snapshot+write so two rapid updates cannot
+    /// persist in the opposite order; reads still use only `settings`.
+    settings_io: Mutex<()>,
     stops: Mutex<HashSet<String>>,
     watches: Mutex<WatchManager>,
 }
@@ -187,7 +192,9 @@ impl AppState {
             drops: Mutex::new(DropStore::default()),
             journal: Mutex::new(Journal::new(&app_data_dir)),
             settings: Mutex::new(settings),
+            settings_io: Mutex::new(()),
             stops: Mutex::new(HashSet::new()),
+            app_data_dir,
             watches: Mutex::new(WatchManager::new()),
         }
     }
@@ -242,6 +249,22 @@ impl AppState {
     /// Recent roots, most recently opened first.
     pub fn recents(&self) -> Vec<RootInfo> {
         self.roots().recents()
+    }
+
+    /// Clear the saved recents list and launch pointer. Roots open in this
+    /// session stay attached; the next launch starts at the welcome state.
+    pub fn reset_recents(&self) -> Result<(), String> {
+        let write = {
+            let mut roots = self.roots();
+            roots.clear_recents();
+            roots.recents_write()
+        };
+        match write {
+            Ok(write) => write
+                .write()
+                .map_err(|error| Self::command_error("reset_recents", error)),
+            Err(error) => Err(Self::command_error("reset_recents", error)),
+        }
     }
 
     /// The root launch should reopen, or `None` after the user closed it.
@@ -667,6 +690,7 @@ impl AppState {
         enabled: bool,
     ) -> Result<RootSettings, String> {
         let root_path = self.root_path(root_id)?;
+        let _io = self.settings_io();
 
         // Mutate under the lock, then persist outside it: a settings write is
         // filesystem I/O and must never block another command.
@@ -693,6 +717,54 @@ impl AppState {
         let root_path = self.root_path(root_id)?;
         let enabled = self.automation_enabled_for(&root_path);
         Ok(Self::root_settings_for(root_id, &root_path, enabled))
+    }
+
+    /// The persisted app preferences.
+    pub fn app_settings(&self) -> AppSettings {
+        self.settings().app_settings()
+    }
+
+    /// Apply a partial preferences update. Persist outside the settings lock
+    /// and roll memory back if the file cannot be written, so the file stays
+    /// the single source of truth after a restart.
+    pub fn update_settings(&self, patch: SettingsPatch) -> Result<AppSettings, String> {
+        let _io = self.settings_io();
+        let (previous, next, write) = {
+            let mut settings = self.settings();
+            let previous = settings.data().clone();
+            settings
+                .update(&patch)
+                .map_err(|error| Self::command_error("update_settings", error))?;
+            let next = settings.app_settings();
+            (previous, next, settings.write_snapshot())
+        };
+
+        let write = match write {
+            Ok(write) => write,
+            Err(error) => {
+                self.settings().restore(previous);
+                return Err(Self::command_error("update_settings", error));
+            }
+        };
+
+        match write.write() {
+            Ok(()) => Ok(next),
+            Err(error) => {
+                self.settings().restore(previous);
+                Err(Self::command_error("update_settings", error))
+            }
+        }
+    }
+
+    /// Saved window geometry, if this profile has one.
+    pub fn window_state(&self) -> Option<WindowGeometry> {
+        window_state::load(&self.app_data_dir)
+    }
+
+    /// Persist window geometry in app data.
+    pub fn save_window_state(&self, geometry: WindowGeometry) -> Result<(), String> {
+        window_state::save(&self.app_data_dir, &geometry)
+            .map_err(|error| Self::command_error("save_window_state", error))
     }
 
     pub fn automation_enabled(&self, root_id: &str) -> bool {
@@ -767,6 +839,12 @@ impl AppState {
 
     fn settings(&self) -> MutexGuard<'_, SettingsStore> {
         self.settings
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn settings_io(&self) -> MutexGuard<'_, ()> {
+        self.settings_io
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }

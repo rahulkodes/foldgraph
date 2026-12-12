@@ -19,6 +19,7 @@ pub mod scan;
 pub mod settings;
 pub mod undo;
 pub mod watch;
+pub mod window_state;
 
 /// Display name of the application.
 pub const APP_NAME: &str = "FoldGraph";

@@ -58,6 +58,19 @@ export const state = {
   detailsError: null,
   detailsLoading: false,
   filters: { showFiles: false, showHidden: false },
+  /**
+   * Persisted app preferences. `app.js` loads these from Rust before the first
+   * scan; the sheet writes them straight back through `update_settings`.
+   * @type {{ defaultDepth: number, showFiles: boolean, showHidden: boolean, confirmTrash: boolean, animations: boolean, firstRunComplete: boolean }}
+   */
+  settings: {
+    defaultDepth: 2,
+    showFiles: false,
+    showHidden: false,
+    confirmTrash: true,
+    animations: true,
+    firstRunComplete: false,
+  },
   search: "",
   theme: "system",
   resolvedTheme: "light",
@@ -521,6 +534,17 @@ export function setShowHidden(showHidden) {
   state.filters.showHidden = Boolean(showHidden);
 }
 
+/**
+ * Replace the app preferences and mirror the two visibility filters. The
+ * sheet and the toolbar both go through this so they can never disagree.
+ * @param {Partial<typeof state.settings>} settings
+ */
+export function setSettings(settings) {
+  state.settings = { ...state.settings, ...(settings ?? {}) };
+  state.filters.showFiles = Boolean(state.settings.showFiles);
+  state.filters.showHidden = Boolean(state.settings.showHidden);
+}
+
 /** @param {string} query */
 export function setSearch(query) {
   state.search = query;
@@ -744,16 +768,53 @@ export function loadedStats() {
 }
 
 /**
- * Collect folders that should be expanded for the initial depth-2 view.
+ * The visible tree in reading order: each row followed by the expanded child
+ * group anchored on it. The root group header is included because it has no
+ * row of its own; other group headers duplicate a folder row, so leaving them
+ * out keeps one arrow-key stop per item. Arrow-key navigation and the roving
+ * tab stop both consume this plain array.
+ * @returns {{ path: string, kind: "group" | "folder" | "file", depth: number, expanded: boolean }[]}
+ */
+export function visibleOrder() {
+  const order = [];
+  const tree = buildTree();
+  if (!tree) return order;
+  const rootPath = state.root?.path ?? null;
+  const visit = (group) => {
+    const children = new Map();
+    for (const child of group.children) children.set(child.path, child);
+    if (group.path === rootPath) {
+      order.push({
+        path: group.path,
+        kind: "group",
+        depth: group.depth,
+        expanded: !group.folded,
+      });
+    }
+    if (group.folded) return;
+    for (const row of group.rows) {
+      order.push({
+        path: row.node.path,
+        kind: row.node.kind,
+        depth: group.depth + 1,
+        expanded: Boolean(row.expanded),
+      });
+      const child = children.get(row.node.path);
+      if (child) visit(child);
+    }
+  };
+  visit(tree);
+  return order;
+}
+
+/**
+ * Loaded folders that should be auto-expanded for the initial depth setting.
+ * Depth 1 shows the root only, depth 2 expands the root's folders, and so on.
+ * @param {string} dir
  * @returns {NodeDto[]}
  */
-export function depthTwoFolders() {
-  if (!state.root) return [];
-  const folders = [];
-  for (const node of childrenOf(state.root.path)) {
-    if (!canExpand(node)) continue;
-    if (node.hasChildren === false) continue;
-    folders.push(node);
-  }
-  return folders;
+export function expandableChildren(dir) {
+  return childrenOf(dir).filter(
+    (node) => canExpand(node) && node.hasChildren !== false,
+  );
 }
