@@ -6,6 +6,7 @@
 //! dispatcher. Check items and enabled state are updated by `set_menu_state`;
 //! the Go → Recents items are rebuilt whenever the recents list changes.
 
+use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard};
 
 use foldgraph::core::roots::RootInfo;
@@ -79,6 +80,9 @@ pub struct MenuState {
 pub struct MenuHandles {
     menu: Menu<Wry>,
     go_menu: Submenu<Wry>,
+    /// Every nested item by id. [`Menu::get`] only searches direct children,
+    /// so submenu items must be indexed here to receive enable/check updates.
+    items: HashMap<String, MenuItemKind<Wry>>,
     recent_items: Mutex<Vec<MenuItem<Wry>>>,
 }
 
@@ -246,9 +250,11 @@ impl MenuHandles {
 
         menu.append_items(&[&app_menu, &file_menu, &edit_menu, &view_menu, &go_menu])?;
 
+        let items = index_items(&menu)?;
         let handles = Self {
             menu,
             go_menu: recents_menu,
+            items,
             recent_items: Mutex::new(Vec::new()),
         };
         handles.set_recents(recents)?;
@@ -325,7 +331,7 @@ impl MenuHandles {
     }
 
     fn set_enabled(&self, id: &str, enabled: bool) -> tauri::Result<()> {
-        match self.menu.get(id) {
+        match self.items.get(id) {
             Some(MenuItemKind::MenuItem(item)) => item.set_enabled(enabled),
             Some(MenuItemKind::Check(item)) => item.set_enabled(enabled),
             _ => Ok(()),
@@ -333,11 +339,33 @@ impl MenuHandles {
     }
 
     fn set_checked(&self, id: &str, checked: bool) -> tauri::Result<()> {
-        match self.menu.get(id) {
+        match self.items.get(id) {
             Some(MenuItemKind::Check(item)) => item.set_checked(checked),
             _ => Ok(()),
         }
     }
+}
+
+/// Index every nested item so state updates can find items inside submenus.
+fn index_items(menu: &Menu<Wry>) -> tauri::Result<HashMap<String, MenuItemKind<Wry>>> {
+    let mut items = HashMap::new();
+    for item in menu.items()? {
+        index_kind(item, &mut items)?;
+    }
+    Ok(items)
+}
+
+fn index_kind(
+    kind: MenuItemKind<Wry>,
+    items: &mut HashMap<String, MenuItemKind<Wry>>,
+) -> tauri::Result<()> {
+    if let MenuItemKind::Submenu(submenu) = &kind {
+        for child in submenu.items()? {
+            index_kind(child, items)?;
+        }
+    }
+    items.insert(kind.id().0.clone(), kind);
+    Ok(())
 }
 
 /// The payload emitted to the renderer for one menu action.
