@@ -675,6 +675,11 @@ function isTypingTarget(element) {
 
 function activeTreePath() {
   const focused = document.activeElement;
+  const more = focused?.closest?.(".group-more");
+  if (more) {
+    const group = more.closest(".dir-group");
+    if (group?.dataset.path) return group.dataset.path;
+  }
   const item = focused?.closest?.(".file-row, .dir-group__header");
   if (item?.dataset.path) return item.dataset.path;
   return state.selected ?? store.visibleOrder()[0]?.path ?? null;
@@ -839,11 +844,23 @@ function renderSelection() {
   renderChrome();
 }
 
+/**
+ * Apply a selection mutation, then rebuild only when the set of cards that must
+ * show every child row changed; otherwise repaint selection in place. This is
+ * what expands a card on select and restores its 5-row preview when selection
+ * leaves, keeping the cheap selection path for ordinary moves.
+ * @param {() => void} mutate
+ */
+function applySelectionChange(mutate) {
+  const before = store.previewSignature();
+  mutate();
+  if (store.previewSignature() === before) renderSelection();
+  else renderStructure({ animate: true });
+}
+
 /** Clear the whole multi-selection. */
 function clearSelection() {
-  store.clearSelection();
-  graph?.applySelection(new Set(), null, new Set());
-  renderChrome();
+  applySelectionChange(() => store.clearSelection());
 }
 
 /**
@@ -865,6 +882,7 @@ function handleRowSelect(path, event = {}, { header = false } = {}) {
   const plain =
     !event.shiftKey && !event.metaKey && !event.ctrlKey && !event.altKey;
 
+  const before = store.previewSignature();
   if (event.shiftKey) {
     const dir = node.parentId;
     if (
@@ -881,6 +899,7 @@ function handleRowSelect(path, event = {}, { header = false } = {}) {
   } else {
     store.selectOnly(path);
   }
+  const ownersChanged = store.previewSignature() !== before;
 
   if (plain && header) {
     if (store.isFolded(path)) {
@@ -896,7 +915,8 @@ function handleRowSelect(path, event = {}, { header = false } = {}) {
     return;
   }
 
-  renderSelection();
+  if (ownersChanged) renderStructure({ animate: true });
+  else renderSelection();
   if (state.selected) loadDetails(state.selected);
 }
 
@@ -1707,10 +1727,12 @@ function selectPath(path, options = {}) {
   const node = store.nodeFor(path);
   if (!node) return;
 
+  const before = store.previewSignature();
   const unfolded = store.revealMatches([node]);
   store.selectOnly(path);
-  if (unfolded) {
-    renderStructure();
+  const ownersChanged = store.previewSignature() !== before;
+  if (unfolded || ownersChanged) {
+    renderStructure({ animate: ownersChanged });
   } else {
     renderSelection();
   }
@@ -2405,7 +2427,7 @@ function onKeyDown(event) {
   const typing = isTypingTarget(target);
   const onGraphFold =
     target instanceof HTMLElement &&
-    Boolean(target.closest(".dir-group__fold"));
+    Boolean(target.closest(".dir-group__fold, .group-more"));
   const onControl =
     target instanceof HTMLElement &&
     Boolean(target.closest("button, a, input, select, textarea"));

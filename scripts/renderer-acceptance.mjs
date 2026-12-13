@@ -104,12 +104,27 @@ function node(options) {
   };
 }
 
+const MANY_PATH = `${R}/Many`;
+const FEW_PATH = `${R}/Few`;
+const DEEP_TARGET = `${R}/Work/Deep/Level2/target.txt`;
+
+/** 54-child card: a folder first, then 53 files sorted after it by the preview. */
+const MANY_ITEMS = Array.from({ length: 53 }, (_, index) =>
+  node({
+    parentId: MANY_PATH,
+    name: `item-${String(index + 1).padStart(2, "0")}.dat`,
+    path: `${MANY_PATH}/item-${String(index + 1).padStart(2, "0")}.dat`,
+  }),
+);
+
 const FIXTURE = {
   [R]: [
     node({ name: "Work", path: `${R}/Work`, kind: "folder", hasChildren: true, childCount: 2, size: null }),
     node({ name: "Archive", path: `${R}/Archive`, kind: "folder", hasChildren: true, childCount: 0, size: null }),
     node({ name: "Photos", path: `${R}/Photos`, kind: "folder", hasChildren: true, childCount: 1, size: null }),
+    node({ name: "Many", path: MANY_PATH, kind: "folder", hasChildren: true, childCount: 54, size: null }),
     node({ name: "one.txt", path: `${R}/one.txt` }),
+    node({ name: "Few", path: FEW_PATH, kind: "folder", hasChildren: true, childCount: 4, size: null }),
     node({ name: "two.txt", path: `${R}/two.txt` }),
     node({ name: "three.txt", path: `${R}/three.txt` }),
     node({ name: "four.txt", path: `${R}/four.txt` }),
@@ -118,14 +133,35 @@ const FIXTURE = {
     node({ name: "case.txt", path: `${R}/case.txt` }),
   ],
   [`${R}/Work`]: [
-    node({ parentId: `${R}/Work`, name: "Deep", path: `${R}/Work/Deep`, kind: "folder", hasChildren: true, childCount: 0, size: null }),
+    node({ parentId: `${R}/Work`, name: "Deep", path: `${R}/Work/Deep`, kind: "folder", hasChildren: true, childCount: 1, size: null }),
     node({ parentId: `${R}/Work`, name: "Conflict.txt", path: `${R}/Work/Conflict.txt` }),
   ],
-  [`${R}/Work/Deep`]: [],
+  [`${R}/Work/Deep`]: [
+    node({ parentId: `${R}/Work/Deep`, name: "Level2", path: `${R}/Work/Deep/Level2`, kind: "folder", hasChildren: true, childCount: 1, size: null }),
+  ],
+  [`${R}/Work/Deep/Level2`]: [
+    node({ parentId: `${R}/Work/Deep/Level2`, name: "target.txt", path: DEEP_TARGET }),
+  ],
   [`${R}/Archive`]: [],
   [`${R}/Photos`]: [
     node({ parentId: `${R}/Photos`, name: "shot.png", path: `${R}/Photos/shot.png`, size: 4096 }),
   ],
+  [MANY_PATH]: [
+    node({ parentId: MANY_PATH, name: "sub", path: `${MANY_PATH}/sub`, kind: "folder", hasChildren: true, childCount: 3, size: null }),
+    ...MANY_ITEMS,
+  ],
+  [`${MANY_PATH}/sub`]: [
+    node({ parentId: `${MANY_PATH}/sub`, name: "a.md", path: `${MANY_PATH}/sub/a.md`, size: 10 }),
+    node({ parentId: `${MANY_PATH}/sub`, name: "b.md", path: `${MANY_PATH}/sub/b.md`, size: 20 }),
+    node({ parentId: `${MANY_PATH}/sub`, name: "c.md", path: `${MANY_PATH}/sub/c.md`, size: 30 }),
+  ],
+  [FEW_PATH]: Array.from({ length: 4 }, (_, index) =>
+    node({
+      parentId: FEW_PATH,
+      name: `few-${index + 1}.dat`,
+      path: `${FEW_PATH}/few-${index + 1}.dat`,
+    }),
+  ),
   [O]: [node({ name: "notes.md", path: `${O}/notes.md`, size: 120 })],
 };
 
@@ -1755,13 +1791,21 @@ async function runPass(deviceScaleFactor) {
   );
 
   // An fs-changed event re-lists exactly the affected directory and patches
-  // the row in without a reload.
+  // the row in without a reload. Select the card first: a sixth child would
+  // otherwise land behind the 5-row preview (RKS-63) and never be visible.
   await page.evaluate(() => {
     if (!window.foldgraph.state.filters.showFiles) {
       document.getElementById("btn-files").click();
     }
   });
   const workDir = `${R}/Work`;
+  // The card can sit under the toolbar after earlier camera moves; dispatch the
+  // header click directly so the setup does not depend on overlay geometry.
+  await page.evaluate((dir) => {
+    document
+      .querySelector(`.dir-group[data-path="${dir}"] .dir-group__header`)
+      ?.click();
+  }, workDir);
   const addMark = await page.evaluate(
     () => window.__TAURI_CALLS__.lists.length,
   );
@@ -1828,7 +1872,11 @@ async function runPass(deviceScaleFactor) {
 
   // Focus re-lists root + expanded dirs, patches in place, and keeps the
   // selection and the pan/zoom transform.
-  await page.click(`[data-path="${workDir}"] .dir-group__header`);
+  await page.evaluate((path) => {
+    document
+      .querySelector(`.dir-group[data-path="${path}"] .dir-group__header`)
+      ?.click();
+  }, workDir);
   const transformBefore = await page.evaluate(
     () => document.getElementById("world")?.style.transform ?? null,
   );
@@ -2448,6 +2496,253 @@ async function runPass(deviceScaleFactor) {
     motionOff,
   );
   await defaultsPage.close();
+
+  // RKS-63: a 5-row preview per card at rest, selection-driven expansion,
+  // restoration when selection leaves, and a full reveal for a deep match.
+  const previewPage = await browser.newPage({
+    viewport: { width: 1600, height: 1000 },
+    deviceScaleFactor,
+  });
+  await previewPage.addInitScript(installStub, { fixture: FIXTURE, ROOT });
+  await previewPage.goto(`http://127.0.0.1:${port}/index.html?defaults=1`);
+  await previewPage.waitForSelector(`.file-row[data-path="${R}/one.txt"]`, {
+    timeout: 15000,
+  });
+  await previewPage.waitForTimeout(250);
+
+  async function cardPreview(path) {
+    return previewPage.evaluate((target) => {
+      const card = document.querySelector(`.dir-group[data-path="${target}"]`);
+      const body = card?.querySelector(":scope > .dir-group__body");
+      const more = body?.querySelector(":scope > .group-more");
+      return {
+        rendered: Boolean(body),
+        rows: body ? body.querySelectorAll(":scope > .file-row").length : -1,
+        more: more?.textContent ?? null,
+        moreTitle: more?.title ?? null,
+        moreLabel: more?.getAttribute("aria-label") ?? null,
+      };
+    }, path);
+  }
+
+  // Camera moves can put a tall card under the toolbar or past the viewport
+  // edge; dispatch the same DOM click the pointer produces so the checks stay
+  // about behavior, not screen geometry.
+  async function clickPreview(selector) {
+    const clicked = await previewPage.evaluate((target) => {
+      const element = document.querySelector(target);
+      element?.click();
+      return Boolean(element);
+    }, selector);
+    if (!clicked) throw new Error(`missing preview target: ${selector}`);
+  }
+
+  const rootPreview = await previewPage.evaluate((root) => {
+    const card = document.querySelector(`.dir-group[data-path="${root}"]`);
+    const body = card?.querySelector(":scope > .dir-group__body");
+    return {
+      rows: body ? body.querySelectorAll(":scope > .file-row").length : -1,
+      more: body?.querySelector(":scope > .group-more")?.textContent ?? null,
+      total: window.foldgraph.state.listings.get(root)?.paths.length ?? 0,
+    };
+  }, R);
+  check(
+    `${prefix}: a card at rest shows five rows and a +N summary`,
+    rootPreview.rows === 5 &&
+      rootPreview.total > 5 &&
+      rootPreview.more === `+${rootPreview.total - 5} more`,
+    rootPreview,
+  );
+
+  await clickPreview(`.file-row[data-path="${MANY_PATH}"] .file-row__chevron`);
+  await previewPage.waitForSelector(`.dir-group[data-path="${MANY_PATH}"]`, {
+    timeout: 5000,
+  });
+  await previewPage.waitForTimeout(250);
+  const manyPreview = await cardPreview(MANY_PATH);
+  const lastManyRow = await previewPage
+    .locator(`[data-path="${MANY_PATH}/item-53.dat"]`)
+    .count();
+  check(
+    `${prefix}: a 54-child card previews five rows, +49 more, and no extra rows`,
+    manyPreview.rows === 5 &&
+      manyPreview.more === "+49 more" &&
+      manyPreview.moreTitle.includes("49 more") &&
+      manyPreview.moreLabel.includes("54 items") &&
+      lastManyRow === 0,
+    { ...manyPreview, lastManyRow },
+  );
+
+  const summaryDrop = await previewPage.evaluate((path) => {
+    const card = document.querySelector(`.dir-group[data-path="${path}"]`);
+    const pill = card?.querySelector(":scope > .dir-group__body > .group-more");
+    if (!pill) return null;
+    const rect = pill.getBoundingClientRect();
+    const hit = document.elementFromPoint(
+      rect.left + rect.width / 2,
+      rect.top + rect.height / 2,
+    );
+    return {
+      target: hit?.closest("[data-drop-path]")?.dataset.dropPath ?? null,
+      overRow: Boolean(hit?.closest(".file-row")),
+    };
+  }, MANY_PATH);
+  check(
+    `${prefix}: a drop over the +N summary targets the card, not a hidden row`,
+    summaryDrop?.target === MANY_PATH && summaryDrop.overRow === false,
+    summaryDrop,
+  );
+
+  const expandPreview = await previewPage.evaluate(async (path) => {
+    const calls = [];
+    const original = Element.prototype.animate;
+    Element.prototype.animate = function (...args) {
+      calls.push(Number(args[1]?.duration) || 0);
+      return original.apply(this, args);
+    };
+    const card = () => document.querySelector(`.dir-group[data-path="${path}"]`);
+    card()
+      ?.querySelector(":scope > .dir-group__body > .group-more")
+      ?.click();
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    Element.prototype.animate = original;
+    const body = card()?.querySelector(":scope > .dir-group__body");
+    return {
+      calls,
+      rows: body ? body.querySelectorAll(":scope > .file-row").length : -1,
+      more: body?.querySelector(":scope > .group-more")?.textContent ?? null,
+      selected: window.foldgraph.state.selected,
+      lastVisible: Boolean(
+        document.querySelector(`[data-path="${path}/item-53.dat"]`),
+      ),
+    };
+  }, MANY_PATH);
+  check(
+    `${prefix}: activating +N selects the card, shows all rows, and animates the height`,
+    expandPreview.rows === 54 &&
+      expandPreview.more === null &&
+      expandPreview.selected === MANY_PATH &&
+      expandPreview.lastVisible &&
+      expandPreview.calls.some(
+        (duration) => duration >= 160 && duration <= 200,
+      ),
+    expandPreview,
+  );
+
+  await clickPreview(`.file-row[data-path="${FEW_PATH}"]`);
+  await previewPage.waitForSelector(`.dir-group[data-path="${FEW_PATH}"]`, {
+    timeout: 5000,
+  });
+  await previewPage.waitForTimeout(300);
+  const restoredMany = await cardPreview(MANY_PATH);
+  const fewCard = await cardPreview(FEW_PATH);
+  const fewSelected = await previewPage.evaluate(
+    (path) => window.foldgraph.state.selected === path,
+    FEW_PATH,
+  );
+  check(
+    `${prefix}: selecting another card restores the 5-row preview and keeps ≤5 cards whole`,
+    restoredMany.rows === 5 &&
+      restoredMany.more === "+49 more" &&
+      fewCard.rows === 4 &&
+      fewCard.more === null &&
+      fewSelected,
+    { restoredMany, fewCard, fewSelected },
+  );
+
+  await clickPreview(`.dir-group[data-path="${MANY_PATH}"] .dir-group__header`);
+  await previewPage.waitForTimeout(250);
+  await clickPreview(
+    `.file-row[data-path="${MANY_PATH}/sub"] .file-row__chevron`,
+  );
+  await previewPage.waitForSelector(`.dir-group[data-path="${MANY_PATH}/sub"]`, {
+    timeout: 5000,
+  });
+  await previewPage.waitForTimeout(250);
+  await clickPreview(`.file-row[data-path="${FEW_PATH}"]`);
+  await previewPage.waitForTimeout(300);
+  const openDescendant = await cardPreview(MANY_PATH);
+  const subCard = await previewPage
+    .locator(`.dir-group[data-path="${MANY_PATH}/sub"]`)
+    .count();
+  check(
+    `${prefix}: a card stays expanded while a descendant is still open`,
+    openDescendant.rows === 54 &&
+      openDescendant.more === null &&
+      subCard === 1,
+    { openDescendant, subCard },
+  );
+
+  await clickPreview(
+    `.file-row[data-path="${MANY_PATH}/sub"] .file-row__chevron`,
+  );
+  await previewPage.waitForFunction(
+    (path) => !document.querySelector(`.dir-group[data-path="${path}"]`),
+    `${MANY_PATH}/sub`,
+    { timeout: 5000 },
+  );
+  await previewPage.waitForTimeout(300);
+  const closedDescendant = await cardPreview(MANY_PATH);
+  check(
+    `${prefix}: closing the last open descendant restores the preview`,
+    closedDescendant.rows === 5 && closedDescendant.more === "+49 more",
+    closedDescendant,
+  );
+
+  const transformBeforeReveal = await previewPage.evaluate(
+    () => document.querySelector(".world")?.style.transform ?? "",
+  );
+  await previewPage.fill("#search-input", "target.txt");
+  await previewPage.waitForFunction(
+    (path) =>
+      document.getElementById("search-status")?.textContent === "1" &&
+      document
+        .querySelector(`[data-path="${path}"]`)
+        ?.classList.contains("is-search-current") === true,
+    DEEP_TARGET,
+    { timeout: 10000 },
+  );
+  await previewPage.waitForTimeout(500);
+  const deepReveal = await previewPage.evaluate(
+    ({ target, chain }) => {
+      const row = document.querySelector(`[data-path="${target}"]`);
+      const bodies = chain.map((path) => {
+        const card = document.querySelector(`.dir-group[data-path="${path}"]`);
+        const body = card?.querySelector(":scope > .dir-group__body");
+        return {
+          path,
+          rendered: Boolean(body),
+          rows: body ? body.querySelectorAll(":scope > .file-row").length : -1,
+          more: body?.querySelector(":scope > .group-more")?.textContent ?? null,
+        };
+      });
+      return {
+        rendered: row !== null,
+        current: row?.classList.contains("is-search-current") === true,
+        match: row?.classList.contains("is-match") === true,
+        status: document.getElementById("search-status")?.textContent ?? "",
+        transform: document.querySelector(".world")?.style.transform ?? "",
+        bodies,
+      };
+    },
+    {
+      target: DEEP_TARGET,
+      chain: [R, `${R}/Work`, `${R}/Work/Deep`, `${R}/Work/Deep/Level2`],
+    },
+  );
+  check(
+    `${prefix}: a deep match reveals its full ancestor path with no summary hiding it`,
+    deepReveal.rendered &&
+      deepReveal.current &&
+      deepReveal.match &&
+      deepReveal.status === "1" &&
+      deepReveal.bodies.every(
+        (body) => body.rendered && body.more === null,
+      ) &&
+      deepReveal.transform !== transformBeforeReveal,
+    deepReveal,
+  );
+  await previewPage.close();
 
   // RKS-62 review: a folded root must still reveal a deep match, and the
   // reveal must refresh the depth HUD the batch loader owns.
