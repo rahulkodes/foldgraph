@@ -15,12 +15,16 @@ import * as ui from "./ui.js";
 
 const THEME_KEY = "foldgraph.theme";
 const THEME_ORDER = ["light", "dark", "system"];
-const SEARCH_DEBOUNCE = 120;
+const SEARCH_DEBOUNCE = 200;
+
+/** Camera move to a search match. */
+const SEARCH_CAMERA_DURATION = 350;
+/** Directory listings loaded at once while revealing a match chain. */
+const SEARCH_REVEAL_CONCURRENCY = 4;
 
 /** Auto-expansion safety caps. Shared with the HUD renderer. */
 const MAX_LOAD_DEPTH = 20;
 const MAX_LOAD_NODES = 10_000;
-const DEFAULT_LOAD_DEPTH = 10;
 const DEFAULT_FOCUS_DEPTH = 4;
 const DEFAULT_LOAD_BATCH_SIZE = 10;
 
@@ -34,6 +38,7 @@ let appVersion = "";
 let busy = false;
 let detailsToken = 0;
 let searchTimer = 0;
+let searchGeneration = 0;
 let runtimeAvailable = false;
 let historyState = { canUndo: false, canRedo: false };
 let menuSyncTimer = 0;
@@ -140,11 +145,11 @@ function createGraph() {
     groupsLayer: document.getElementById("groups-layer"),
     invoke,
     getRootId: rootId,
-    onSelect: (path, event) => handleRowSelect(path, event),
+    onSelect: (path, event, context) => handleRowSelect(path, event, context),
     onToggleExpand: (path, expanded) => toggleExpand(path, expanded),
     onToggleFold: (path) => {
       store.toggleFolded(path);
-      renderStructure();
+      renderStructure({ animate: true });
     },
     onRetry: (path) => retryDirectory(path),
     onBackgroundClick: () => {
@@ -267,6 +272,8 @@ function renderStructure(options = {}) {
     editing: state.editing,
     matches,
     query: state.search,
+    currentMatch: store.currentSearchMatch()?.path ?? null,
+    animate: options.animate === true,
   });
   if (options.fit) {
     const focusDepth = settingNumber(
@@ -385,8 +392,10 @@ function applySettings({ rerender = false } = {}) {
     ? "on"
     : "off";
   if (rerender && state.root) {
-    renderStructure();
-    refreshSearchStatus();
+    // Visibility filters change the authoritative result set, not just the
+    // local rows, so an active query is re-run against the backend.
+    if (state.search) applySearch();
+    else renderStructure();
   }
 }
 
@@ -826,14 +835,24 @@ function clearSelection() {
   renderChrome();
 }
 
-/** Click on a row or group header, with Finder-style modifiers. */
-function handleRowSelect(path, event = {}) {
+/**
+ * Click on a row or group header, with Finder-style modifiers. A plain click
+ * on a folder row opens or closes it; a plain click on a folded group header
+ * unfolds the branch. Modifier clicks only change selection.
+ * @param {string} path
+ * @param {MouseEvent | KeyboardEvent | undefined} event
+ * @param {{ header?: boolean }} [context]
+ */
+function handleRowSelect(path, event = {}, { header = false } = {}) {
   if (!path) {
     clearSelection();
     return;
   }
   const node = store.nodeFor(path);
   if (!node) return;
+
+  const plain =
+    !event.shiftKey && !event.metaKey && !event.ctrlKey && !event.altKey;
 
   if (event.shiftKey) {
     const dir = node.parentId;
@@ -851,6 +870,21 @@ function handleRowSelect(path, event = {}) {
   } else {
     store.selectOnly(path);
   }
+
+  if (plain && header) {
+    if (store.isFolded(path)) {
+      store.toggleFolded(path);
+      renderStructure({ animate: true });
+      loadDetails(path);
+      return;
+    }
+  } else if (plain && node.kind === "folder" && store.canExpand(node)) {
+    const wasExpanded = store.isExpanded(path);
+    void toggleExpand(path, !wasExpanded, { animate: true });
+    loadDetails(path);
+    return;
+  }
+
   renderSelection();
   if (state.selected) loadDetails(state.selected);
 }
@@ -914,7 +948,7 @@ async function startNewFolder() {
 
   if (store.isFolded(dir)) store.toggleFolded(dir);
   if (dir !== state.root.path && !store.isExpanded(dir)) {
-    await toggleExpand(dir, true);
+    await toggleExpand(dir, true, { animate: false });
   }
   store.beginEditing({ kind: "new", dir, value: "" });
   renderStructure();
@@ -950,7 +984,7 @@ async function springOpen(path) {
   if (!store.nodeFor(path)) return;
   if (store.isFolded(path)) store.toggleFolded(path);
   if (!store.isExpanded(path)) {
-    await toggleExpand(path, true);
+    await toggleExpand(path, true, { animate: false });
   } else {
     renderStructure();
   }
@@ -1086,6 +1120,7 @@ async function refreshAfter({ moves = [], remove = [] } = {}) {
   refreshLoadComplete();
   state.status = state.banner ? "Folder unavailable" : "Ready";
   renderStructure();
+  if (state.search) applySearch();
 }
 
 async function refreshRecents() {
@@ -1475,8 +1510,9 @@ async function loadAllLevels() {
 }
 
 /**
- * Open a root, load its first levels (default 10), and fit the viewport to the
- * focus depth (default levels 1–4).
+ * Open a root, load only its immediate children (depth 1), and fit the
+ * viewport to the focus depth (default levels 1–4). Nothing below the root is
+ * read until the user opens a folder.
  * @param {{ rootId: string, path: string, name: string, lastOpenedAt: number }} root
  */
 async function activateRoot(root) {
@@ -1521,15 +1557,9 @@ async function activateRoot(root) {
     state.status = "Folder unavailable";
   } else {
     loadedDepth = 1;
-    const depth = settingNumber(
-      state.settings.defaultDepth,
-      DEFAULT_LOAD_DEPTH,
-      1,
-      MAX_LOAD_DEPTH,
-    );
-    state.status = "Scanning…";
+    refreshLoadComplete();
+    state.status = "Ready";
     renderStructure();
-    await expandToDepth(depth);
   }
 
   if (!state.root || state.root.rootId !== root.rootId) {
@@ -1594,6 +1624,9 @@ async function openRecent(entry) {
 async function closeCurrentRoot() {
   const root = state.root;
   if (!root) return;
+  searchGeneration += 1;
+  clearTimeout(searchTimer);
+  searchTimer = 0;
   try {
     await invoke("close_root", { rootId: root.rootId });
   } catch {
@@ -1672,13 +1705,20 @@ async function loadDetails(path) {
   renderChrome();
 }
 
-async function toggleExpand(path, expanded) {
+/**
+ * Expand or collapse one folder. User-driven calls animate the reflow; search
+ * reveals, spring-loads, and new-folder setup pass `animate: false`.
+ * @param {string} path
+ * @param {boolean} expanded
+ * @param {{ animate?: boolean }} [options]
+ */
+async function toggleExpand(path, expanded, { animate = true } = {}) {
   const node = store.nodeFor(path);
   if (!node || !store.canExpand(node)) return;
 
   if (!expanded) {
     store.setExpanded(path, false);
-    renderStructure();
+    renderStructure({ animate });
     return;
   }
 
@@ -1689,17 +1729,17 @@ async function toggleExpand(path, expanded) {
   };
   if (state.listings.get(path)?.loaded) {
     recordLoadedDepth();
-    renderStructure();
+    renderStructure({ animate });
     return;
   }
 
   store.setLoading(path, true);
   state.status = "Scanning…";
-  renderStructure();
+  renderStructure({ animate });
   await loadListing(path);
   recordLoadedDepth();
   state.status = state.banner ? "Folder unavailable" : "Ready";
-  renderStructure();
+  renderStructure({ animate });
 }
 
 async function retryDirectory(path) {
@@ -1715,20 +1755,58 @@ async function retryDirectory(path) {
 
 /* --------------------------------------------------------------- search */
 
+/** Highlighted paths: authoritative when ready, local while the walk runs. */
 function searchSet() {
+  if (store.state.searchReady) return store.searchResultPaths();
   return new Set(store.searchMatches().map((node) => node.path));
 }
 
 function scheduleSearch() {
+  // A keystroke invalidates any response still walking for the old text.
+  searchGeneration += 1;
   clearTimeout(searchTimer);
   searchTimer = setTimeout(applySearch, SEARCH_DEBOUNCE);
 }
 
+function searchStatusText() {
+  if (!store.state.searchReady) {
+    const local = store.searchMatches().length;
+    return local > 0 ? String(local) : "…";
+  }
+  const count = store.state.searchResults.length;
+  if (count === 0) return "0";
+  return store.state.searchTruncated ? `${count}+` : String(count);
+}
+
+function searchStatusTitle() {
+  const parts = [];
+  if (store.state.searchTruncated) {
+    parts.push(
+      `Showing the first ${store.state.searchResults.length} matches of a larger set.`,
+    );
+  }
+  if (store.state.searchSkipped > 0) {
+    parts.push(
+      `${store.state.searchSkipped} folder${store.state.searchSkipped === 1 ? "" : "s"} could not be read.`,
+    );
+  }
+  if (!store.state.searchReady) parts.push("Searching the whole folder…");
+  return parts.join(" ");
+}
+
+/**
+ * Run one query. Loaded nodes render immediately for feedback; the backend
+ * walk then becomes authoritative and stale generations are dropped.
+ */
 function applySearch() {
   if (!state.root) return;
   const input = document.getElementById("search-input");
   const query = input?.value.trim() ?? "";
+  const id = state.root.rootId;
+  const generation = ++searchGeneration;
+
   store.setSearch(query);
+  store.beginSearch();
 
   if (!query) {
     ui.setSearchStatus("");
@@ -1736,17 +1814,38 @@ function applySearch() {
     return;
   }
 
-  store.revealMatches(store.searchMatches());
+  // Instant feedback from already-loaded rows while the tree walk runs.
+  ui.setSearchStatus(searchStatusText(), searchStatusTitle());
   renderStructure();
 
-  const matches = store.searchMatches();
-  if (matches.length > 0) {
-    ui.setSearchStatus(String(matches.length));
-    graph?.focusPath(matches[0].path);
-    selectPath(matches[0].path);
-  } else {
-    ui.setSearchStatus("0");
-  }
+  invoke("search_tree", {
+    rootId: id,
+    query,
+    showFiles: state.filters.showFiles,
+    showHidden: state.filters.showHidden,
+  })
+    .then((result) => {
+      if (generation !== searchGeneration) return;
+      if (!state.root || state.root.rootId !== id) return;
+      store.setSearchResults(result);
+      ui.setSearchStatus(searchStatusText(), searchStatusTitle());
+      renderStructure();
+      if (store.state.searchResults.length > 0) {
+        void revealSearchMatches(generation);
+      }
+    })
+    .catch(() => {
+      if (generation !== searchGeneration) return;
+      if (!state.root || state.root.rootId !== id) return;
+      // Without the backend, keep the loaded-node result set usable.
+      store.setSearchResults({
+        matches: store.searchMatches(),
+        truncated: false,
+        skipped: 0,
+      });
+      ui.setSearchStatus(searchStatusText(), searchStatusTitle());
+      renderStructure();
+    });
 }
 
 function refreshSearchStatus() {
@@ -1754,14 +1853,154 @@ function refreshSearchStatus() {
     ui.setSearchStatus("");
     return;
   }
-  const matches = store.searchMatches();
-  ui.setSearchStatus(matches.length > 0 ? String(matches.length) : "0");
+  ui.setSearchStatus(searchStatusText(), searchStatusTitle());
+}
+
+/**
+ * Directory chain from the root (inclusive) to a match's parent.
+ * @param {{ path: string }} match
+ * @param {string} rootPath
+ * @returns {string[]}
+ */
+function matchAncestorChain(match, rootPath) {
+  return format
+    .pathSegments(match.path, rootPath)
+    .slice(0, -1)
+    .map((segment) => segment.path);
+}
+
+/**
+ * Load each ancestor chain, unfold it, and focus the first match. The first
+ * chain reveals synchronously so the camera can move once; the rest fill in
+ * behind it without moving the camera.
+ * @param {number} generation
+ */
+async function revealSearchMatches(generation) {
+  const root = state.root;
+  if (!root) return;
+  const id = root.rootId;
+  const matches = store.state.searchResults;
+  const chains = [];
+  const seenChains = new Set();
+  for (const match of matches) {
+    const chain = matchAncestorChain(match, root.path);
+    const key = chain.join("\n");
+    if (seenChains.has(key)) continue;
+    seenChains.add(key);
+    chains.push(chain);
+  }
+  if (chains.length === 0) return;
+
+  const fresh = () =>
+    generation === searchGeneration && state.root?.rootId === id;
+  const attempts = new Map();
+  const loadDir = (dir) => {
+    if (!attempts.has(dir)) {
+      attempts.set(dir, loadListing(dir).then((outcome) => outcome.ok));
+    }
+    return attempts.get(dir);
+  };
+
+  const revealChain = async (chain) => {
+    for (const dir of chain) {
+      if (!fresh()) return false;
+      if (dir !== root.path) {
+        store.setExpanded(dir, true);
+        if (store.isFolded(dir)) store.toggleFolded(dir);
+      }
+      if (state.listings.get(dir)?.loaded) continue;
+      const loaded = await loadDir(dir);
+      if (!fresh()) return false;
+      if (!loaded) return false;
+    }
+    return true;
+  };
+
+  await revealChain(chains[0]);
+  if (!fresh()) return;
+  renderStructure();
+  focusSearchMatch({ animate: true });
+
+  const rest = chains.slice(1);
+  if (rest.length === 0) return;
+  void (async () => {
+    await mapLimit(rest, SEARCH_REVEAL_CONCURRENCY, async (chain) => {
+      if (!fresh()) return;
+      await revealChain(chain);
+    });
+    if (!fresh()) return;
+    renderStructure();
+  })();
+}
+
+/**
+ * Reveal one match on demand when the background fill has not reached it yet.
+ * @param {{ path: string }} match
+ */
+async function revealSearchMatch(match) {
+  const root = state.root;
+  if (!root) return;
+  const generation = searchGeneration;
+  const id = root.rootId;
+  const chain = matchAncestorChain(match, root.path);
+  for (const dir of chain) {
+    if (generation !== searchGeneration || state.root?.rootId !== id) return;
+    if (dir !== root.path) {
+      store.setExpanded(dir, true);
+      if (store.isFolded(dir)) store.toggleFolded(dir);
+    }
+    if (state.listings.get(dir)?.loaded) continue;
+    const outcome = await loadListing(dir);
+    if (!outcome.ok) return;
+  }
+  if (generation !== searchGeneration) return;
+  renderStructure();
+  focusSearchMatch({ animate: true });
+}
+
+function focusSearchMatch({ animate = true } = {}) {
+  const match = store.currentSearchMatch();
+  if (!match) return false;
+  return Boolean(
+    graph?.focusPath(match.path, {
+      animate,
+      duration: SEARCH_CAMERA_DURATION,
+    }),
+  );
+}
+
+/**
+ * Enter / Shift+Enter: move the stronger ring and the camera through results.
+ * Selection is deliberately untouched.
+ * @param {number} delta
+ */
+function cycleSearchMatch(delta) {
+  const matches = store.state.searchResults;
+  if (matches.length === 0) return false;
+  const next =
+    (store.state.searchCurrent + delta + matches.length) % matches.length;
+  store.setSearchCurrent(next);
+  const match = matches[next];
+  graph?.applySearch(state.search, searchSet(), match.path);
+  if (!focusSearchMatch({ animate: true })) {
+    void revealSearchMatch(match);
+  }
+  ui.setSearchStatus(searchStatusText(), searchStatusTitle());
+  ui.announce(
+    `Match ${next + 1} of ${matches.length}${store.state.searchTruncated ? ", first 500" : ""}: ${match.name}`,
+  );
+  return true;
 }
 
 function clearSearch() {
+  searchGeneration += 1;
+  clearTimeout(searchTimer);
+  searchTimer = 0;
   const input = document.getElementById("search-input");
   if (input) input.value = "";
   store.setSearch("");
+  store.beginSearch();
+  store.pruneSelection();
   ui.setSearchStatus("");
   renderStructure();
 }
@@ -2060,6 +2299,24 @@ function wireEvents() {
   document
     .getElementById("search-input")
     ?.addEventListener("input", scheduleSearch);
+  const searchInput = document.getElementById("search-input");
+  searchInput?.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      clearSearch();
+      searchInput.blur();
+      return;
+    }
+    if (event.key === "Enter") {
+      event.preventDefault();
+      cycleSearchMatch(event.shiftKey ? -1 : 1);
+      return;
+    }
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      cycleSearchMatch(event.key === "ArrowDown" ? 1 : -1);
+    }
+  });
 
   document
     .getElementById("btn-zoom-in")
@@ -2223,6 +2480,11 @@ function onKeyDown(event) {
   if (onControl) return;
 
   if (event.key === "Enter") {
+    if (state.search && store.state.searchResults.length > 0) {
+      event.preventDefault();
+      cycleSearchMatch(event.shiftKey ? -1 : 1);
+      return;
+    }
     if (event.location === 3 || meta) {
       event.preventDefault();
       if (state.selected) void openSelected();

@@ -512,10 +512,11 @@ export function renderLoadControl(options) {
 }
 
 /** Show a small match count beside the search field, or clear it. */
-export function setSearchStatus(text) {
+export function setSearchStatus(text, title = "") {
   const status = document.getElementById("search-status");
   if (!status) return;
   status.textContent = text || "";
+  status.title = title || "";
   status.hidden = !text;
 }
 
@@ -1375,7 +1376,7 @@ export function showMoveToSheet({ folders, exclude, currentDir = null }) {
  * puts the control back where it was.
  *
  * @param {object} options
- * @param {{ defaultDepth: number, focusDepth: number, loadBatchSize: number, showFiles: boolean, showHidden: boolean, confirmTrash: boolean, animations: boolean }} options.settings
+ * @param {{ focusDepth: number, loadBatchSize: number, showFiles: boolean, showHidden: boolean, confirmTrash: boolean, animations: boolean }} options.settings
  * @param {{ name: string, path: string } | null} options.root
  * @param {boolean} options.automationEnabled
  * @param {(patch: object) => Promise<boolean>} options.onChange
@@ -1469,14 +1470,6 @@ export function showSettingsSheet({
   };
 
   const view = section("View");
-  numberSelect(
-    view,
-    "Initial depth",
-    "Folder levels loaded when you open a folder (1–20).",
-    settings.defaultDepth,
-    10,
-    (value) => onChange({ defaultDepth: value }),
-  );
   numberSelect(
     view,
     "Focus depth",

@@ -13,6 +13,7 @@ use foldgraph::core::permissions::{self, PermissionHint};
 use foldgraph::core::plan::{ApplyResult, ImportItem, Operation, OperationPlan};
 use foldgraph::core::roots::RootInfo;
 use foldgraph::core::scan::{DirListing, GraphSnapshot};
+use foldgraph::core::search::SearchResults;
 use foldgraph::core::settings::{AppSettings, RootSettings, SettingsPatch};
 use foldgraph::core::watch::{FsChanged, FsSink};
 use foldgraph::core::window_state::WindowGeometry;
@@ -116,6 +117,18 @@ pub fn list_children(
     state: State<'_, AppState>,
 ) -> Result<DirListing, String> {
     state.list_children(&root_id, &dir)
+}
+
+/// Search the whole root by name, bounded to 500 matches and 20 levels.
+#[tauri::command(async)]
+pub fn search_tree(
+    root_id: String,
+    query: String,
+    show_files: bool,
+    show_hidden: bool,
+    state: State<'_, AppState>,
+) -> Result<SearchResults, String> {
+    state.search_tree(&root_id, &query, show_files, show_hidden)
 }
 
 /// Replace the watched directories for one root. Emits `fs-changed` after a

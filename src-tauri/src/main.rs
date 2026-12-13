@@ -245,6 +245,7 @@ fn main() {
             commands::recents,
             commands::current_root,
             commands::list_children,
+            commands::search_tree,
             commands::watch_dirs,
             commands::permission_hint,
             commands::open_privacy_settings,
