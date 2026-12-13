@@ -903,6 +903,37 @@ html[data-platform="macos"] .toolbar {
   transform: rotate(90deg);
 }
 
+/* `+N more`: the pill-shaped last row of a previewed card. */
+
+.group-more {
+  display: inline-flex;
+  align-items: center;
+  height: 24px;
+  margin: 2px 0 2px 8px;
+  padding: 0 11px;
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: var(--surface-container);
+  color: var(--on-surface-variant);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: -0.1px;
+  cursor: pointer;
+  transition:
+    background-color 100ms ease-out,
+    color 100ms ease-out;
+}
+
+.group-more:hover {
+  background: var(--surface-container-high);
+  color: var(--on-surface);
+}
+
+.group-more:active {
+  background: var(--surface-container-highest);
+}
+
 /* Icons */
 
 .node-icon {

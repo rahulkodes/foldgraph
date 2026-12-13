@@ -30,6 +30,8 @@ const ICON_CONCURRENCY = 8;
  * @property {any} node
  * @property {number} depth
  * @property {{ node: any, expanded: boolean }[]} rows
+ * @property {number} rowCount
+ * @property {number} moreCount
  * @property {any | null} listing
  * @property {boolean} folded
  * @property {boolean} loading
@@ -67,7 +69,8 @@ function measure(group, editing) {
   const rows = group.rows.length;
   const note = noteFor(group);
   const editorSlot = editing?.kind === "new" && editing.dir === group.path;
-  const slots = rows + (note ? 1 : 0) + (editorSlot ? 1 : 0);
+  const summarySlot = group.moreCount > 0 ? 1 : 0;
+  const slots = rows + summarySlot + (note ? 1 : 0) + (editorSlot ? 1 : 0);
   const ownHeight = group.folded
     ? HEADER_HEIGHT
     : HEADER_HEIGHT + GROUP_PADDING * 2 + slots * ROW_HEIGHT;
@@ -131,21 +134,26 @@ function place(measured, x, y, groups, rows, edges) {
 
   for (const child of measured.children) {
     const rowIndex = group.rows.findIndex((row) => row.node.path === child.group.path);
-    const childOrigin = y + child.relTop;
-    edges.push({
-      from: group.path,
-      childPath: child.group.path,
-      x1: x + COLUMN_WIDTH - ROW_INSET,
-      y1:
-        top +
-        HEADER_HEIGHT +
-        GROUP_PADDING +
-        Math.max(rowIndex, 0) * ROW_HEIGHT +
-        ROW_HEIGHT / 2,
-      x2: x + COLUMN_PITCH,
-      y2: childOrigin + child.ownTop + HEADER_HEIGHT / 2,
-    });
-    place(child, x + COLUMN_PITCH, childOrigin, groups, rows, edges);
+    // Invariant: the store keeps a card full whenever one of its rows owns a
+    // rendered child card, so the anchor row always exists. If that ever slips,
+    // skip the edge instead of anchoring it to the wrong row.
+    if (rowIndex >= 0) {
+      const childOrigin = y + child.relTop;
+      edges.push({
+        from: group.path,
+        childPath: child.group.path,
+        x1: x + COLUMN_WIDTH - ROW_INSET,
+        y1:
+          top +
+          HEADER_HEIGHT +
+          GROUP_PADDING +
+          rowIndex * ROW_HEIGHT +
+          ROW_HEIGHT / 2,
+        x2: x + COLUMN_PITCH,
+        y2: childOrigin + child.ownTop + HEADER_HEIGHT / 2,
+      });
+    }
+    place(child, x + COLUMN_PITCH, y + child.relTop, groups, rows, edges);
   }
 }
 
@@ -703,6 +711,7 @@ export function createGraphView(options) {
     body.className = "dir-group__body";
     body.setAttribute("role", "group");
     for (const row of group.rows) body.appendChild(buildRowElement(row, group));
+    if (group.moreCount > 0) body.appendChild(buildMoreElement(group));
     if (editing?.kind === "new" && editing.dir === group.path) {
       body.appendChild(buildNewFolderRow(group));
     }
@@ -764,6 +773,31 @@ export function createGraphView(options) {
       input.select();
     });
     return input;
+  }
+
+  /**
+   * The `+N more` pill: the last row of a previewed card. Activating it selects
+   * the card's folder, which makes the card the expansion owner and rebuilds it
+   * with every child row. It stays a plain button (no row path) so drops fall
+   * through to the card and the row machinery ignores it.
+   * @param {GroupModel} group
+   */
+  function buildMoreElement(group) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "group-more";
+    button.textContent = `+${group.moreCount} more`;
+    const total = group.rowCount;
+    button.title = `${group.moreCount} more items — show all ${total}`;
+    button.setAttribute(
+      "aria-label",
+      `Show all ${total} items in ${group.node.name}`,
+    );
+    button.addEventListener("click", (event) => {
+      event.stopPropagation();
+      onSelect(group.path, event, { header: true });
+    });
+    return button;
   }
 
   function buildNewFolderRow(group) {

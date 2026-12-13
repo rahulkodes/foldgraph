@@ -803,46 +803,111 @@ export function reloadAfter(moves = []) {
   resetDetails();
 }
 
+/** Child rows a card shows at rest before the `+N more` summary. */
+export const MAX_PREVIEW_ROWS = 5;
+
+/**
+ * Cards that must render every child row instead of the 5-row preview.
+ *
+ * Selection owns its own card and the whole path down to it, so the selected
+ * row and its connecting edges stay visible. A search keeps the path to every
+ * match open, and an inline new-folder editor must not be pushed below the
+ * summary. Cards with rendered child cards are kept full separately by
+ * `buildGroup`, which keeps the open-descendant exception exact: only children
+ * that actually paint need their anchor row. Folded groups show only their
+ * header and are unaffected.
+ *
+ * @returns {Set<string>}
+ */
+export function previewOwners() {
+  const owners = new Set();
+  if (!state.root) return owners;
+
+  const addAncestors = (path, includeSelf = false) => {
+    if (!path) return;
+    // ancestorsOf returns root…path inclusive; drop the last step unless the
+    // path itself is a card (the selected folder's own group).
+    const chain = ancestorsOf(path);
+    const end = includeSelf ? chain.length : chain.length - 1;
+    for (let index = 0; index < end; index += 1) owners.add(chain[index]);
+  };
+
+  if (state.selected) {
+    const node = nodeFor(state.selected);
+    addAncestors(state.selected, node?.kind === "folder");
+  }
+  if (state.editing?.kind === "new" && state.editing.dir) {
+    owners.add(state.editing.dir);
+  }
+  if (state.search.trim()) {
+    const matches = state.searchReady ? state.searchResults : searchMatches();
+    for (const match of matches) addAncestors(match.path);
+  }
+  return owners;
+}
+
+/**
+ * A stable signature of the preview owners. Selection changes use it to tell
+ * whether the card row counts changed and a structural rebuild is required.
+ * @returns {string}
+ */
+export function previewSignature() {
+  return JSON.stringify([...previewOwners()].sort());
+}
+
 /**
  * Build the visible tree consumed by the layout.
  *
  * Folders contribute a group only when they are expanded and not folded
- * underneath. A folded group contributes its header and nothing else.
+ * underneath. A folded group contributes its header and nothing else. An
+ * unfolded group renders at most `MAX_PREVIEW_ROWS` child rows unless it owns
+ * the selection, an open descendant, or a search path; the rest are counted by
+ * `moreCount` for the `+N more` summary row.
  * @returns {any | null}
  */
 export function buildTree() {
   if (!state.root) return null;
   const seen = new Set();
-  return buildGroup(state.root.path, 0, seen);
+  return buildGroup(state.root.path, 0, seen, previewOwners());
 }
 
-function buildGroup(dir, depth, seen) {
+function buildGroup(dir, depth, seen, owners) {
   const node = nodeFor(dir);
   if (!node || seen.has(dir)) return null;
   seen.add(dir);
   const listing = state.listings.get(dir) ?? null;
-  const rows = childrenOf(dir).map((child) => ({
+  const allRows = childrenOf(dir).map((child) => ({
     node: child,
     expanded: canExpand(child) && state.expanded.has(child.path),
   }));
+  const previewed = !owners.has(dir) && allRows.length > MAX_PREVIEW_ROWS;
+  const rows = previewed ? allRows.slice(0, MAX_PREVIEW_ROWS) : allRows;
   const group = {
     path: dir,
     node,
     depth,
     rows,
+    rowCount: allRows.length,
+    moreCount: previewed ? allRows.length - MAX_PREVIEW_ROWS : 0,
     listing,
     loading: state.loading.has(dir),
     error: listing?.error ?? null,
     folded: state.folded.has(dir),
-    total: listing?.total ?? node.childCount ?? rows.length,
+    total: listing?.total ?? node.childCount ?? allRows.length,
     truncated: listing?.truncated ?? false,
     children: [],
   };
   if (group.folded) return group;
-  group.children = rows
+  group.children = allRows
     .filter((row) => row.expanded && canExpand(row.node))
-    .map((row) => buildGroup(row.node.path, depth + 1, seen))
+    .map((row) => buildGroup(row.node.path, depth + 1, seen, owners))
     .filter(Boolean);
+  // Every rendered child card needs its parent row as the edge anchor. Keep
+  // the card full while it has open descendants, even after selection leaves.
+  if (group.children.length > 0 && group.moreCount > 0) {
+    group.rows = allRows;
+    group.moreCount = 0;
+  }
   return group;
 }
 

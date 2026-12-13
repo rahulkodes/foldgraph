@@ -37,6 +37,11 @@ branch-group graph:
   symlink, package, hidden, lock, and cloud badges.
 - Fold controls, lazy folder expansion, pan, wheel zoom 0.25×–2×, fit, `Cmd/Ctrl+0`, 20 px dot
   grid, and icon+name overview below 0.5×.
+- Cards unfold with a five-row preview: an unfolded card shows its first five children plus a
+  `+N more` pill. Selecting a card (its header, a row, the pill, or keyboard focus plus the tree
+  keys) loads and shows every child with a ~180 ms height change, and the preview returns when
+  selection leaves unless an open descendant keeps the card expanded. A search always opens the
+  full path to its match.
 - 44 px toolbar, 200 px floating sidebar with recents and status footer, 260 px inspector,
   breadcrumbs, persisted light/dark/system theme, and the v2 palette tokens.
 - Whole-tree name search through the Rust `search_tree` command: case-insensitive substring,
@@ -537,8 +542,8 @@ exercise a clean profile.
    `Cmd/Ctrl+Down` opens the item, `Cmd/Ctrl+Delete` trashes after confirmation, `Cmd/Ctrl+Z`
    undoes it, and `Cmd/Ctrl+0` fits. Repeat with the same shortcuts from the native menu.
 3. Focus: use Shift+F10 for the context menu, then arrow/Home/End/Tab/Enter/Escape. Tab into the
-   graph reaches one tree item, and focus returns to the affected node after rename, move, undo,
-   and sheet dismissal.
+   graph reaches one roving tree item (a previewed card's `+N more` pill is also a native button
+   stop), and focus returns to the affected node after rename, move, undo, and sheet dismissal.
 4. Settings: reopen a folder and confirm it starts at depth 1; set focus depth 4 and load batch
    size 2; toggle files, hidden, trash confirmation, and animations; restart and confirm each
    survives. Confirm the animations toggle stops transitions, and with macOS Reduce Motion on,
@@ -600,6 +605,26 @@ depth 2, and a uniquely named file six levels deep in an unopened branch.
 5. Expand and collapse a folder: siblings reflow over 160–200 ms and new groups fade in. Turn
    Animations off (or macOS Reduce Motion on) and repeat; nothing animates. The initial root
    load never animates.
+
+### Five-row preview and selection expansion QA (RKS-63)
+
+Create a fixture with a 54-item folder (including one child folder), a 4-item folder, a folder
+with exactly five items, and a uniquely named file three levels deep in an unopened branch.
+
+1. Unfold the 54-item folder without selecting it: five rows and `+49 more`; the 4-item card
+   shows four rows and no pill; the five-item card shows five and no pill. A folded card still
+   shows its header only.
+2. Click the `+N more` pill or the card header: all 54 rows render and the card height changes
+   smoothly over ~180 ms. Click another card: the first returns to five rows plus the pill.
+3. Open a child folder inside the 54-item card, then select another card: the first card stays
+   expanded with the open child visible. Close that child: the first card returns to its preview.
+4. Search the deep file: the root and every ancestor on its path open, the camera centres the
+   match, and no ancestor card shows a `+N more` row that could hide the match. Enter/Shift+Enter
+   cycle matches and Esc clears.
+5. Drag a file over the `+N more` pill: the card highlights and the drop targets the card, not a
+   hidden row. Cmd/Shift multi-select across the five-row boundary still selects every row, and
+   rename, New Folder, Trash, undo/redo, keyboard navigation, and `Load 10 more` / `Load all` still
+   work. Turn animations off and repeat step 2: the height change is immediate.
 
 ### Packaged-app QA (T9)
 
@@ -677,6 +702,10 @@ returns to the welcome state.
 The M4 checks cover a returning profile (no first-run sheet), a clean `?firstRun=1` profile (sheet
 once, dismissal persisted), the native Settings menu action, the visually hidden live region, and a
 menu filter toggle reaching the settings store.
+
+The RKS-63 checks cover the five-row preview (`+N more`), selection-driven expansion and its
+~180 ms height change, restoration when selection leaves, the open-descendant exception, the pill
+as a drop target, and a deep search reveal that cannot be hidden by a preview.
 
 ## Security baseline
 
