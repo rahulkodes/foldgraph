@@ -39,9 +39,14 @@ branch-group graph:
   grid, and icon+name overview below 0.5×.
 - Cards unfold with a five-row preview: an unfolded card shows its first five children plus a
   `+N more` pill. Selecting a card (its header, a row, the pill, or keyboard focus plus the tree
-  keys) loads and shows every child with a ~180 ms height change, and the preview returns when
-  selection leaves unless an open descendant keeps the card expanded. A search always opens the
-  full path to its match.
+  keys) loads and shows every child with a ~180 ms height change. Disclosure follows selection
+  only: selecting elsewhere restores every card that is not an ancestor of the new selection to
+  its preview, and an expanded child keeps just its anchor row when the card is previewed. A
+  search always opens the full path to its match.
+- Generated and vendored folders (`node_modules`, `.git`, `.venv`, `target`, `dist`, `build`,
+  `Pods`, …) are marked heavy by Rust and never auto-expand, even when selected: the card stays at
+  its preview under a warning that names the item total and offers **Load all**. Only that button
+  lists the folder, and the warning then stays away for the rest of the session.
 - 44 px toolbar, 200 px floating sidebar with recents and status footer, 260 px inspector,
   breadcrumbs, persisted light/dark/system theme, and the v2 palette tokens.
 - Whole-tree name search through the Rust `search_tree` command: case-insensitive substring,
@@ -113,8 +118,9 @@ documentation:
   (on by default), show hidden, confirm before Trash, animations, per-root automation, and reset
   recents. Initial depth was removed by RKS-62: opening a root always starts at depth 1 and a
   legacy `defaultDepth` field is accepted but ignored. Values persist to
-  `app_data_dir/settings.json`; an older file with explicit `showFiles` keeps that value, while
-  missing fields take the new defaults. Failed writes roll the UI back.
+  `app_data_dir/settings.json`; a profile written before settings were versioned is upgraded once
+  to `showFiles: true` (RKS-64) and stamped `settingsVersion: 1`, after which the Show files
+  toggle wins and persists. Missing fields take the new defaults. Failed writes roll the UI back.
 - Keyboard navigation over the visible graph in layout order: Up/Down, Left/Right
   (collapse-or-parent, expand-or-first-child), Home/End, Return rename, Space opens the inspector
   preview, Numpad Enter or Cmd/Ctrl+Down opens the item, Cmd/Ctrl+Delete trashes with confirmation,
@@ -582,8 +588,9 @@ nested folders and `eznity.ai` with fourteen), plus files at every level.
    recursively. Fold, unfold, expand, collapse, drag, rename, and toggle files/hidden; the
    centring recomputes with no overlapping cards.
 6. Change focus depth and load batch size in Settings, restart, and confirm both persist. A
-   legacy `settings.json` with explicit `defaultDepth: 2` and `showFiles: false` keeps
-   `showFiles: false` and ignores `defaultDepth` without rewriting it.
+   profile written before RKS-64 (no `settingsVersion`) with `defaultDepth: 2` and
+   `showFiles: false` ignores `defaultDepth`, shows files, and is rewritten with
+   `settingsVersion: 1`; see the RKS-64 migration step below.
 
 ### Lazy disclosure and whole-tree search QA (RKS-62)
 
@@ -625,6 +632,26 @@ with exactly five items, and a uniquely named file three levels deep in an unope
    hidden row. Cmd/Shift multi-select across the five-row boundary still selects every row, and
    rename, New Folder, Trash, undo/redo, keyboard navigation, and `Load 10 more` / `Load all` still
    work. Turn animations off and repeat step 2: the height change is immediate.
+
+### Selection-only disclosure, heavy folders, and files on upgrade QA (RKS-64)
+
+Create a fixture with a 54-item folder whose child folder sorts **after** the first five rows, a
+`node_modules` folder with at least a dozen entries, and an existing profile whose
+`settings.json` has no `settingsVersion` and contains `"showFiles": false`.
+
+1. Select the 54-item card: all 54 rows render. Open its child folder, then select a row in another
+   card: the first card returns to five rows plus `+N more`, the open child's row is still visible,
+   and its child card is still drawn and attached. Close the child: the card is a plain preview.
+2. Select `node_modules`: it highlights, the card shows the warning "This folder can contain
+   thousands of items." with its item total and a **Load all** button, and no listing request is
+   made (`list_children` is not called for its path). Nothing auto-expands it: not selection, not
+   the chevron, not spring-open, not `Load 10 more` / `Load all`, and not a focus rescan.
+3. Click **Load all**: the folder lists once, every row renders, the warning disappears, and the
+   card height grows over the usual animation. Select another row and return: it follows the
+   ordinary five-row preview rule with no warning, and no second listing is requested.
+4. Launch with the legacy profile described above: files are visible, `settings.json` now contains
+   `settingsVersion: 1` and `showFiles: true`. Turn Show files off and relaunch: files stay hidden
+   (the migration never runs twice), and turning it back on persists the same way.
 
 ### Packaged-app QA (T9)
 
@@ -706,6 +733,10 @@ menu filter toggle reaching the settings store.
 The RKS-63 checks cover the five-row preview (`+N more`), selection-driven expansion and its
 ~180 ms height change, restoration when selection leaves, the open-descendant exception, the pill
 as a drop target, and a deep search reveal that cannot be hidden by a preview.
+
+The RKS-64 checks cover selection-only disclosure (an open child keeps its anchor row but no
+longer pins its parent open), a heavy folder's warning and **Load all** with no listing before the
+click and no re-listing afterwards, and the persisted settings upgrade.
 
 ## Security baseline
 

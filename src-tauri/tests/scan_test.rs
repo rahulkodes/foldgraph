@@ -216,6 +216,47 @@ fn symlink_directories_are_not_expanded() {
 }
 
 #[test]
+fn heavy_directories_are_flagged_and_ordinary_ones_are_not() {
+    let tree = TestDir::new("heavy");
+    tree.dir("node_modules/pkg");
+    tree.dir(".git");
+    tree.dir("Pods");
+    tree.dir("src");
+    tree.file("src/main.rs", b"fn main() {}");
+    tree.file("dist", b"a file, not a folder");
+    tree.file("node_modules.bak/keep.txt", b"lookalike");
+    let root = root_for(&tree);
+    let listing = list_children(&root, Path::new(""), DEFAULT_ENTRY_LIMIT).expect("listing");
+
+    for name in ["node_modules", ".git", "Pods"] {
+        let entry = node(&listing, name);
+        assert_eq!(entry.kind, NodeKind::Folder, "{name} must stay a folder");
+        assert!(entry.heavy, "{name} must be classified heavy");
+    }
+    for name in ["src", "node_modules.bak"] {
+        assert!(!node(&listing, name).heavy, "{name} must not be heavy");
+    }
+    let file = node(&listing, "dist");
+    assert_eq!(file.kind, NodeKind::File);
+    assert!(!file.heavy, "a file named like a heavy folder is not heavy");
+}
+
+#[test]
+fn snapshots_expose_the_heavy_flag() {
+    let tree = TestDir::new("heavy-snapshot");
+    tree.dir("node_modules/pkg");
+    tree.dir("src");
+    let root = root_for(&tree);
+    let snap = snapshot(&root, "root-test", 1).expect("snapshot");
+
+    let modules = child(&snap.root, "node_modules").expect("node_modules");
+    assert!(modules.node.heavy);
+    let src = child(&snap.root, "src").expect("src");
+    assert!(!src.node.heavy);
+    assert!(!snap.root.node.heavy, "the root is never heavy");
+}
+
+#[test]
 fn snapshot_respects_depth_and_is_stable() {
     let tree = build_small_tree();
     let root = root_for(&tree);

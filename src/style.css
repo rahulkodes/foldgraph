@@ -1000,6 +1000,75 @@ html[data-platform="macos"] .toolbar {
   color: var(--error);
 }
 
+/* Heavy folder warning: two rows — the note and its Load all action (RKS-64). */
+
+.group-note--heavy {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: center;
+  gap: 2px;
+  height: 56px;
+  padding: 4px 8px;
+  background: var(--surface-container);
+  color: var(--on-surface-variant);
+  white-space: normal;
+}
+
+.group-note__head {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+}
+
+.group-note--heavy .group-note__icon {
+  padding-top: 1px;
+  color: var(--secondary);
+}
+
+.group-note--heavy .group-note__text {
+  flex: 1;
+  min-width: 0;
+  overflow: visible;
+  font-size: 10px;
+  line-height: 1.2;
+  white-space: normal;
+}
+
+.group-note__foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding-left: 19px;
+}
+
+.group-note__count {
+  color: var(--on-surface-variant);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+}
+
+.group-note__action {
+  flex-shrink: 0;
+  height: 20px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: var(--secondary-container);
+  color: var(--on-secondary-container);
+  font-family: inherit;
+  font-size: 10.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.group-note__action:hover {
+  background: var(--secondary);
+  color: var(--on-secondary);
+}
+
 .group-note__retry {
   flex-shrink: 0;
 }

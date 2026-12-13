@@ -7,9 +7,10 @@ use std::fs;
 
 use fixtures::TestDir;
 use foldgraph::core::settings::{
-    AppSettings, SettingsData, SettingsPatch, SettingsStore, DEFAULT_DEPTH, DEFAULT_FOCUS_DEPTH,
-    DEFAULT_LOAD_BATCH_SIZE, MAX_DEFAULT_DEPTH, MAX_FOCUS_DEPTH, MAX_LOAD_BATCH_SIZE,
-    MIN_DEFAULT_DEPTH, MIN_FOCUS_DEPTH, MIN_LOAD_BATCH_SIZE, SETTINGS_FILE,
+    AppSettings, SettingsData, SettingsPatch, SettingsStore, CURRENT_SETTINGS_VERSION,
+    DEFAULT_DEPTH, DEFAULT_FOCUS_DEPTH, DEFAULT_LOAD_BATCH_SIZE, MAX_DEFAULT_DEPTH,
+    MAX_FOCUS_DEPTH, MAX_LOAD_BATCH_SIZE, MIN_DEFAULT_DEPTH, MIN_FOCUS_DEPTH, MIN_LOAD_BATCH_SIZE,
+    SETTINGS_FILE,
 };
 
 fn save(store: &mut SettingsStore) {
@@ -99,8 +100,14 @@ fn roots_are_keyed_by_canonical_path() {
 #[test]
 fn missing_fields_use_serde_defaults() {
     let parsed: SettingsData = serde_json::from_str("{}").expect("empty settings object");
-    assert_eq!(parsed, SettingsData::default());
+    assert_eq!(parsed.settings_version, 0, "an unversioned file is legacy");
     assert!(parsed.automation_roots.is_empty());
+    // A fresh or corrupt profile starts at the current version, so it is never
+    // mistaken for a legacy file and migrated.
+    assert_eq!(
+        SettingsData::default().settings_version,
+        CURRENT_SETTINGS_VERSION
+    );
 }
 
 #[test]
@@ -158,9 +165,66 @@ fn explicit_legacy_preferences_are_preserved() {
     let store = SettingsStore::load(data.path());
     let settings = store.app_settings();
     assert_eq!(settings.default_depth, 2);
-    assert!(!settings.show_files);
+    // An unversioned profile counts as legacy, so RKS-46's show-files default
+    // is applied once even though the file said false.
+    assert!(settings.show_files);
     assert_eq!(settings.focus_depth, DEFAULT_FOCUS_DEPTH);
     assert_eq!(settings.load_batch_size, DEFAULT_LOAD_BATCH_SIZE);
+}
+
+#[test]
+fn the_show_files_migration_runs_once_and_respects_later_toggles() {
+    let data = TestDir::new("settings-migration");
+    fs::write(
+        data.path().join(SETTINGS_FILE),
+        br#"{"defaultDepth":2,"showFiles":false}"#,
+    )
+    .expect("legacy settings");
+
+    let mut store = SettingsStore::load(data.path());
+    assert!(
+        store.app_settings().show_files,
+        "legacy profiles show files"
+    );
+
+    // The upgrade is persisted with the current version, so it is one time.
+    let raw: SettingsData =
+        serde_json::from_slice(&fs::read(data.path().join(SETTINGS_FILE)).expect("read settings"))
+            .expect("settings JSON");
+    assert_eq!(raw.settings_version, CURRENT_SETTINGS_VERSION);
+    assert!(raw.show_files);
+
+    store
+        .update(&SettingsPatch {
+            show_files: Some(false),
+            ..SettingsPatch::default()
+        })
+        .expect("toggle show files");
+    save(&mut store);
+
+    let loaded = SettingsStore::load(data.path());
+    assert!(
+        !loaded.app_settings().show_files,
+        "a later toggle must not be undone by another migration"
+    );
+    let raw: SettingsData =
+        serde_json::from_slice(&fs::read(data.path().join(SETTINGS_FILE)).expect("read settings"))
+            .expect("settings JSON");
+    assert_eq!(raw.settings_version, CURRENT_SETTINGS_VERSION);
+    assert!(!raw.show_files);
+}
+
+#[test]
+fn a_versioned_profile_keeps_its_show_files_value() {
+    let data = TestDir::new("settings-versioned");
+    fs::write(
+        data.path().join(SETTINGS_FILE),
+        br#"{"settingsVersion":1,"showFiles":false}"#,
+    )
+    .expect("versioned settings");
+
+    let store = SettingsStore::load(data.path());
+    assert!(!store.app_settings().show_files);
 }
 
 #[test]
