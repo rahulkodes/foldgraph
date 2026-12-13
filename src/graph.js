@@ -631,6 +631,7 @@ export function createGraphView(options) {
 
     const header = document.createElement("header");
     header.className = "dir-group__header";
+    header.dataset.path = group.path;
     header.tabIndex = group.path === tabStop ? 0 : -1;
     header.setAttribute("role", "treeitem");
     header.setAttribute("aria-level", String(group.depth + 1));

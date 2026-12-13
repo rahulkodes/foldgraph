@@ -1559,6 +1559,54 @@ async function runPass(deviceScaleFactor) {
     ),
   );
 
+  // Activating a fold button rebuilds the tree. Focus must return to the group
+  // row so the tree keys keep working instead of dying on the detached button
+  // or pointing ArrowRight at the stale selection.
+  await foldButton();
+  await page.keyboard.press("Space");
+  await page.waitForTimeout(120);
+  const afterFoldFocus = await page.evaluate(
+    (path) => ({
+      folded: window.foldgraph.state.folded.has(path),
+      focused: document.activeElement?.dataset.path ?? null,
+    }),
+    workPath,
+  );
+  await page.keyboard.press("ArrowRight");
+  await page.waitForTimeout(150);
+  const afterFoldArrow = await page.evaluate(
+    (path) => ({
+      folded: window.foldgraph.state.folded.has(path),
+      focused: document.activeElement?.dataset.path ?? null,
+    }),
+    workPath,
+  );
+  check(
+    `${prefix}: ArrowRight re-expands a group after its fold button was used`,
+    afterFoldFocus.folded === true &&
+      afterFoldFocus.focused === workPath &&
+      afterFoldArrow.folded === false &&
+      afterFoldArrow.focused === workPath,
+    { afterFoldFocus, afterFoldArrow },
+  );
+
+  // A graph fold button is part of the tree: arrows navigate from its group
+  // while Enter/Space stay with the button.
+  await page.evaluate((path) => {
+    document
+      .querySelector(`.dir-group[data-path="${path}"] .dir-group__fold`)
+      ?.focus();
+  }, workPath);
+  await page.keyboard.press("ArrowRight");
+  await page.waitForTimeout(120);
+  check(
+    `${prefix}: arrows still navigate while a graph fold button has focus`,
+    await page.evaluate(
+      (path) => window.foldgraph.state.selected === path,
+      deepPath,
+    ),
+  );
+
   // RKS-62: clicking a folded accordion header unfolds the branch.
   await foldButton();
   await page.keyboard.press("Space");
@@ -1919,6 +1967,60 @@ async function runPass(deviceScaleFactor) {
     `${prefix}: Grant Access plus focus retries the blocked directory`,
     retried > blockedLists,
     { retried, blockedLists },
+  );
+
+  // The still-denied retry re-offers the banner once but must not be retried
+  // by later focus events; clearing the failure lets the next grant retry
+  // succeed, which retires the banner and reloads the directory.
+  await page.waitForSelector(
+    '.banner--permission .banner__button:has-text("Grant Access")',
+    { timeout: 8000 },
+  );
+  const deniedAfterGrant = await page.evaluate(
+    (dir) => window.__TAURI_CALLS__.lists.filter((call) => call.dir === dir).length,
+    workDir,
+  );
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await page.waitForTimeout(700);
+  const stillDenied = await page.evaluate(
+    (dir) => window.__TAURI_CALLS__.lists.filter((call) => call.dir === dir).length,
+    workDir,
+  );
+  check(
+    `${prefix}: a denied post-grant retry is not repeated by focus`,
+    stillDenied === deniedAfterGrant,
+    { stillDenied, deniedAfterGrant },
+  );
+
+  await page.evaluate((dir) => window.__FAKE__.setFailure(dir, null), workDir);
+  await page.click('.banner--permission .banner__button:has-text("Grant Access")');
+  await page.waitForTimeout(900);
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await page.waitForFunction(
+    (path) =>
+      document.getElementById("banner")?.hidden === true &&
+      [...document.querySelectorAll(".file-row")].some(
+        (row) => row.dataset.path === path,
+      ),
+    `${workDir}/Deep`,
+    { timeout: 8000 },
+  );
+  const retiredBanner = await page.evaluate(
+    (path) => ({
+      hidden: document.getElementById("banner")?.hidden === true,
+      permission: Boolean(document.querySelector(".banner--permission")),
+      row: [...document.querySelectorAll(".file-row")].some(
+        (row) => row.dataset.path === path,
+      ),
+    }),
+    `${workDir}/Deep`,
+  );
+  check(
+    `${prefix}: a successful post-grant retry retires the permission banner`,
+    retiredBanner.hidden === true &&
+      retiredBanner.permission === false &&
+      retiredBanner.row === true,
+    retiredBanner,
   );
 
   // Root disappearance: the existing Locate/Close banner, and Close returns to

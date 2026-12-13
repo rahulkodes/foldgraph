@@ -150,6 +150,10 @@ function createGraph() {
     onToggleFold: (path) => {
       store.toggleFolded(path);
       renderStructure({ animate: true });
+      // The toggle rebuilt the tree, so the fold button is detached and focus
+      // would fall back to the stale selection. Return it to the group row so
+      // the tree keys keep working after a fold/unfold.
+      graph?.focusItem(path);
     },
     onRetry: (path) => retryDirectory(path),
     onBackgroundClick: () => {
@@ -240,7 +244,7 @@ function handleFsChanged(payload) {
   if (!dir) return;
   if (dir !== state.root.path && !store.isExpanded(dir)) return;
   if (state.blocked.has(dir)) return;
-  void refreshDirectory(dir, { force: true }).then((changed) => {
+  void refreshDirectory(dir, { force: true }).then(({ changed }) => {
     if (changed && state.root && state.root.rootId === payload.rootId) {
       loadedDepth = deepestLoadedDepth();
       refreshLoadComplete();
@@ -782,6 +786,13 @@ function expandTreeItem() {
   }
 
   if (item.kind !== "folder") return;
+  if (store.isFolded(item.path)) {
+    // Folded through the group's fold button: ArrowRight re-expands it.
+    store.toggleFolded(item.path);
+    renderStructure();
+    graph?.focusItem(item.path);
+    return;
+  }
   if (item.expanded) {
     const child = firstDeeperEntry(order, index, item);
     if (child) selectPath(child.path, { focus: true, announce: true });
@@ -1180,14 +1191,18 @@ async function loadListing(dir, { force = false, patch = false } = {}) {
  *
  * @param {string} dir
  * @param {{ force?: boolean }} [options]
- * @returns {Promise<boolean>} whether the visible graph changed
+ * @returns {Promise<{ ok: boolean, changed: boolean }>} whether the listing
+ *   succeeded and whether the visible graph changed
  */
 async function refreshDirectory(dir, { force = true } = {}) {
   const pending = listingInflight.get(dir);
   if (pending) {
     if (force) listingDirty.add(dir);
     const outcome = await pending;
-    return Boolean(outcome?.changed || !outcome?.ok);
+    return {
+      ok: Boolean(outcome?.ok),
+      changed: Boolean(outcome?.changed || !outcome?.ok),
+    };
   }
 
   const task = loadListing(dir, {
@@ -1205,18 +1220,21 @@ async function refreshDirectory(dir, { force = true } = {}) {
 
   if (listingDirty.delete(dir) && state.root) {
     const again = await refreshDirectory(dir, { force: true });
-    outcome.changed = again || outcome.changed;
+    outcome = { ok: again.ok, changed: again.changed || outcome.changed };
   }
   // A failed listing still changed what the group should show (its note).
-  return outcome.changed || !outcome.ok;
+  return { ok: outcome.ok, changed: outcome.changed || !outcome.ok };
 }
 
 /**
  * Re-list the root and every expanded, unblocked directory after a focus or
  * visibility fallback. Patches in place: pan, zoom, and selection survive and
  * `reloadAfter` is never called.
+ *
+ * `retryDirs` are directories the caller just unblocked for a permission
+ * retry; when all of them load, the stale permission banner is retired.
  */
-async function rescanExpanded() {
+async function rescanExpanded({ retryDirs = [] } = {}) {
   if (!state.root || document.hidden) return;
   if (state.banner?.kind === "missing") return;
   if (busy || ops?.isBusy()) return;
@@ -1225,16 +1243,28 @@ async function rescanExpanded() {
   for (const dir of [...state.expanded].sort()) {
     if (dir !== state.root.path && !state.blocked.has(dir)) dirs.push(dir);
   }
+  for (const dir of retryDirs) {
+    if (!state.blocked.has(dir) && !dirs.includes(dir)) dirs.push(dir);
+  }
 
   let changed = false;
+  const failed = new Set();
   await mapLimit(dirs, 6, async (dir) => {
     if (!state.root || state.root.rootId !== id) return;
     if (state.blocked.has(dir)) return;
-    const updated = await refreshDirectory(dir, { force: true });
-    changed = updated || changed;
+    const outcome = await refreshDirectory(dir, { force: true });
+    changed = outcome.changed || changed;
+    if (!outcome.ok) failed.add(dir);
   });
 
   if (!state.root || state.root.rootId !== id) return;
+  if (
+    retryDirs.length > 0 &&
+    retryDirs.every((dir) => !failed.has(dir)) &&
+    state.banner?.kind === "permission"
+  ) {
+    state.banner = null;
+  }
   if (!store.state.blocked.has(state.root.path)) {
     state.status = state.banner ? "Folder unavailable" : "Ready";
   }
@@ -1288,15 +1318,19 @@ function scheduleFocusRescan() {
 function onWindowFocus() {
   if (!state.root) return;
   if (grantPending) {
-    // Grant Access + a real focus is the only automatic retry path.
+    // Grant Access + a real focus is the only automatic retry path. Keep the
+    // pending grant until the renderer can actually re-list, so the retry is
+    // not lost while a plan applies or the document is hidden.
+    if (document.hidden || busy || ops?.isBusy()) return;
     grantPending = false;
+    const retryDirs = [...state.blocked];
     state.blocked = new Set();
     permissionNotices.clear();
     permissionHintCache = null;
     lastFocusRescan = 0;
     clearTimeout(focusTimer);
     focusTimer = 0;
-    void rescanExpanded();
+    void rescanExpanded({ retryDirs });
     return;
   }
   scheduleFocusRescan();
@@ -2369,6 +2403,9 @@ function onKeyDown(event) {
   const meta = event.metaKey || event.ctrlKey;
   const target = event.target;
   const typing = isTypingTarget(target);
+  const onGraphFold =
+    target instanceof HTMLElement &&
+    Boolean(target.closest(".dir-group__fold"));
   const onControl =
     target instanceof HTMLElement &&
     Boolean(target.closest("button, a, input, select, textarea"));
@@ -2482,8 +2519,10 @@ function onKeyDown(event) {
   }
 
   // A focused toolbar control owns Enter and Space; only the graph rows and
-  // the background use navigation keys. Accelerators above still apply.
-  if (onControl) return;
+  // the background use navigation keys. Accelerators above still apply. A
+  // graph fold button is part of the tree, so arrow keys navigate from its
+  // group row even while the button itself holds focus.
+  if (onControl && !(onGraphFold && event.key.startsWith("Arrow"))) return;
 
   if (event.key === "Enter") {
     // Cmd/Ctrl+Enter and the numpad Enter keep their "open the selection"

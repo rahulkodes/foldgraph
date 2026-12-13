@@ -598,6 +598,7 @@ export function showBanner(banner, handlers = {}) {
   if (!element) return;
   if (!banner) {
     element.hidden = true;
+    element.classList.remove("banner--permission");
     return;
   }
 
