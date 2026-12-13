@@ -276,7 +276,9 @@ together, then refresh `Cargo.lock` with `cargo check`.
 1. `cd src-tauri && cargo fmt --check`
 2. `cargo clippy --all-targets -- -D warnings`
 3. `cargo test`
-4. `cargo tauri build`
+4. Build the macOS bundle with the ad-hoc signature (or your Developer ID
+   environment): `APPLE_SIGNING_IDENTITY="-" cargo tauri build`. On Windows and
+   Linux, use plain `cargo tauri build`.
 5. Verify the platform artifact, signature, and (macOS Developer ID builds) the
    notarization ticket; inspect `Contents/Info.plist` and `Contents/Resources`.
 6. Install from the artifact and run the packaged-app QA in `README.md`.
