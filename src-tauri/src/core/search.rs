@@ -97,7 +97,9 @@ pub fn search_tree(
                 Err(_) => continue,
             };
             let is_symlink = file_type.is_symlink();
-            let is_package = !is_symlink && scan::is_package_name(&item.name);
+            // A package marker is a directory property, like `scan` applies it;
+            // a regular file that happens to end in `.pkg` is not a package.
+            let is_package = !is_symlink && file_type.is_dir() && scan::is_package_name(&item.name);
             let kind = kind_of(&dir, &name, file_type.is_dir(), is_symlink);
             let entry_path = dir.join(&name);
 
@@ -123,7 +125,7 @@ pub fn search_tree(
             if kind == NodeKind::Folder
                 && !is_symlink
                 && !is_package
-                && depth < MAX_SEARCH_DEPTH - 1
+                && depth < MAX_SEARCH_DEPTH.saturating_sub(1)
             {
                 queue.push_back((entry_path, depth + 1));
             }

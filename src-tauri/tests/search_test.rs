@@ -154,6 +154,18 @@ fn never_descends_into_a_package() {
 }
 
 #[test]
+fn a_package_named_file_is_not_marked_as_a_package() {
+    let tree = TestDir::new("search-package-file");
+    tree.file("notes.pkg", b"x");
+    let root = root_for(&tree);
+
+    let results = search_tree(&root, "notes", true, true).expect("search");
+    let found = only(&results, "notes.pkg");
+    assert_eq!(found.kind, NodeKind::File);
+    assert!(!found.is_package);
+}
+
+#[test]
 fn stops_at_the_depth_cap() {
     let tree = TestDir::new("search-depth");
     // A file at depth 19 (19 nested folders) would be depth 20 with the file.

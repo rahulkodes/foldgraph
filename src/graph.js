@@ -381,6 +381,7 @@ export function createGraphView(options) {
    * @param {{ maxDepth?: number | null }} [options]
    */
   function fit({ maxDepth = null } = {}) {
+    cancelCamera();
     const rect = viewport.getBoundingClientRect();
     const bounds = fitBounds(maxDepth);
     const width = Math.max(bounds.width, 1);
@@ -422,6 +423,7 @@ export function createGraphView(options) {
   }
 
   function zoomBy(factor) {
+    cancelCamera();
     const rect = viewport.getBoundingClientRect();
     zoomAt(rect.left + rect.width / 2, rect.top + rect.height / 2, factor);
   }

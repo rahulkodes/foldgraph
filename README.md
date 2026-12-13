@@ -591,9 +591,10 @@ depth 2, and a uniquely named file six levels deep in an unopened branch.
 2. Click a folder row once to expand and again to collapse; click a folded group header to unfold
    it; the chevron and Left/Right still work; a drag past the 4 px threshold starts a move and
    does not toggle.
-3. Search the six-level name: the full ancestor path opens, the match is ringed and centred over
-   ~350 ms, and the count is correct. Enter and Shift+Enter cycle matches and move the camera;
-   Esc clears the query, rings, count, and input.
+3. Fold the root group, then search the six-level name: the root unfolds, the full ancestor path
+   opens, the match is ringed and centred over ~350 ms, the load HUD catches up with the revealed
+   depth, and the count is correct. Enter and Shift+Enter cycle matches and move the camera;
+   Cmd/Ctrl+Enter still opens the selected item; Esc clears the query, rings, count, and input.
 4. Search a term with 600 matches: the status reads `500+`, the title explains the cap, and a
    `chmod 000` directory does not fail the query.
 5. Expand and collapse a folder: siblings reflow over 160–200 ms and new groups fade in. Turn

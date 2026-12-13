@@ -193,6 +193,7 @@ const DEEP_FIXTURE = (() => {
 
 /** Fake command bus installed before the app modules run. */
 function installStub({ fixture, ROOT }) {
+  const LISTING_PAGE = 500;
   const calls = {
     invoke: [],
     plans: [],
@@ -612,7 +613,14 @@ function installStub({ fixture, ROOT }) {
         if (failures.has(args.dir)) throw new Error(failures.get(args.dir));
         const nodes = dirs[args.dir];
         if (!nodes) throw new Error(`unknown dir: ${args.dir}`);
-        return { nodes, total: nodes.length, truncated: false };
+        // Mirror the Rust default page size so a match past the first page has
+        // to come through the search-extras merge, as it does in production.
+        const page = nodes.slice(0, LISTING_PAGE);
+        return {
+          nodes: page,
+          total: nodes.length,
+          truncated: nodes.length > page.length,
+        };
       }
       case "search_tree":
         calls.searches.push({
@@ -2231,6 +2239,39 @@ async function runPass(deviceScaleFactor) {
       cycleNext.current === cycleStart.second,
     { cycleStart, cycleNext },
   );
+
+  // RKS-62 review: Cmd/Ctrl+Enter keeps its "open the selection" meaning while
+  // a query has results; only plain Enter cycles.
+  await defaultsPage.click(`.file-row[data-path="${R}/one.txt"]`);
+  const beforeModEnter = await defaultsPage.evaluate((path) => ({
+    opens: window.__TAURI_CALLS__.invoke.filter((name) => name === "open_path")
+      .length,
+    current: window.foldgraph.state.searchCurrent,
+    selected: window.foldgraph.state.selected === path,
+  }), `${R}/one.txt`);
+  await defaultsPage.keyboard.press("Control+Enter");
+  await defaultsPage.waitForFunction(
+    (before) =>
+      window.__TAURI_CALLS__.invoke.filter((name) => name === "open_path")
+        .length > before,
+    beforeModEnter.opens,
+    { timeout: 5000 },
+  );
+  const modEnter = await defaultsPage.evaluate((path) => ({
+    opens: window.__TAURI_CALLS__.invoke.filter((name) => name === "open_path")
+      .length,
+    current: window.foldgraph.state.searchCurrent,
+    selected: window.foldgraph.state.selected === path,
+  }), `${R}/one.txt`);
+  check(
+    `${prefix}: Cmd/Ctrl+Enter opens the selection instead of cycling matches`,
+    beforeModEnter.selected &&
+      modEnter.opens > beforeModEnter.opens &&
+      modEnter.current === beforeModEnter.current &&
+      modEnter.selected,
+    { beforeModEnter, modEnter },
+  );
+
   await defaultsPage.press("#search-input", "Escape");
   await defaultsPage.waitForFunction(
     () =>
@@ -2306,6 +2347,88 @@ async function runPass(deviceScaleFactor) {
   );
   await defaultsPage.close();
 
+  // RKS-62 review: a folded root must still reveal a deep match, and the
+  // reveal must refresh the depth HUD the batch loader owns.
+  const foldPage = await browser.newPage({
+    viewport: { width: 1600, height: 1000 },
+    deviceScaleFactor,
+  });
+  await foldPage.addInitScript(installStub, { fixture: FIXTURE, ROOT });
+  await foldPage.goto(`http://127.0.0.1:${port}/index.html?defaults=1`);
+  await foldPage.waitForSelector(`[data-path="${R}/one.txt"]`, {
+    timeout: 10000,
+  });
+  await foldPage.click(`.dir-group[data-path="${R}"] .dir-group__fold`);
+  await foldPage.waitForFunction(
+    (rootPath) =>
+      window.foldgraph.state.folded.has(rootPath) &&
+      document
+        .querySelector(`.dir-group[data-path="${rootPath}"]`)
+        ?.classList.contains("is-folded") === true,
+    R,
+    { timeout: 5000 },
+  );
+  const foldedBefore = await foldPage.evaluate(() => ({
+    transform: document.querySelector(".world")?.style.transform ?? "",
+    depth: document.getElementById("load-depth-label")?.textContent ?? "",
+  }));
+  const foldedSearchPath = `${R}/Photos/shot.png`;
+  await foldPage.fill("#search-input", "shot.png");
+  await foldPage.waitForFunction(
+    (path) =>
+      document.getElementById("search-status")?.textContent === "1" &&
+      document
+        .querySelector(`[data-path="${path}"]`)
+        ?.classList.contains("is-search-current") === true,
+    foldedSearchPath,
+    { timeout: 10000 },
+  );
+  await foldPage.waitForTimeout(500);
+  const foldedReveal = await foldPage.evaluate(
+    (path) => {
+      const row = document.querySelector(`[data-path="${path}"]`);
+      return {
+        rendered: row !== null,
+        current: row?.classList.contains("is-search-current") === true,
+        rootFolded: window.foldgraph.state.folded.has(window.foldgraph.state.root.path),
+        status: document.getElementById("search-status")?.textContent ?? "",
+        depth: document.getElementById("load-depth-label")?.textContent ?? "",
+        transform: document.querySelector(".world")?.style.transform ?? "",
+      };
+    },
+    foldedSearchPath,
+  );
+  check(
+    `${prefix}: a folded root still reveals and focuses a deep match, and the depth HUD catches up`,
+    foldedReveal.rendered &&
+      foldedReveal.current &&
+      foldedReveal.rootFolded === false &&
+      foldedReveal.status === "1" &&
+      foldedReveal.depth === "Loaded 2 levels" &&
+      foldedReveal.depth !== foldedBefore.depth &&
+      foldedReveal.transform !== foldedBefore.transform,
+    { foldedBefore, foldedReveal },
+  );
+
+  // RKS-62 review: Fit (and the zoom buttons) must stop an in-flight reveal
+  // camera move instead of letting a stale rAF overwrite the new transform.
+  const cameraGuard = await foldPage.evaluate(async (path) => {
+    const view = window.foldgraph.graph;
+    const world = document.querySelector(".world");
+    view.focusPath(path, { animate: true, duration: 1000 });
+    await new Promise((resolve) => requestAnimationFrame(resolve));
+    view.fit();
+    const atFit = world.style.transform;
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    return { atFit, later: world.style.transform };
+  }, foldedSearchPath);
+  check(
+    `${prefix}: Fit cancels an in-flight search camera move`,
+    cameraGuard.atFit === cameraGuard.later,
+    cameraGuard,
+  );
+  await foldPage.close();
+
   // RKS-62: the 500-result cap is visible as `500+` with an explanatory title.
   const capPage = await browser.newPage({
     viewport: { width: 1600, height: 1000 },
@@ -2340,6 +2463,45 @@ async function runPass(deviceScaleFactor) {
       capView.title.includes("first 500") &&
       capView.current === 1,
     capView,
+  );
+
+  // RKS-62 review: a match past the listing page merges in from the backend
+  // result set instead of being dropped with the unlisted rows.
+  const extraPath = `${CP}/cap-0500.txt`;
+  await capPage.fill("#search-input", "cap-0500.txt");
+  await capPage.waitForFunction(
+    (path) =>
+      document
+        .querySelector(`[data-path="${path}"]`)
+        ?.classList.contains("is-search-current") === true,
+    extraPath,
+    { timeout: 15000 },
+  );
+  const extrasView = await capPage.evaluate((path) => {
+    const row = document.querySelector(`[data-path="${path}"]`);
+    const listing = window.foldgraph.state.listings.get(
+      window.foldgraph.state.root.path,
+    );
+    return {
+      status: document.getElementById("search-status")?.textContent ?? "",
+      match: row?.classList.contains("is-match") === true,
+      current: row?.classList.contains("is-search-current") === true,
+      extra: window.foldgraph.store.state.searchExtras.has(path),
+      listingCount: listing?.paths?.length ?? 0,
+      listingTruncated: listing?.truncated === true,
+      listed: listing?.paths?.includes(path) === true,
+    };
+  }, extraPath);
+  check(
+    `${prefix}: a match past the 500-entry listing page merges in as a search extra`,
+    extrasView.status === "1" &&
+      extrasView.match &&
+      extrasView.current &&
+      extrasView.extra &&
+      extrasView.listingCount === 500 &&
+      extrasView.listingTruncated === true &&
+      extrasView.listed === false,
+    extrasView,
   );
   await capPage.close();
 

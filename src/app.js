@@ -1904,10 +1904,10 @@ async function revealSearchMatches(generation) {
   const revealChain = async (chain) => {
     for (const dir of chain) {
       if (!fresh()) return false;
-      if (dir !== root.path) {
-        store.setExpanded(dir, true);
-        if (store.isFolded(dir)) store.toggleFolded(dir);
-      }
+      // The root is foldable like any other group, and a folded root renders no
+      // descendants at all, so unfold it before walking below it.
+      if (store.isFolded(dir)) store.toggleFolded(dir);
+      if (dir !== root.path) store.setExpanded(dir, true);
       if (state.listings.get(dir)?.loaded) continue;
       const loaded = await loadDir(dir);
       if (!fresh()) return false;
@@ -1918,6 +1918,10 @@ async function revealSearchMatches(generation) {
 
   await revealChain(chains[0]);
   if (!fresh()) return;
+  // Revealing loads listings behind the batch path's back; keep the depth HUD,
+  // load-complete flag, and frontier honest before painting the reveal.
+  loadedDepth = Math.max(loadedDepth, deepestLoadedDepth());
+  refreshLoadComplete();
   renderStructure();
   focusSearchMatch({ animate: true });
 
@@ -1929,6 +1933,8 @@ async function revealSearchMatches(generation) {
       await revealChain(chain);
     });
     if (!fresh()) return;
+    loadedDepth = Math.max(loadedDepth, deepestLoadedDepth());
+    refreshLoadComplete();
     renderStructure();
   })();
 }
@@ -1945,15 +1951,15 @@ async function revealSearchMatch(match) {
   const chain = matchAncestorChain(match, root.path);
   for (const dir of chain) {
     if (generation !== searchGeneration || state.root?.rootId !== id) return;
-    if (dir !== root.path) {
-      store.setExpanded(dir, true);
-      if (store.isFolded(dir)) store.toggleFolded(dir);
-    }
+    if (store.isFolded(dir)) store.toggleFolded(dir);
+    if (dir !== root.path) store.setExpanded(dir, true);
     if (state.listings.get(dir)?.loaded) continue;
     const outcome = await loadListing(dir);
     if (!outcome.ok) return;
   }
   if (generation !== searchGeneration) return;
+  loadedDepth = Math.max(loadedDepth, deepestLoadedDepth());
+  refreshLoadComplete();
   renderStructure();
   focusSearchMatch({ animate: true });
 }
@@ -2480,14 +2486,16 @@ function onKeyDown(event) {
   if (onControl) return;
 
   if (event.key === "Enter") {
-    if (state.search && store.state.searchResults.length > 0) {
-      event.preventDefault();
-      cycleSearchMatch(event.shiftKey ? -1 : 1);
-      return;
-    }
+    // Cmd/Ctrl+Enter and the numpad Enter keep their "open the selection"
+    // meaning even while a query has results; plain Enter cycles matches.
     if (event.location === 3 || meta) {
       event.preventDefault();
       if (state.selected) void openSelected();
+      return;
+    }
+    if (state.search && store.state.searchResults.length > 0) {
+      event.preventDefault();
+      cycleSearchMatch(event.shiftKey ? -1 : 1);
       return;
     }
     if (state.selected) {
