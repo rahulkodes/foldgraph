@@ -31,6 +31,7 @@ Arguments and return values are camelCase on the wire. Failures are `Err(String)
 | `open_root` | `path` | `RootInfo` |
 | `close_root` | `rootId` | — |
 | `list_children` | `rootId`, `dir` | `DirListing` (one level, sorted, capped at 500) |
+| `search_tree` | `rootId`, `query`, `showFiles`, `showHidden` | `SearchResults` (bounded name walk, capped at 500 matches / 20 levels) |
 | `snapshot` | `rootId`, `depth` (`0–4`) | `GraphSnapshot` |
 | `plan_ops` | `rootId`, `ops: Operation[]` | `OperationPlan` |
 | `plan_import` | `rootId`, `dropId`, `destinationDir`, `mode` (`move` \| `copy`), `items: ImportItem[]` | `OperationPlan` |

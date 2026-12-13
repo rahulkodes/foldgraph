@@ -174,6 +174,36 @@ fn permission_denied_is_a_readable_error_not_a_panic() {
 
 #[cfg(unix)]
 #[test]
+fn a_locked_grandchild_is_not_touched_by_the_root_listing() {
+    let tree = TestDir::new("lazy-lock");
+    tree.dir("parent/grandchild");
+    tree.set_mode("parent/grandchild", 0o000);
+    if std::fs::read_dir(tree.path().join("parent/grandchild")).is_ok() {
+        // Running as a privileged user: permission bits do not apply.
+        return;
+    }
+
+    let root = root_for(&tree);
+    let root_listing =
+        list_children(&root, Path::new(""), DEFAULT_ENTRY_LIMIT).expect("root listing");
+    let parent = node(&root_listing, "parent");
+    assert_eq!(
+        parent.error, None,
+        "the root listing must not read inside a depth-1 folder's children"
+    );
+    assert_eq!(parent.has_children, Some(true));
+
+    let parent_listing =
+        list_children(&root, Path::new("parent"), DEFAULT_ENTRY_LIMIT).expect("parent listing");
+    let grandchild = node(&parent_listing, "grandchild");
+    assert!(
+        grandchild.error.is_some(),
+        "opening the parent must surface the locked grandchild"
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn symlink_directories_are_not_expanded() {
     let tree = build_flags_tree();
     let root = root_for(&tree);

@@ -265,14 +265,14 @@ fn collect_snapshot(
     Ok(nodes)
 }
 
-struct EntryItem {
-    name: OsString,
-    entry: DirEntry,
+pub(crate) struct EntryItem {
+    pub(crate) name: OsString,
+    pub(crate) entry: DirEntry,
 }
 
 /// Read a directory into a name-sorted vector. Sorting makes listings and
 /// snapshots deterministic regardless of the filesystem's iteration order.
-fn read_entries(dir: &Path) -> Result<Vec<EntryItem>, ScanError> {
+pub(crate) fn read_entries(dir: &Path) -> Result<Vec<EntryItem>, ScanError> {
     let reader = fs::read_dir(dir).map_err(|source| ScanError::Io {
         path: dir.to_path_buf(),
         source,
@@ -404,7 +404,7 @@ fn modified_seconds(metadata: &Metadata) -> Option<i64> {
     Some(elapsed.as_secs().min(i64::MAX as u64) as i64)
 }
 
-fn is_hidden(name: &OsStr, metadata: Option<&Metadata>) -> bool {
+pub(crate) fn is_hidden(name: &OsStr, metadata: Option<&Metadata>) -> bool {
     #[cfg(not(windows))]
     {
         let _ = metadata;
@@ -445,7 +445,7 @@ const PACKAGE_EXTENSIONS: &[&str] = &[
     "pkg",
 ];
 
-fn is_package_name(name: &OsStr) -> bool {
+pub(crate) fn is_package_name(name: &OsStr) -> bool {
     Path::new(name)
         .extension()
         .and_then(|extension| extension.to_str())

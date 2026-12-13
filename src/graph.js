@@ -185,7 +185,7 @@ export function noteFor(group) {
  * @param {HTMLElement} options.groupsLayer
  * @param {(command: string, args?: object) => Promise<any>} options.invoke
  * @param {() => string | null} options.getRootId
- * @param {(path: string, event?: MouseEvent | KeyboardEvent) => void} options.onSelect
+ * @param {(path: string, event?: MouseEvent | KeyboardEvent, context?: { header?: boolean }) => void} options.onSelect
  * @param {(path: string, expanded: boolean) => void} options.onToggleExpand
  * @param {(path: string) => void} options.onToggleFold
  * @param {(dir: string) => void} options.onRetry
@@ -226,6 +226,7 @@ export function createGraphView(options) {
   let isPanning = false;
   let panStart = { x: 0, y: 0 };
   let moved = false;
+  let cameraFrame = 0;
 
   /** @type {Map<string, HTMLElement>} */
   const rowElements = new Map();
@@ -240,6 +241,7 @@ export function createGraphView(options) {
   let editing = null;
   let matchPaths = new Set();
   let searchQuery = "";
+  let currentMatchPath = null;
   let planSources = new Set();
   let planDestinations = new Set();
 
@@ -302,6 +304,7 @@ export function createGraphView(options) {
   function onPointerDown(event) {
     if (event.button !== 0) return;
     if (event.target.closest(".dir-group, button, a, input, .welcome, .banner")) return;
+    cancelCamera();
     isPanning = true;
     moved = false;
     panStart = { x: event.clientX - pan.x, y: event.clientY - pan.y };
@@ -335,6 +338,7 @@ export function createGraphView(options) {
   }
 
   function onWheel(event) {
+    cancelCamera();
     if (event.ctrlKey || event.metaKey) {
       event.preventDefault();
       const factor = Math.exp(-event.deltaY * 0.0025);
@@ -377,6 +381,7 @@ export function createGraphView(options) {
    * @param {{ maxDepth?: number | null }} [options]
    */
   function fit({ maxDepth = null } = {}) {
+    cancelCamera();
     const rect = viewport.getBoundingClientRect();
     const bounds = fitBounds(maxDepth);
     const width = Math.max(bounds.width, 1);
@@ -418,11 +423,18 @@ export function createGraphView(options) {
   }
 
   function zoomBy(factor) {
+    cancelCamera();
     const rect = viewport.getBoundingClientRect();
     zoomAt(rect.left + rect.width / 2, rect.top + rect.height / 2, factor);
   }
 
-  function focusPath(path) {
+  /**
+   * Center a node. `animate` runs a ~350 ms ease-in-out camera move instead of
+   * the `.world` CSS transition; the rAF path disables that transition first.
+   * @param {string} path
+   * @param {{ animate?: boolean, duration?: number }} [options]
+   */
+  function focusPath(path, { animate = false, duration = 350 } = {}) {
     const row = layout.rows.find((entry) => entry.node.path === path);
     const group = layout.groups.find((entry) => entry.path === path);
     if (!row && !group) return false;
@@ -431,12 +443,47 @@ export function createGraphView(options) {
       ? row.y + ROW_HEIGHT / 2
       : group.y + HEADER_HEIGHT / 2;
     const rect = viewport.getBoundingClientRect();
-    pan = {
+    const target = {
       x: rect.width / 2 - centerX * scale,
       y: rect.height / 2 - centerY * scale,
     };
-    applyTransform();
+    cancelCamera();
+    if (!animate || !animationsEnabled()) {
+      pan = target;
+      applyTransform();
+      return true;
+    }
+
+    const start = { ...pan };
+    const startTime = performance.now();
+    const durationMs = Math.max(1, Number(duration) || 350);
+    world.classList.add("is-camera-animating");
+    const step = (now) => {
+      const t = Math.min(1, (now - startTime) / durationMs);
+      // ease-in-out cubic.
+      const eased = t < 0.5 ? 4 * t * t * t : 1 - (-2 * t + 2) ** 3 / 2;
+      pan = {
+        x: start.x + (target.x - start.x) * eased,
+        y: start.y + (target.y - start.y) * eased,
+      };
+      applyTransform();
+      if (t < 1) {
+        cameraFrame = requestAnimationFrame(step);
+      } else {
+        cameraFrame = 0;
+        world.classList.remove("is-camera-animating");
+      }
+    };
+    cameraFrame = requestAnimationFrame(step);
     return true;
+  }
+
+  function cancelCamera() {
+    if (cameraFrame) {
+      cancelAnimationFrame(cameraFrame);
+      cameraFrame = 0;
+    }
+    world.classList.remove("is-camera-animating");
   }
 
   /** Center a node and move DOM focus to its row or group header. */
@@ -450,6 +497,9 @@ export function createGraphView(options) {
   }
 
   function render(tree, renderOptions = {}) {
+    const previousGroups = new Map(
+      layout.groups.map((group) => [group.path, group]),
+    );
     layout = computeLayout(tree, renderOptions.editing ?? null);
     // A structural rerender replaces any inline editor; mark the old input so
     // its blur handler does not turn the rebuild into an accidental commit.
@@ -468,6 +518,9 @@ export function createGraphView(options) {
     editing = renderOptions.editing ?? null;
     matchPaths = renderOptions.matches ?? matchPaths;
     searchQuery = renderOptions.query ?? searchQuery;
+    if (renderOptions.currentMatch !== undefined) {
+      currentMatchPath = renderOptions.currentMatch;
+    }
     tabStop = renderOptions.tabStop ?? tabStop;
 
     world.style.width = `${Math.max(layout.width, 1)}px`;
@@ -511,10 +564,58 @@ export function createGraphView(options) {
     edgeLayer.replaceChildren(edgeFragment);
 
     applySelection(selectedPaths, selectedPath, selectedAncestors);
-    applySearch(searchQuery, matchPaths);
+    applySearch(searchQuery, matchPaths, currentMatchPath);
     applyPlanHighlight();
     applyTabStop();
     applyTransform();
+    if (renderOptions.animate === true) animateGroups(previousGroups);
+  }
+
+  /**
+   * Reflow existing cards from their previous position and fade new cards in.
+   * Only user-driven expand/collapse passes `animate: true`; initial loads,
+   * watcher patches, fit, and search-chain loads stay instant.
+   * @param {Map<string, { x: number, y: number, height: number }>} previous
+   */
+  function animateGroups(previous) {
+    if (previous.size === 0 || !animationsEnabled()) return;
+    const duration = 180;
+    const easing = "cubic-bezier(0.2, 0.65, 0.3, 1)";
+    for (const group of layout.groups) {
+      const element = groupElements.get(group.path);
+      if (!element) continue;
+      const old = previous.get(group.path);
+      if (!old) {
+        element.animate(
+          [
+            { opacity: 0, transform: "translateY(-4px)" },
+            { opacity: 1, transform: "translateY(0)" },
+          ],
+          { duration: 160, easing: "ease-out", fill: "none" },
+        );
+        continue;
+      }
+      const dx = old.x - group.x;
+      const dy = old.y - group.y;
+      const heightChanged = Math.abs((old.height ?? 0) - group.height) > 0.5;
+      if (dx === 0 && dy === 0 && !heightChanged) continue;
+      const from = {};
+      const to = {};
+      if (dx !== 0 || dy !== 0) {
+        from.transform = `translate(${dx}px, ${dy}px)`;
+        to.transform = "translate(0px, 0px)";
+      }
+      if (heightChanged) {
+        from.height = `${old.height}px`;
+        to.height = `${group.height}px`;
+      }
+      element.animate([from, to], { duration, easing, fill: "none" });
+    }
+  }
+
+  function animationsEnabled() {
+    if (document.documentElement.dataset.animations === "off") return false;
+    return !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
   }
 
   function buildGroupElement(group) {
@@ -583,7 +684,7 @@ export function createGraphView(options) {
 
     header.addEventListener("click", (event) => {
       if (event.target.closest("button, input")) return;
-      onSelect(group.path, event);
+      onSelect(group.path, event, { header: true });
     });
     header.addEventListener("contextmenu", (event) => {
       event.preventDefault();
@@ -760,12 +861,6 @@ export function createGraphView(options) {
       if (event.target.closest("button, input")) return;
       onSelect(node.path, event);
     });
-    element.addEventListener("dblclick", (event) => {
-      if (event.target.closest("button, input")) return;
-      if (node.kind === "folder" && !node.isSymlink && !node.isPackage) {
-        onToggleExpand(node.path, !row.expanded);
-      }
-    });
     element.addEventListener("contextmenu", (event) => {
       event.preventDefault();
       event.stopPropagation();
@@ -915,11 +1010,16 @@ export function createGraphView(options) {
     }
   }
 
-  function applySearch(query, matches = new Set()) {
+  function applySearch(query, matches = new Set(), current = currentMatchPath) {
     searchQuery = query ?? "";
     matchPaths = matches instanceof Set ? matches : new Set(matches ?? []);
+    currentMatchPath = current ?? null;
     for (const [path, element] of rowElements) {
       element.classList.toggle("is-match", matchPaths.has(path));
+      element.classList.toggle(
+        "is-search-current",
+        Boolean(currentMatchPath) && path === currentMatchPath,
+      );
       element.classList.toggle("is-dimmed", Boolean(searchQuery) && !matchPaths.has(path));
     }
   }
@@ -948,10 +1048,14 @@ export function createGraphView(options) {
   }
 
   function clear() {
+    cancelCamera();
     layout = { width: 0, height: 0, groups: [], rows: [], edges: [] };
     rowElements.clear();
     groupElements.clear();
     edgeElements = [];
+    matchPaths = new Set();
+    searchQuery = "";
+    currentMatchPath = null;
     planSources = new Set();
     planDestinations = new Set();
     groupsLayer.replaceChildren();

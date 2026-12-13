@@ -74,6 +74,16 @@ export const state = {
     firstRunComplete: false,
   },
   search: "",
+  /** Authoritative backend matches, or the local fallback after a failure. @type {NodeDto[]} */
+  searchResults: [],
+  /** Match rows merged into groups but never written into a listing. @type {Map<string, NodeDto>} */
+  searchExtras: new Map(),
+  /** Index into `searchResults` that gets the stronger ring. */
+  searchCurrent: -1,
+  searchTruncated: false,
+  searchSkipped: 0,
+  /** True once the backend response replaced local feedback for this query. */
+  searchReady: false,
   theme: "system",
   resolvedTheme: "light",
   /** @type {{ kind: "missing" | "permission" | "error", message: string, area?: string, actions?: { label: string, primary?: boolean, onClick: () => void }[] } | null} */
@@ -122,6 +132,7 @@ export function setRoot(root) {
   state.search = "";
   state.banner = null;
   state.blocked = new Set();
+  resetSearchState();
   state.nodes.set(root.path, rootNode());
 }
 
@@ -144,6 +155,7 @@ export function clearRoot() {
   state.search = "";
   state.banner = null;
   state.blocked = new Set();
+  resetSearchState();
 }
 
 /** @returns {NodeDto | null} */
@@ -326,6 +338,15 @@ export function forgetSubtree(path) {
   ) {
     state.editing = null;
   }
+  for (const key of [...state.searchExtras.keys()]) {
+    if (key === path || isDescendant(key, path)) state.searchExtras.delete(key);
+  }
+  state.searchResults = state.searchResults.filter(
+    (node) => node.path !== path && !isDescendant(node.path, path),
+  );
+  if (state.searchCurrent >= state.searchResults.length) {
+    state.searchCurrent = state.searchResults.length > 0 ? 0 : -1;
+  }
 }
 
 /** @param {string} path */
@@ -362,24 +383,46 @@ export function canExpand(node) {
 
 /**
  * Children of a directory that pass the current filters.
+ *
+ * Rows from a backend search that fall outside the loaded page are merged in
+ * from `searchExtras`; they are never written into a listing, so clearing the
+ * query or refreshing the directory leaves the real listing untouched.
+ *
  * @param {string} dir
  * @returns {NodeDto[]}
  */
 export function childrenOf(dir) {
   const listing = state.listings.get(dir);
   const result = [];
-  if (!listing) return result;
-  const query = state.search.trim().toLowerCase();
-  for (const path of listing.paths) {
+  const seen = new Set();
+  for (const path of listing?.paths ?? []) {
+    seen.add(path);
     const node = state.nodes.get(path);
     if (!node) continue;
-    // Search overrides the visibility filters for matching rows, so a query
-    // can find a file or hidden item without toggling anything first.
-    if (passesFilters(node) || (query && node.name.toLowerCase().includes(query))) {
-      result.push(node);
-    }
+    if (passesFilters(node)) result.push(node);
+  }
+
+  const extras = [];
+  for (const node of state.searchExtras.values()) {
+    if (node.parentId !== dir || seen.has(node.path)) continue;
+    if (passesFilters(node)) extras.push(node);
+  }
+  if (extras.length > 0) {
+    result.push(...extras);
+    result.sort(compareNodeNames);
   }
   return result;
+}
+
+/** Same ordering the Rust scan uses: lowercase name, then raw name. */
+function compareNodeNames(left, right) {
+  const leftLower = left.name.toLowerCase();
+  const rightLower = right.name.toLowerCase();
+  if (leftLower < rightLower) return -1;
+  if (leftLower > rightLower) return 1;
+  if (left.name < right.name) return -1;
+  if (left.name > right.name) return 1;
+  return 0;
 }
 
 /** @param {NodeDto} node */
@@ -553,6 +596,113 @@ export function setSearch(query) {
 }
 
 /**
+ * Start a new query: drop the previous result set and every merged row before
+ * local or backend feedback is applied.
+ */
+export function beginSearch() {
+  resetSearchState();
+}
+
+/**
+ * Replace the authoritative result set. Matches that are not in a loaded
+ * listing are merged into `childrenOf` as extras so an unopened branch or a
+ * page beyond the 500-entry listing limit still renders its reveal path.
+ *
+ * @param {{ matches?: object[], truncated?: boolean, skipped?: number }} results
+ */
+export function setSearchResults(results) {
+  clearSearchExtras();
+  const matches = Array.isArray(results?.matches) ? results.matches : [];
+  state.searchResults = matches.map(normalizeSearchNode);
+  state.searchTruncated = Boolean(results?.truncated);
+  state.searchSkipped = Number(results?.skipped ?? 0) || 0;
+  state.searchCurrent = state.searchResults.length > 0 ? 0 : -1;
+  state.searchReady = true;
+
+  for (const node of state.searchResults) {
+    if (isListedNode(node)) continue;
+    state.searchExtras.set(node.path, node);
+    state.nodes.set(node.path, node);
+  }
+}
+
+/** Drop the result set, merged rows, and the current-match cursor. */
+export function clearSearchResults() {
+  resetSearchState();
+}
+
+/**
+ * Point the stronger ring at one result without touching selection.
+ * @param {number} index
+ */
+export function setSearchCurrent(index) {
+  if (state.searchResults.length === 0) {
+    state.searchCurrent = -1;
+    return;
+  }
+  state.searchCurrent = Math.min(
+    state.searchResults.length - 1,
+    Math.max(0, Math.trunc(index)),
+  );
+}
+
+/** The match the camera follows. @returns {NodeDto | null} */
+export function currentSearchMatch() {
+  return state.searchResults[state.searchCurrent] ?? null;
+}
+
+/** Paths of the authoritative result set. @returns {Set<string>} */
+export function searchResultPaths() {
+  return new Set(state.searchResults.map((node) => node.path));
+}
+
+function resetSearchState() {
+  clearSearchExtras();
+  state.searchResults = [];
+  state.searchCurrent = -1;
+  state.searchTruncated = false;
+  state.searchSkipped = 0;
+  state.searchReady = false;
+}
+
+function clearSearchExtras() {
+  for (const [path, node] of state.searchExtras) {
+    if (!isListedNode(node)) state.nodes.delete(path);
+  }
+  state.searchExtras.clear();
+}
+
+function isListedNode(node) {
+  return Boolean(state.listings.get(node.parentId)?.paths.includes(node.path));
+}
+
+/**
+ * Give a backend match the fields the renderer expects from a listing node.
+ * Size, modified time, and errors stay unknown until the inspector asks for
+ * them through `node_details`.
+ * @param {any} match
+ * @returns {NodeDto}
+ */
+function normalizeSearchNode(match) {
+  const kind = match?.kind === "folder" ? "folder" : "file";
+  return {
+    id: match?.path ?? "",
+    parentId: match?.parentId ?? null,
+    name: match?.name ?? "",
+    path: match?.path ?? "",
+    kind,
+    isSymlink: Boolean(match?.isSymlink),
+    isPackage: Boolean(match?.isPackage),
+    isHidden: Boolean(match?.isHidden),
+    hasChildren: kind === "folder" ? true : null,
+    childCount: null,
+    size: null,
+    modifiedAt: null,
+    error: null,
+  };
+}
+
+/**
  * Parent directory of a loaded node.
  * @param {string} path
  * @returns {string | null}
@@ -649,6 +799,7 @@ export function reloadAfter(moves = []) {
   state.listings = new Map();
   state.loading = new Set();
   state.editing = null;
+  resetSearchState();
   resetDetails();
 }
 
@@ -763,6 +914,8 @@ export function loadedStats() {
   let folders = 0;
   for (const [path, node] of state.nodes) {
     if (path === state.root?.path) continue;
+    // Matches merged into unopened branches are not loaded rows yet.
+    if (state.searchExtras.has(path)) continue;
     if (node.kind === "folder") folders += 1;
     else files += 1;
   }

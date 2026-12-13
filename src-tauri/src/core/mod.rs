@@ -16,6 +16,7 @@ pub mod permissions;
 pub mod plan;
 pub mod roots;
 pub mod scan;
+pub mod search;
 pub mod settings;
 pub mod undo;
 pub mod watch;

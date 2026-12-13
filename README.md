@@ -29,18 +29,21 @@ branch-group graph:
   column pitch, 12 px sibling gap, 4 px group padding). Every parent card is centred on the span
   of its direct children's cards and stays centred through expansion, collapse, fold, drag, and
   filter changes.
-- Files are visible by default. Opening a root loads files and folders down to 10 levels (1–20
-  configurable), fits the viewport to the first 4 levels (focus depth configurable), and shows a
-  load HUD with `Loaded N levels`, `Load 10 more` (batch size configurable), and `Load all` under
-  a 20-level / 10,000-node safety cap.
+- Files are visible by default. Opening a root lists only its immediate children (depth 1),
+  fits the viewport to the first 4 levels (focus depth configurable), and shows a load HUD with
+  `Loaded 1 level`, `Load 10 more` (batch size configurable), and `Load all` under a 20-level /
+  10,000-node safety cap.
 - One DOM group per directory and one inline `<svg>` for edges; real OS icons from `get_icon`;
   symlink, package, hidden, lock, and cloud badges.
 - Fold controls, lazy folder expansion, pan, wheel zoom 0.25×–2×, fit, `Cmd/Ctrl+0`, 20 px dot
   grid, and icon+name overview below 0.5×.
 - 44 px toolbar, 200 px floating sidebar with recents and status footer, 260 px inspector,
   breadcrumbs, persisted light/dark/system theme, and the v2 palette tokens.
-- Search over loaded names: dims non-matches, unfolds/expands matching ancestors, ignores the
-  files/hidden filters for matching rows, and jumps to the first match.
+- Whole-tree name search through the Rust `search_tree` command: case-insensitive substring,
+  `show_files`/`show_hidden` honoured, 500 matches and 20 levels maximum. A match in an unopened
+  branch loads and unfolds its ancestor chain, every visible match gets an accent ring, the first
+  is centred with a 350 ms camera move, and Enter/Shift+Enter cycle matches while Esc clears the
+  query, rings, and count.
 - Inspector with name, kind, path, size, modified date, permissions, symlink target, Reveal,
   Open, and Copy Path. Folder size is intentionally a placeholder until T4/T6.
 - Welcome state with Open Folder and recents; empty, all-filtered, permission-denied, and
@@ -101,11 +104,12 @@ documentation:
   channels cannot double-fire. Enabled and checked items follow selection, undo/redo, filters,
   inspector, and root state; Go → Recents is rebuilt whenever the recents list changes.
 - The node context menu keeps the nine T5 actions and adds arrow/Home/End/Enter/Tab/Escape handling.
-- Settings sheet: initial depth 1–20 (default 10), focus depth 1–20 (default 4), load batch size
-  1–20 (default 10), show files (on by default), show hidden, confirm before Trash, animations,
-  per-root automation, and reset recents. Values persist to `app_data_dir/settings.json`; an
-  older file with explicit `defaultDepth` or `showFiles` keeps those values, while missing fields
-  take the new defaults. Failed writes roll the UI back.
+- Settings sheet: focus depth 1–20 (default 4), load batch size 1–20 (default 10), show files
+  (on by default), show hidden, confirm before Trash, animations, per-root automation, and reset
+  recents. Initial depth was removed by RKS-62: opening a root always starts at depth 1 and a
+  legacy `defaultDepth` field is accepted but ignored. Values persist to
+  `app_data_dir/settings.json`; an older file with explicit `showFiles` keeps that value, while
+  missing fields take the new defaults. Failed writes roll the UI back.
 - Keyboard navigation over the visible graph in layout order: Up/Down, Left/Right
   (collapse-or-parent, expand-or-first-child), Home/End, Return rename, Space opens the inspector
   preview, Numpad Enter or Cmd/Ctrl+Down opens the item, Cmd/Ctrl+Delete trashes with confirmation,
@@ -300,6 +304,7 @@ with `#[tauri::command(async)]` so filesystem work does not block the webview lo
 | `recents` | Most-recent roots, newest first |
 | `current_root` | Root to reopen at launch, or `null` |
 | `list_children(rootId, dir)` *(async)* | One directory's sorted children + entry total |
+| `search_tree(rootId, query, showFiles, showHidden)` *(async)* | Whole-tree name search, 500 matches / 20 levels, skips unreadable directories |
 | `watch_dirs(rootId, dirs)` *(async)* | Replace the watched expanded-directory set; emits `fs-changed` |
 | `permission_hint(rootId)` | macOS TCC area hint for a root, or `null` |
 | `open_privacy_settings()` *(async)* | Open Files and Folders privacy settings (macOS) |
@@ -429,8 +434,8 @@ Use a temporary folder with nested folders, a few files, `.hidden/`, `Sample.app
 1. `cd src-tauri && cargo tauri dev`, Open Folder, and confirm the grouped columns (204/290/28).
 2. Fold/unfold a group, expand a collapsed folder, pan, zoom to both limits, press `Cmd+0`.
 3. Zoom below 50% and confirm badges/counts/chevrons disappear.
-4. Search a loaded name and confirm non-matches dim, ancestors open, and the first match is
-   centered; clear search with Escape.
+4. Search a name that exists in an unopened branch: the full path opens, the match is ringed
+   and centred, and the count is correct; Enter cycles, Esc clears the query and highlights.
 5. Toggle files and hidden; select a file and check permissions, size, modified, and Copy Path.
 6. Reveal and Open a file; with a locked folder, confirm the lock badge and permission note.
 7. Cycle light → dark → system and restart; quit and reopen to confirm the last root returns.
@@ -534,11 +539,11 @@ exercise a clean profile.
 3. Focus: use Shift+F10 for the context menu, then arrow/Home/End/Tab/Enter/Escape. Tab into the
    graph reaches one tree item, and focus returns to the affected node after rename, move, undo,
    and sheet dismissal.
-4. Settings: set initial depth 1 and reopen a folder (root only), then depth 10 (nine expanded
-   levels) with focus depth 4 and load batch size 2; toggle files, hidden, trash confirmation,
-   and animations; restart and confirm each survives. Confirm the animations toggle stops
-   transitions, and with macOS Reduce Motion on, stops them regardless. Reset recents: the next
-   launch shows the welcome screen with no recents.
+4. Settings: reopen a folder and confirm it starts at depth 1; set focus depth 4 and load batch
+   size 2; toggle files, hidden, trash confirmation, and animations; restart and confirm each
+   survives. Confirm the animations toggle stops transitions, and with macOS Reduce Motion on,
+   stops them regardless. Reset recents: the next launch shows the welcome screen with no
+   recents.
 5. First run: with a clean profile the sheet appears once; Continue/Escape/close/outside-click all
    dismiss it, `settings.json` then has `firstRunComplete: true`, and it never appears again.
 6. Accessibility: VoiceOver reads tree level/expanded/selected state, the polite announcements for
@@ -552,26 +557,49 @@ exercise a clean profile.
    FoldGraph mark on every platform.
 9. Regression: rerun the T3/T5/T6 checks above and the renderer harness below.
 
-### Graph loading and centred parents QA (RKS-46)
+### Graph loading and centred parents QA (RKS-46; loading revised by RKS-62)
 
 Create a fixture with a `EZNITY` root, two expanded child groups (`ai-video-editor` with four
 nested folders and `eznity.ai` with fourteen), plus files at every level.
 
-1. Open `EZNITY`: files and folders appear without touching the toolbar; the load HUD reads
-   `Loaded 10 levels` (or the deepest real level for a shallow tree) and the viewport is fitted to
-   levels 1–4 while deeper data is already rendered.
-2. Click `Load 10 more`: exactly one more batch is listed, the HUD count advances, and the
-   viewport keeps its pan/zoom. Click `Load all`: loading continues to 20 levels or 10,000 nodes
-   and the HUD shows the matching safety-cap note.
-3. Select rows, pan, and zoom while a batch is running; the graph stays interactive and the
+1. Open `EZNITY`: only the root's immediate children render; the load HUD reads `Loaded 1 level`
+   and the viewport is fitted to levels 1–4. No folder below depth 1 is read until it is opened.
+2. Click a folder row once: it expands, its child group fades in, and siblings reflow over
+   ~180 ms; click it again to collapse. The chevron, Left/Right, and a folded group header all
+   still expand and collapse.
+3. Click `Load 10 more`: exactly one more batch of levels is listed from the current frontier,
+   the HUD count advances, and the viewport keeps its pan/zoom. Click `Load all`: loading
+   continues to 20 levels or 10,000 nodes and the HUD shows the matching safety-cap note.
+4. Select rows, pan, and zoom while a batch is running; the graph stays interactive and the
    window never blocks.
-4. Confirm the `EZNITY` header sits at the vertical midpoint of the `ai-video-editor` and
+5. Confirm the `EZNITY` header sits at the vertical midpoint of the `ai-video-editor` and
    `eznity.ai` cards (attach a before/after screenshot), and that nested parents are centred
    recursively. Fold, unfold, expand, collapse, drag, rename, and toggle files/hidden; the
    centring recomputes with no overlapping cards.
-5. Change initial depth, focus depth, and load batch size in Settings, restart, and confirm all
-   three persist. A legacy `settings.json` with explicit `defaultDepth: 2` and
-   `showFiles: false` keeps those values.
+6. Change focus depth and load batch size in Settings, restart, and confirm both persist. A
+   legacy `settings.json` with explicit `defaultDepth: 2` and `showFiles: false` keeps
+   `showFiles: false` and ignores `defaultDepth` without rewriting it.
+
+### Lazy disclosure and whole-tree search QA (RKS-62)
+
+Build a fixture under `$TMPDIR/foldgraph-rks62` with a 10,000-file root, a `chmod 000` folder at
+depth 2, and a uniquely named file six levels deep in an unopened branch.
+
+1. Open the root: only its children paint; the HUD reads `Loaded 1 level`; no depth-2 directory
+   is read and the locked folder shows no badge until its parent is opened. First paint is under
+   200 ms in the DevTools Performance panel.
+2. Click a folder row once to expand and again to collapse; click a folded group header to unfold
+   it; the chevron and Left/Right still work; a drag past the 4 px threshold starts a move and
+   does not toggle.
+3. Fold the root group, then search the six-level name: the root unfolds, the full ancestor path
+   opens, the match is ringed and centred over ~350 ms, the load HUD catches up with the revealed
+   depth, and the count is correct. Enter and Shift+Enter cycle matches and move the camera;
+   Cmd/Ctrl+Enter still opens the selected item; Esc clears the query, rings, count, and input.
+4. Search a term with 600 matches: the status reads `500+`, the title explains the cap, and a
+   `chmod 000` directory does not fail the query.
+5. Expand and collapse a folder: siblings reflow over 160–200 ms and new groups fade in. Turn
+   Animations off (or macOS Reduce Motion on) and repeat; nothing animates. The initial root
+   load never animates.
 
 ### Packaged-app QA (T9)
 
@@ -581,6 +609,8 @@ profile; the fixture lived under `/Users/Shared/FoldGraph Demo` and contained on
 files. This is the same packaged artifact described in `docs/packaging.md`.
 
 **macOS (run here)**
+
+_This run predates RKS-62: the current build opens at depth 1, so the load HUD reads `Loaded 1 level` rather than the historical `Loaded 10 levels` below._
 
 | Check | Result |
 | --- | --- |

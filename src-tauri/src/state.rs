@@ -22,6 +22,7 @@ use crate::core::plan::{
 };
 use crate::core::roots::{RootInfo, RootRegistry};
 use crate::core::scan::{self, DirListing, GraphSnapshot, DEFAULT_ENTRY_LIMIT};
+use crate::core::search::{self, SearchResults};
 use crate::core::settings::{AppSettings, RootSettings, SettingsPatch, SettingsStore};
 use crate::core::undo::{self, UndoRecord};
 use crate::core::watch::{self, FsSink, WatchManager};
@@ -280,6 +281,23 @@ impl AppState {
 
         scan::list_children(&root, Path::new(dir), DEFAULT_ENTRY_LIMIT)
             .map_err(|error| Self::command_error("list_children", error))
+    }
+
+    /// Walk the whole root for a case-insensitive name match. Runs on the
+    /// command's worker thread; the renderer drops stale generations.
+    pub fn search_tree(
+        &self,
+        root_id: &str,
+        query: &str,
+        show_files: bool,
+        show_hidden: bool,
+    ) -> Result<SearchResults, String> {
+        let root_path = self.root_path(root_id)?;
+        let root =
+            RootDir::new(&root_path).map_err(|error| Self::command_error("search_tree", error))?;
+
+        search::search_tree(&root, query, show_files, show_hidden)
+            .map_err(|error| Self::command_error("search_tree", error))
     }
 
     /// Replace the watch set for one root with the root plus the eligible

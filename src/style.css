@@ -681,6 +681,11 @@ html[data-platform="macos"] .toolbar {
   transition: none;
 }
 
+/* The camera uses requestAnimationFrame; the CSS transition would fight it. */
+.world.is-camera-animating {
+  transition: none;
+}
+
 .edge-layer {
   position: absolute;
   top: 0;
@@ -830,6 +835,7 @@ html[data-platform="macos"] .toolbar {
 .file-row.is-match {
   background: var(--secondary-container);
   color: var(--on-secondary-container);
+  box-shadow: inset 0 0 0 1.5px var(--macos-blue);
 }
 
 .file-row.is-dimmed {
@@ -1529,6 +1535,13 @@ html[data-platform="macos"] .toolbar {
 
 .file-row.is-primary {
   box-shadow: inset 0 0 0 1.5px var(--macos-blue);
+}
+
+/* Search matches stay ringed; the current match gets the stronger accent. */
+.file-row.is-search-current {
+  background: var(--selection-fill);
+  color: var(--primary);
+  box-shadow: inset 0 0 0 2px var(--primary);
 }
 
 .dir-group.is-primary {

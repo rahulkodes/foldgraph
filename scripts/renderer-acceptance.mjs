@@ -137,6 +137,25 @@ const DEEP_ROOT = {
 };
 const DP = DEEP_ROOT.path;
 
+const CAP_ROOT = {
+  rootId: "root-cap",
+  path: "/Users/tester/cap",
+  name: "cap",
+  lastOpenedAt: 1765000000,
+};
+const CP = CAP_ROOT.path;
+
+/** 501 matching files so the 500-result cap and `500+` label are exercised. */
+const CAP_FIXTURE = {
+  [CP]: Array.from({ length: 501 }, (_, index) =>
+    node({
+      parentId: CP,
+      name: `cap-${String(index).padStart(4, "0")}.txt`,
+      path: `${CP}/cap-${String(index).padStart(4, "0")}.txt`,
+    }),
+  ),
+};
+
 /** A 24-level chain so Load more batches and the 20-level cap are exercised. */
 const DEEP_FIXTURE = (() => {
   const fixture = {};
@@ -174,6 +193,7 @@ const DEEP_FIXTURE = (() => {
 
 /** Fake command bus installed before the app modules run. */
 function installStub({ fixture, ROOT }) {
+  const LISTING_PAGE = 500;
   const calls = {
     invoke: [],
     plans: [],
@@ -183,6 +203,7 @@ function installStub({ fixture, ROOT }) {
     lists: [],
     watches: [],
     menuStates: [],
+    searches: [],
     privacy: 0,
   };
   const listeners = new Map();
@@ -389,6 +410,50 @@ function installStub({ fixture, ROOT }) {
     return `${stem} 100${extension}`;
   }
 
+  /**
+   * Bounded name search over the fake tree, matching `search_tree`'s filters,
+   * caps, and level order.
+   */
+  function searchTree(query, showFiles, showHidden) {
+    const needle = String(query ?? "").trim().toLowerCase();
+    const matches = [];
+    let truncated = false;
+    if (!needle) return { matches, truncated, skipped: 0 };
+    const queue = [{ dir: ROOT.path, depth: 0 }];
+    while (queue.length > 0) {
+      const { dir, depth } = queue.shift();
+      for (const node of dirs[dir] ?? []) {
+        if (node.isHidden && !showHidden) continue;
+        const isFolder = node.kind === "folder";
+        if ((showFiles || isFolder) && node.name.toLowerCase().includes(needle)) {
+          if (matches.length >= 500) {
+            truncated = true;
+            queue.length = 0;
+            break;
+          }
+          matches.push({
+            path: node.path,
+            parentId: node.parentId ?? dir,
+            name: node.name,
+            kind: node.kind,
+            isSymlink: Boolean(node.isSymlink),
+            isPackage: Boolean(node.isPackage),
+            isHidden: Boolean(node.isHidden),
+          });
+        }
+        if (
+          isFolder &&
+          !node.isSymlink &&
+          !node.isPackage &&
+          depth < 19
+        ) {
+          queue.push({ dir: node.path, depth: depth + 1 });
+        }
+      }
+    }
+    return { matches, truncated, skipped: 0 };
+  }
+
   function applyStep(step) {
     const operation = step.operation;
     if (operation.kind === "move") {
@@ -548,8 +613,22 @@ function installStub({ fixture, ROOT }) {
         if (failures.has(args.dir)) throw new Error(failures.get(args.dir));
         const nodes = dirs[args.dir];
         if (!nodes) throw new Error(`unknown dir: ${args.dir}`);
-        return { nodes, total: nodes.length, truncated: false };
+        // Mirror the Rust default page size so a match past the first page has
+        // to come through the search-extras merge, as it does in production.
+        const page = nodes.slice(0, LISTING_PAGE);
+        return {
+          nodes: page,
+          total: nodes.length,
+          truncated: nodes.length > page.length,
+        };
       }
+      case "search_tree":
+        calls.searches.push({
+          query: args.query,
+          showFiles: args.showFiles,
+          showHidden: args.showHidden,
+        });
+        return searchTree(args.query, args.showFiles, args.showHidden);
       case "watch_dirs":
         calls.watches.push({ rootId: args.rootId, dirs: args.dirs });
         return null;
@@ -712,6 +791,12 @@ async function runPass(deviceScaleFactor) {
   await page.addInitScript(installStub, { fixture: FIXTURE, ROOT });
   await page.goto(`http://127.0.0.1:${port}/index.html`);
   await page.waitForSelector(`[data-path="${R}/Work"]`, { timeout: 15000 });
+  // RKS-62: opening a root is lazy, so expand the two shared folders the
+  // interaction checks below expect to be open.
+  await page.click(`.file-row[data-path="${R}/Work"]`);
+  await page.waitForSelector(`.dir-group[data-path="${R}/Work"]`, { timeout: 5000 });
+  await page.click(`.file-row[data-path="${R}/Photos"]`);
+  await page.waitForSelector(`.dir-group[data-path="${R}/Photos"]`, { timeout: 5000 });
   await page.waitForTimeout(300);
 
   const prefix = `dpr${deviceScaleFactor}`;
@@ -1522,6 +1607,30 @@ async function runPass(deviceScaleFactor) {
     ),
   );
 
+  // RKS-62: clicking a folded accordion header unfolds the branch.
+  await foldButton();
+  await page.keyboard.press("Space");
+  await page.waitForTimeout(120);
+  await page.click(`.dir-group[data-path="${workPath}"] .dir-group__title`);
+  await page.waitForTimeout(120);
+  const headerUnfolded = await page.evaluate(
+    (path) => ({
+      folded: window.foldgraph.state.folded.has(path),
+      expanded: window.foldgraph.state.expanded.has(path),
+      rows: document.querySelectorAll(
+        `.dir-group[data-path="${path}"] .file-row`,
+      ).length,
+    }),
+    workPath,
+  );
+  check(
+    `${prefix}: clicking a folded group header unfolds the branch`,
+    headerUnfolded.folded === false &&
+      headerUnfolded.expanded === true &&
+      headerUnfolded.rows > 0,
+    headerUnfolded,
+  );
+
   // Cmd/Ctrl+Delete asks before trashing; Escape cancels the confirm sheet.
   await focusTreeRow(workPath);
   await page.keyboard.press("ArrowDown");
@@ -1999,11 +2108,11 @@ async function runPass(deviceScaleFactor) {
     ),
   }));
   check(
-    `${prefix}: native Settings menu opens the view controls (three 1–20 selects)`,
+    `${prefix}: native Settings menu opens the view controls (two 1–20 selects, no initial depth)`,
     settingsView.title === "Settings" &&
-      settingsView.selects.length === 3 &&
+      settingsView.selects.length === 2 &&
       settingsView.selects.every((count) => count === 20) &&
-      settingsView.rows.some((label) => label === "Initial depth") &&
+      !settingsView.rows.some((label) => label === "Initial depth") &&
       settingsView.rows.some((label) => label === "Focus depth") &&
       settingsView.rows.some((label) => label === "Load batch size") &&
       settingsView.rows.some((label) => label === "Show files") &&
@@ -2090,6 +2199,8 @@ async function runPass(deviceScaleFactor) {
     moreText: document.getElementById("btn-load-more")?.textContent ?? "",
     moreDisabled: document.getElementById("btn-load-more")?.disabled,
     allDisabled: document.getElementById("btn-load-all")?.disabled,
+    listed: window.__TAURI_CALLS__.lists.map((call) => call.dir),
+    animations: document.getAnimations().length,
   }));
   check(
     `${prefix}: a fresh profile shows files by default`,
@@ -2099,15 +2210,402 @@ async function runPass(deviceScaleFactor) {
     defaultsView,
   );
   check(
-    `${prefix}: load HUD reports the fully loaded depth and disables at the leaf`,
+    `${prefix}: opening a root reads only depth 1 and reports Loaded 1 level`,
     defaultsView.loadHidden === false &&
-      defaultsView.loadLabel === "Loaded 3 levels" &&
+      defaultsView.loadLabel === "Loaded 1 level" &&
       defaultsView.moreText === "Load 10 more" &&
-      defaultsView.moreDisabled === true &&
-      defaultsView.allDisabled === true,
+      defaultsView.moreDisabled === false &&
+      defaultsView.allDisabled === false &&
+      defaultsView.listed.length === 1 &&
+      defaultsView.listed[0] === R &&
+      defaultsView.animations === 0,
     defaultsView,
   );
+
+  // RKS-62: a backend match in an unopened branch is revealed, ringed, centred,
+  // and cleared with Escape.
+  const searchPath = `${R}/Photos/shot.png`;
+  await defaultsPage.fill("#search-input", "shot.png");
+  await defaultsPage.waitForFunction(
+    (path) => {
+      const row = document.querySelector(`[data-path="${path}"]`);
+      return (
+        document.getElementById("search-status")?.textContent === "1" &&
+        row?.classList.contains("is-match") &&
+        row.classList.contains("is-search-current")
+      );
+    },
+    searchPath,
+    { timeout: 8000 },
+  );
+  const searchView = await defaultsPage.evaluate((path) => {
+    const row = document.querySelector(`[data-path="${path}"]`);
+    return {
+      status: document.getElementById("search-status")?.textContent ?? "",
+      match: row?.classList.contains("is-match") === true,
+      current: row?.classList.contains("is-search-current") === true,
+      searches: window.__TAURI_CALLS__.searches,
+      lists: window.__TAURI_CALLS__.lists.map((call) => call.dir),
+    };
+  }, searchPath);
+  check(
+    `${prefix}: whole-tree search reveals an unopened match and marks it current`,
+    searchView.status === "1" &&
+      searchView.match &&
+      searchView.current &&
+      searchView.searches.at(-1)?.query === "shot.png" &&
+      searchView.searches.at(-1)?.showFiles === true &&
+      searchView.lists.includes(`${R}/Photos`),
+    searchView,
+  );
+
+  await defaultsPage.focus("#search-input");
+  await defaultsPage.keyboard.press("Escape");
+  await defaultsPage.waitForFunction(
+    () =>
+      document.getElementById("search-status")?.hidden === true &&
+      document.querySelectorAll(".is-match").length === 0 &&
+      document.getElementById("search-input")?.value === "",
+    undefined,
+    { timeout: 5000 },
+  );
+  check(
+    `${prefix}: Escape clears the search count, rings, and query`,
+    await defaultsPage.evaluate(
+      () =>
+        document.getElementById("search-input")?.value === "" &&
+        document.querySelectorAll(".is-match, .is-search-current").length === 0,
+    ),
+  );
+
+  // RKS-62: one click opens a folder row, a second click closes it.
+  await defaultsPage.click(`.file-row[data-path="${R}/Work"]`);
+  await defaultsPage.waitForSelector(`.dir-group[data-path="${R}/Work"]`, {
+    timeout: 5000,
+  });
+  const singleClickOpen = await defaultsPage.evaluate(
+    (path) => Boolean(document.querySelector(`.dir-group[data-path="${path}"]`)),
+    `${R}/Work`,
+  );
+  await defaultsPage.click(`.file-row[data-path="${R}/Work"]`);
+  await defaultsPage.waitForFunction(
+    (path) => !document.querySelector(`.dir-group[data-path="${path}"]`),
+    `${R}/Work`,
+    { timeout: 5000 },
+  );
+  check(
+    `${prefix}: single click toggles a folder row open and closed`,
+    singleClickOpen === true,
+  );
+
+  // RKS-62: Enter / Shift+Enter cycle the current match and Esc clears it.
+  await defaultsPage.fill("#search-input", "txt");
+  await defaultsPage.waitForFunction(
+    () =>
+      window.foldgraph.state.searchReady &&
+      window.foldgraph.state.searchResults.length > 2,
+    undefined,
+    { timeout: 8000 },
+  );
+  const cycleStart = await defaultsPage.evaluate(() => ({
+    count: window.foldgraph.state.searchResults.length,
+    first: window.foldgraph.state.searchResults[0].path,
+    second: window.foldgraph.state.searchResults[1].path,
+    current: document.querySelector(".is-search-current")?.dataset.path ?? null,
+  }));
+  await defaultsPage.press("#search-input", "Enter");
+  await defaultsPage.waitForFunction(
+    (second) =>
+      window.foldgraph.state.searchCurrent === 1 &&
+      document.querySelector(".is-search-current")?.dataset.path === second,
+    cycleStart.second,
+    { timeout: 8000 },
+  );
+  const cycleNext = await defaultsPage.evaluate(() => ({
+    index: window.foldgraph.state.searchCurrent,
+    current: document.querySelector(".is-search-current")?.dataset.path ?? null,
+  }));
+  await defaultsPage.press("#search-input", "Shift+Enter");
+  await defaultsPage.waitForFunction(
+    (first) =>
+      window.foldgraph.state.searchCurrent === 0 &&
+      document.querySelector(".is-search-current")?.dataset.path === first,
+    cycleStart.first,
+    { timeout: 8000 },
+  );
+  check(
+    `${prefix}: Enter and Shift+Enter cycle the current search match`,
+    cycleStart.count > 2 &&
+      cycleStart.current === cycleStart.first &&
+      cycleNext.index === 1 &&
+      cycleNext.current === cycleStart.second,
+    { cycleStart, cycleNext },
+  );
+
+  // RKS-62 review: Cmd/Ctrl+Enter keeps its "open the selection" meaning while
+  // a query has results; only plain Enter cycles.
+  await defaultsPage.click(`.file-row[data-path="${R}/one.txt"]`);
+  const beforeModEnter = await defaultsPage.evaluate((path) => ({
+    opens: window.__TAURI_CALLS__.invoke.filter((name) => name === "open_path")
+      .length,
+    current: window.foldgraph.state.searchCurrent,
+    selected: window.foldgraph.state.selected === path,
+  }), `${R}/one.txt`);
+  await defaultsPage.keyboard.press("Control+Enter");
+  await defaultsPage.waitForFunction(
+    (before) =>
+      window.__TAURI_CALLS__.invoke.filter((name) => name === "open_path")
+        .length > before,
+    beforeModEnter.opens,
+    { timeout: 5000 },
+  );
+  const modEnter = await defaultsPage.evaluate((path) => ({
+    opens: window.__TAURI_CALLS__.invoke.filter((name) => name === "open_path")
+      .length,
+    current: window.foldgraph.state.searchCurrent,
+    selected: window.foldgraph.state.selected === path,
+  }), `${R}/one.txt`);
+  check(
+    `${prefix}: Cmd/Ctrl+Enter opens the selection instead of cycling matches`,
+    beforeModEnter.selected &&
+      modEnter.opens > beforeModEnter.opens &&
+      modEnter.current === beforeModEnter.current &&
+      modEnter.selected,
+    { beforeModEnter, modEnter },
+  );
+
+  await defaultsPage.press("#search-input", "Escape");
+  await defaultsPage.waitForFunction(
+    () =>
+      window.foldgraph.state.searchResults.length === 0 &&
+      document.querySelectorAll(".is-search-current").length === 0,
+    undefined,
+    { timeout: 5000 },
+  );
+  check(
+    `${prefix}: Escape after cycling clears the current ring and result set`,
+    await defaultsPage.evaluate(
+      () =>
+        window.foldgraph.state.searchResults.length === 0 &&
+        window.foldgraph.state.searchCurrent === -1,
+    ),
+  );
+
+  // RKS-62: expand/collapse reflows via WAAPI (160–200 ms), and reduced motion
+  // or the animations setting turns those calls off.
+  async function collectGroupAnimations(path) {
+    return defaultsPage.evaluate(async (togglePath) => {
+      const calls = [];
+      const original = Element.prototype.animate;
+      Element.prototype.animate = function (...args) {
+        calls.push(Number(args[1]?.duration) || 0);
+        return original.apply(this, args);
+      };
+      const row = document.querySelector(`.file-row[data-path="${togglePath}"]`);
+      const before = row?.classList.contains("is-expanded") === true;
+      row?.click();
+      await new Promise((resolve) => setTimeout(resolve, 80));
+      Element.prototype.animate = original;
+      const afterRow = document.querySelector(
+        `.file-row[data-path="${togglePath}"]`,
+      );
+      return {
+        calls,
+        before,
+        after: afterRow?.classList.contains("is-expanded") === true,
+      };
+    }, path);
+  }
+
+  const motionOn = await collectGroupAnimations(`${R}/Work`);
+  check(
+    `${prefix}: expand/collapse reflows groups over 160–200 ms`,
+    motionOn.before !== motionOn.after &&
+      motionOn.calls.some((duration) => duration >= 160 && duration <= 200),
+    motionOn,
+  );
+
+  await defaultsPage.emulateMedia({ reducedMotion: "reduce" });
+  const motionReduced = await collectGroupAnimations(`${R}/Work`);
+  await defaultsPage.emulateMedia({ reducedMotion: "no-preference" });
+  check(
+    `${prefix}: reduced motion turns the group reflow off`,
+    motionReduced.before !== motionReduced.after &&
+      motionReduced.calls.length === 0,
+    motionReduced,
+  );
+
+  await defaultsPage.evaluate(() => {
+    document.documentElement.dataset.animations = "off";
+  });
+  const motionOff = await collectGroupAnimations(`${R}/Work`);
+  await defaultsPage.evaluate(() => {
+    document.documentElement.dataset.animations = "on";
+  });
+  check(
+    `${prefix}: the animations setting turns the group reflow off`,
+    motionOff.before !== motionOff.after && motionOff.calls.length === 0,
+    motionOff,
+  );
   await defaultsPage.close();
+
+  // RKS-62 review: a folded root must still reveal a deep match, and the
+  // reveal must refresh the depth HUD the batch loader owns.
+  const foldPage = await browser.newPage({
+    viewport: { width: 1600, height: 1000 },
+    deviceScaleFactor,
+  });
+  await foldPage.addInitScript(installStub, { fixture: FIXTURE, ROOT });
+  await foldPage.goto(`http://127.0.0.1:${port}/index.html?defaults=1`);
+  await foldPage.waitForSelector(`[data-path="${R}/one.txt"]`, {
+    timeout: 10000,
+  });
+  await foldPage.click(`.dir-group[data-path="${R}"] .dir-group__fold`);
+  await foldPage.waitForFunction(
+    (rootPath) =>
+      window.foldgraph.state.folded.has(rootPath) &&
+      document
+        .querySelector(`.dir-group[data-path="${rootPath}"]`)
+        ?.classList.contains("is-folded") === true,
+    R,
+    { timeout: 5000 },
+  );
+  const foldedBefore = await foldPage.evaluate(() => ({
+    transform: document.querySelector(".world")?.style.transform ?? "",
+    depth: document.getElementById("load-depth-label")?.textContent ?? "",
+  }));
+  const foldedSearchPath = `${R}/Photos/shot.png`;
+  await foldPage.fill("#search-input", "shot.png");
+  await foldPage.waitForFunction(
+    (path) =>
+      document.getElementById("search-status")?.textContent === "1" &&
+      document
+        .querySelector(`[data-path="${path}"]`)
+        ?.classList.contains("is-search-current") === true,
+    foldedSearchPath,
+    { timeout: 10000 },
+  );
+  await foldPage.waitForTimeout(500);
+  const foldedReveal = await foldPage.evaluate(
+    (path) => {
+      const row = document.querySelector(`[data-path="${path}"]`);
+      return {
+        rendered: row !== null,
+        current: row?.classList.contains("is-search-current") === true,
+        rootFolded: window.foldgraph.state.folded.has(window.foldgraph.state.root.path),
+        status: document.getElementById("search-status")?.textContent ?? "",
+        depth: document.getElementById("load-depth-label")?.textContent ?? "",
+        transform: document.querySelector(".world")?.style.transform ?? "",
+      };
+    },
+    foldedSearchPath,
+  );
+  check(
+    `${prefix}: a folded root still reveals and focuses a deep match, and the depth HUD catches up`,
+    foldedReveal.rendered &&
+      foldedReveal.current &&
+      foldedReveal.rootFolded === false &&
+      foldedReveal.status === "1" &&
+      foldedReveal.depth === "Loaded 2 levels" &&
+      foldedReveal.depth !== foldedBefore.depth &&
+      foldedReveal.transform !== foldedBefore.transform,
+    { foldedBefore, foldedReveal },
+  );
+
+  // RKS-62 review: Fit (and the zoom buttons) must stop an in-flight reveal
+  // camera move instead of letting a stale rAF overwrite the new transform.
+  const cameraGuard = await foldPage.evaluate(async (path) => {
+    const view = window.foldgraph.graph;
+    const world = document.querySelector(".world");
+    view.focusPath(path, { animate: true, duration: 1000 });
+    await new Promise((resolve) => requestAnimationFrame(resolve));
+    view.fit();
+    const atFit = world.style.transform;
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    return { atFit, later: world.style.transform };
+  }, foldedSearchPath);
+  check(
+    `${prefix}: Fit cancels an in-flight search camera move`,
+    cameraGuard.atFit === cameraGuard.later,
+    cameraGuard,
+  );
+  await foldPage.close();
+
+  // RKS-62: the 500-result cap is visible as `500+` with an explanatory title.
+  const capPage = await browser.newPage({
+    viewport: { width: 1600, height: 1000 },
+    deviceScaleFactor,
+  });
+  await capPage.addInitScript(installStub, {
+    fixture: CAP_FIXTURE,
+    ROOT: CAP_ROOT,
+  });
+  await capPage.goto(`http://127.0.0.1:${port}/index.html?defaults=1`);
+  await capPage.waitForSelector(`[data-path="${CP}/cap-0000.txt"]`, {
+    timeout: 10000,
+  });
+  await capPage.fill("#search-input", "cap-");
+  await capPage.waitForFunction(
+    () => document.getElementById("search-status")?.textContent === "500+",
+    undefined,
+    { timeout: 15000 },
+  );
+  const capView = await capPage.evaluate(() => ({
+    status: document.getElementById("search-status")?.textContent ?? "",
+    title: document.getElementById("search-status")?.title ?? "",
+    count: window.foldgraph.state.searchResults.length,
+    truncated: window.foldgraph.state.searchTruncated,
+    current: document.querySelectorAll(".is-search-current").length,
+  }));
+  check(
+    `${prefix}: the 500-result cap reports 500+ and explains the truncation`,
+    capView.status === "500+" &&
+      capView.count === 500 &&
+      capView.truncated === true &&
+      capView.title.includes("first 500") &&
+      capView.current === 1,
+    capView,
+  );
+
+  // RKS-62 review: a match past the listing page merges in from the backend
+  // result set instead of being dropped with the unlisted rows.
+  const extraPath = `${CP}/cap-0500.txt`;
+  await capPage.fill("#search-input", "cap-0500.txt");
+  await capPage.waitForFunction(
+    (path) =>
+      document
+        .querySelector(`[data-path="${path}"]`)
+        ?.classList.contains("is-search-current") === true,
+    extraPath,
+    { timeout: 15000 },
+  );
+  const extrasView = await capPage.evaluate((path) => {
+    const row = document.querySelector(`[data-path="${path}"]`);
+    const listing = window.foldgraph.state.listings.get(
+      window.foldgraph.state.root.path,
+    );
+    return {
+      status: document.getElementById("search-status")?.textContent ?? "",
+      match: row?.classList.contains("is-match") === true,
+      current: row?.classList.contains("is-search-current") === true,
+      extra: window.foldgraph.store.state.searchExtras.has(path),
+      listingCount: listing?.paths?.length ?? 0,
+      listingTruncated: listing?.truncated === true,
+      listed: listing?.paths?.includes(path) === true,
+    };
+  }, extraPath);
+  check(
+    `${prefix}: a match past the 500-entry listing page merges in as a search extra`,
+    extrasView.status === "1" &&
+      extrasView.match &&
+      extrasView.current &&
+      extrasView.extra &&
+      extrasView.listingCount === 500 &&
+      extrasView.listingTruncated === true &&
+      extrasView.listed === false,
+    extrasView,
+  );
+  await capPage.close();
 
   // Deep tree: Load 10 more adds exactly one batch, then the level cap stops it.
   const batchPage = await browser.newPage({
@@ -2120,7 +2618,7 @@ async function runPass(deviceScaleFactor) {
   });
   await batchPage.goto(`http://127.0.0.1:${port}/index.html?batch=1`);
   await batchPage.waitForFunction(
-    () => document.getElementById("load-depth-label")?.textContent === "Loaded 5 levels",
+    () => document.getElementById("load-depth-label")?.textContent === "Loaded 1 level",
     undefined,
     { timeout: 15000 },
   );
@@ -2131,7 +2629,7 @@ async function runPass(deviceScaleFactor) {
   }));
   await batchPage.click("#btn-load-more");
   await batchPage.waitForFunction(
-    () => document.getElementById("load-depth-label")?.textContent === "Loaded 15 levels",
+    () => document.getElementById("load-depth-label")?.textContent === "Loaded 11 levels",
     undefined,
     { timeout: 15000 },
   );
@@ -2154,10 +2652,10 @@ async function runPass(deviceScaleFactor) {
   }));
   check(
     `${prefix}: Load more adds exactly one batch and updates the count`,
-    batchStart.label === "Loaded 5 levels" &&
+    batchStart.label === "Loaded 1 level" &&
       batchStart.more === "Load 10 more" &&
       batchStart.moreDisabled === false &&
-      batchSecond.label === "Loaded 15 levels" &&
+      batchSecond.label === "Loaded 11 levels" &&
       batchSecond.moreDisabled === false,
     { batchStart, batchSecond },
   );
@@ -2183,7 +2681,7 @@ async function runPass(deviceScaleFactor) {
   });
   await allPage.goto(`http://127.0.0.1:${port}/index.html?all=1`);
   await allPage.waitForFunction(
-    () => document.getElementById("load-depth-label")?.textContent === "Loaded 5 levels",
+    () => document.getElementById("load-depth-label")?.textContent === "Loaded 1 level",
     undefined,
     { timeout: 15000 },
   );
