@@ -49,6 +49,13 @@ fn default_true() -> bool {
     true
 }
 
+/// Current settings document version.
+///
+/// Version 0 means the file predates settings versioning, which is the same as
+/// "written before RKS-46 changed the `show_files` default". [`SettingsStore::load`]
+/// upgrades such a profile once and stamps this version.
+pub const CURRENT_SETTINGS_VERSION: u32 = 1;
+
 /// The on-disk settings document.
 ///
 /// Every field has a serde default so a file written by an older or newer
@@ -56,6 +63,9 @@ fn default_true() -> bool {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SettingsData {
+    /// Document version; an unversioned file reads as 0 (legacy).
+    #[serde(default)]
+    pub settings_version: u32,
     #[serde(default)]
     pub automation_roots: Vec<String>,
     #[serde(default = "default_depth")]
@@ -79,6 +89,7 @@ pub struct SettingsData {
 impl Default for SettingsData {
     fn default() -> Self {
         Self {
+            settings_version: CURRENT_SETTINGS_VERSION,
             automation_roots: Vec::new(),
             default_depth: DEFAULT_DEPTH,
             focus_depth: DEFAULT_FOCUS_DEPTH,
@@ -193,6 +204,11 @@ pub struct SettingsStore {
 
 impl SettingsStore {
     /// Load settings, treating a missing or unreadable file as the defaults.
+    ///
+    /// A profile written before settings were versioned carries the old
+    /// `showFiles: false` default rather than a user choice, so it is upgraded
+    /// once to show files. The stamped version stops the migration from running
+    /// again, which lets a later Show files toggle win.
     pub fn load(app_data_dir: &Path) -> Self {
         let file = app_data_dir.join(SETTINGS_FILE);
         let mut data = fs::read(&file)
@@ -208,8 +224,22 @@ impl SettingsStore {
         data.load_batch_size = data
             .load_batch_size
             .clamp(MIN_LOAD_BATCH_SIZE, MAX_LOAD_BATCH_SIZE);
+
+        let migrated = data.settings_version < CURRENT_SETTINGS_VERSION;
+        if migrated {
+            data.show_files = true;
+            data.settings_version = CURRENT_SETTINGS_VERSION;
+        }
         let roots = roots_from(&data);
-        Self { file, data, roots }
+        let store = Self { file, data, roots };
+        if migrated {
+            // Best effort: memory is migrated either way, so a failed write only
+            // means the upgrade is retried on the next launch.
+            if let Ok(write) = store.write_snapshot() {
+                let _ = write.write();
+            }
+        }
+        store
     }
 
     /// Canonical-path keys of the roots with automation enabled.

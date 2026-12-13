@@ -38,6 +38,7 @@ const ICON_CONCURRENCY = 8;
  * @property {string | null} error
  * @property {number} total
  * @property {boolean} truncated
+ * @property {boolean} heavyGuard
  * @property {GroupModel[]} children
  */
 
@@ -69,8 +70,10 @@ function measure(group, editing) {
   const rows = group.rows.length;
   const note = noteFor(group);
   const editorSlot = editing?.kind === "new" && editing.dir === group.path;
-  const summarySlot = group.moreCount > 0 ? 1 : 0;
-  const slots = rows + summarySlot + (note ? 1 : 0) + (editorSlot ? 1 : 0);
+  const summarySlot = showsMore(group) ? 1 : 0;
+  // The heavy warning is two lines: what the folder is and its Load all action.
+  const noteSlots = note ? (note.kind === "heavy" ? 2 : 1) : 0;
+  const slots = rows + summarySlot + noteSlots + (editorSlot ? 1 : 0);
   const ownHeight = group.folded
     ? HEADER_HEIGHT
     : HEADER_HEIGHT + GROUP_PADDING * 2 + slots * ROW_HEIGHT;
@@ -158,6 +161,16 @@ function place(measured, x, y, groups, rows, edges) {
 }
 
 /**
+ * True when the card renders the `+N more` summary row. A guarded heavy folder
+ * never shows it: its warning carries the total and the Load all action, and
+ * the layout must not reserve the pill's slot either.
+ * @param {GroupModel} group
+ */
+export function showsMore(group) {
+  return !group.heavyGuard && group.moreCount > 0;
+}
+
+/**
  * A one-line state in place of rows: loading, empty, filtered, or an error.
  * @param {GroupModel} group
  */
@@ -168,6 +181,14 @@ export function noteFor(group) {
       kind: isPermissionError(group.error) ? "permission" : "error",
       text: isPermissionError(group.error) ? "Permission denied" : friendly.message,
       retry: true,
+    };
+  }
+  if (group.heavyGuard) {
+    return {
+      kind: "heavy",
+      text: "This folder can contain thousands of items.",
+      total: group.total,
+      loadAll: true,
     };
   }
   if (!group.listing?.loaded) {
@@ -197,6 +218,7 @@ export function noteFor(group) {
  * @param {(path: string, expanded: boolean) => void} options.onToggleExpand
  * @param {(path: string) => void} options.onToggleFold
  * @param {(dir: string) => void} options.onRetry
+ * @param {(path: string) => void} [options.onLoadAll]
  * @param {() => void} options.onBackgroundClick
  * @param {(path: string) => void} [options.onRenameRequested]
  * @param {(path: string, value: string) => void} [options.onRenameCommit]
@@ -218,6 +240,7 @@ export function createGraphView(options) {
     onToggleExpand,
     onToggleFold,
     onRetry,
+    onLoadAll,
     onBackgroundClick,
     onRenameRequested,
     onRenameCommit,
@@ -711,7 +734,7 @@ export function createGraphView(options) {
     body.className = "dir-group__body";
     body.setAttribute("role", "group");
     for (const row of group.rows) body.appendChild(buildRowElement(row, group));
-    if (group.moreCount > 0) body.appendChild(buildMoreElement(group));
+    if (showsMore(group)) body.appendChild(buildMoreElement(group));
     if (editing?.kind === "new" && editing.dir === group.path) {
       body.appendChild(buildNewFolderRow(group));
     }
@@ -911,6 +934,40 @@ export function createGraphView(options) {
     const element = document.createElement("div");
     element.className = `group-note group-note--${note.kind}`;
     element.setAttribute("role", "note");
+
+    if (note.kind === "heavy") {
+      const head = document.createElement("div");
+      head.className = "group-note__head";
+      const glyph = document.createElement("span");
+      glyph.className = "group-note__icon";
+      glyph.innerHTML = iconSvg("alert", 13);
+      const text = document.createElement("span");
+      text.className = "group-note__text";
+      text.textContent = note.text;
+      head.append(glyph, text);
+
+      const foot = document.createElement("div");
+      foot.className = "group-note__foot";
+      const count = document.createElement("span");
+      count.className = "group-note__count";
+      count.textContent = `${note.total} ${note.total === 1 ? "item" : "items"}`;
+      const loadAll = document.createElement("button");
+      loadAll.type = "button";
+      loadAll.className = "group-note__action";
+      loadAll.textContent = "Load all";
+      loadAll.title = `List every item in ${group.node.name}`;
+      loadAll.setAttribute(
+        "aria-label",
+        `Load all ${note.total} items in ${group.node.name}`,
+      );
+      loadAll.addEventListener("click", (event) => {
+        event.stopPropagation();
+        onLoadAll?.(group.path);
+      });
+      foot.append(count, loadAll);
+      element.append(head, foot);
+      return element;
+    }
 
     const glyph = document.createElement("span");
     glyph.className = "group-note__icon";

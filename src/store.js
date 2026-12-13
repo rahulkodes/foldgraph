@@ -10,6 +10,7 @@
  * @property {"folder" | "file"} kind
  * @property {boolean} isSymlink
  * @property {boolean} isPackage
+ * @property {boolean} heavy
  * @property {boolean} isHidden
  * @property {boolean | null} hasChildren
  * @property {number | null} childCount
@@ -40,6 +41,8 @@ export const state = {
   listings: new Map(),
   /** @type {Set<string>} */
   expanded: new Set(),
+  /** Heavy folders the user loaded in full this session (RKS-64). @type {Set<string>} */
+  deepLoaded: new Set(),
   /** @type {Set<string>} */
   folded: new Set(),
   /** @type {Set<string>} */
@@ -120,6 +123,7 @@ export function setRoot(root) {
   state.nodes = new Map();
   state.listings = new Map();
   state.expanded = new Set();
+  state.deepLoaded = new Set();
   state.folded = new Set();
   state.loading = new Set();
   state.selected = null;
@@ -143,6 +147,7 @@ export function clearRoot() {
   state.nodes = new Map();
   state.listings = new Map();
   state.expanded = new Set();
+  state.deepLoaded = new Set();
   state.folded = new Set();
   state.loading = new Set();
   state.selected = null;
@@ -169,6 +174,7 @@ export function rootNode() {
     kind: "folder",
     isSymlink: false,
     isPackage: false,
+    heavy: false,
     isHidden: state.root.name.startsWith("."),
     hasChildren: null,
     childCount: null,
@@ -229,6 +235,7 @@ const NODE_FIELDS = [
   "kind",
   "isSymlink",
   "isPackage",
+  "heavy",
   "isHidden",
   "hasChildren",
   "childCount",
@@ -310,7 +317,13 @@ export function forgetSubtree(path) {
   for (const key of [...state.listings.keys()]) {
     if (key === path || isDescendant(key, path)) state.listings.delete(key);
   }
-  for (const set of [state.expanded, state.folded, state.loading, state.blocked]) {
+  for (const set of [
+    state.expanded,
+    state.folded,
+    state.loading,
+    state.blocked,
+    state.deepLoaded,
+  ]) {
     for (const item of [...set]) {
       if (item === path || isDescendant(item, path)) set.delete(item);
     }
@@ -379,6 +392,22 @@ export function toggleFolded(path) {
 /** Whether a row can lazily load children. Symlinks and packages never do. */
 export function canExpand(node) {
   return Boolean(node) && node.kind === "folder" && !node.isSymlink && !node.isPackage;
+}
+
+/**
+ * True when a folder is heavy (generated or vendored: `node_modules`, `.git`,
+ * `target`, …) and has not been loaded in full this session. A guarded folder
+ * keeps its preview rows even while selected and only lists on **Load all**.
+ * @param {string} path
+ */
+export function isHeavyGuarded(path) {
+  const node = state.nodes.get(path);
+  return Boolean(node?.heavy) && !state.deepLoaded.has(path);
+}
+
+/** Remember that the user loaded a heavy folder in full for this session. */
+export function markDeepLoaded(path) {
+  state.deepLoaded.add(path);
 }
 
 /**
@@ -693,6 +722,7 @@ function normalizeSearchNode(match) {
     kind,
     isSymlink: Boolean(match?.isSymlink),
     isPackage: Boolean(match?.isPackage),
+    heavy: Boolean(match?.heavy),
     isHidden: Boolean(match?.isHidden),
     hasChildren: kind === "folder" ? true : null,
     childCount: null,
@@ -789,6 +819,7 @@ export function reloadAfter(moves = []) {
 
   state.expanded = remapSet(state.expanded);
   state.folded = remapSet(state.folded);
+  state.deepLoaded = remapSet(state.deepLoaded);
   state.selection = remapSet(state.selection);
   state.selected = state.selected ? remap(state.selected) : null;
   state.selectionAnchor = state.selectionAnchor
@@ -812,9 +843,9 @@ export const MAX_PREVIEW_ROWS = 5;
  * Selection owns its own card and the whole path down to it, so the selected
  * row and its connecting edges stay visible. A search keeps the path to every
  * match open, and an inline new-folder editor must not be pushed below the
- * summary. Cards with rendered child cards are kept full separately by
- * `buildGroup`, which keeps the open-descendant exception exact: only children
- * that actually paint need their anchor row. Folded groups show only their
+ * summary. Disclosure follows selection only: an open descendant no longer
+ * pins its parent open. `buildGroup` keeps just that child's anchor row in a
+ * previewed parent, so the tree stays connected. Folded groups show only their
  * header and are unaffected.
  *
  * @returns {Set<string>}
@@ -861,17 +892,29 @@ export function previewSignature() {
  * Folders contribute a group only when they are expanded and not folded
  * underneath. A folded group contributes its header and nothing else. An
  * unfolded group renders at most `MAX_PREVIEW_ROWS` child rows unless it owns
- * the selection, an open descendant, or a search path; the rest are counted by
- * `moreCount` for the `+N more` summary row.
+ * the selection or a search path; the rest are counted by `moreCount` for the
+ * `+N more` summary row. A card that does not own the selection still keeps the
+ * anchor row of any expanded child so that child's card stays attached, and a
+ * heavy folder stays at its preview behind a warning until `Load all`.
  * @returns {any | null}
  */
 export function buildTree() {
   if (!state.root) return null;
   const seen = new Set();
-  return buildGroup(state.root.path, 0, seen, previewOwners());
+  return buildGroup(state.root.path, 0, seen, {
+    owners: previewOwners(),
+    matches: directMatchPaths(),
+  });
 }
 
-function buildGroup(dir, depth, seen, owners) {
+/** Paths of rows the live query matches directly (never whole subtrees). */
+function directMatchPaths() {
+  if (!state.search.trim()) return new Set();
+  const nodes = state.searchReady ? state.searchResults : searchMatches();
+  return new Set(nodes.map((node) => node.path));
+}
+
+function buildGroup(dir, depth, seen, context) {
   const node = nodeFor(dir);
   if (!node || seen.has(dir)) return null;
   seen.add(dir);
@@ -880,34 +923,54 @@ function buildGroup(dir, depth, seen, owners) {
     node: child,
     expanded: canExpand(child) && state.expanded.has(child.path),
   }));
-  const previewed = !owners.has(dir) && allRows.length > MAX_PREVIEW_ROWS;
-  const rows = previewed ? allRows.slice(0, MAX_PREVIEW_ROWS) : allRows;
+  const heavyGuard = Boolean(node.heavy) && !state.deepLoaded.has(dir);
   const group = {
     path: dir,
     node,
     depth,
-    rows,
+    rows: allRows,
     rowCount: allRows.length,
-    moreCount: previewed ? allRows.length - MAX_PREVIEW_ROWS : 0,
+    moreCount: 0,
     listing,
     loading: state.loading.has(dir),
     error: listing?.error ?? null,
     folded: state.folded.has(dir),
+    heavyGuard,
     total: listing?.total ?? node.childCount ?? allRows.length,
     truncated: listing?.truncated ?? false,
     children: [],
   };
   if (group.folded) return group;
+
   group.children = allRows
     .filter((row) => row.expanded && canExpand(row.node))
-    .map((row) => buildGroup(row.node.path, depth + 1, seen, owners))
+    .map((row) => buildGroup(row.node.path, depth + 1, seen, context))
     .filter(Boolean);
-  // Every rendered child card needs its parent row as the edge anchor. Keep
-  // the card full while it has open descendants, even after selection leaves.
-  if (group.children.length > 0 && group.moreCount > 0) {
-    group.rows = allRows;
-    group.moreCount = 0;
+
+  // A rendered child card needs its parent row as the edge anchor, even when
+  // that row falls past the preview. A guarded heavy folder also keeps the rows
+  // a search matched directly so a reveal is visible.
+  const anchored = new Set(group.children.map((child) => child.path));
+  const previewNeeded =
+    allRows.length > MAX_PREVIEW_ROWS &&
+    (heavyGuard || !context.owners.has(dir));
+  if (previewNeeded) {
+    const lead = new Set(
+      allRows.slice(0, MAX_PREVIEW_ROWS).map((row) => row.node.path),
+    );
+    group.rows = allRows.filter(
+      (row) =>
+        lead.has(row.node.path) ||
+        anchored.has(row.node.path) ||
+        (heavyGuard && context.matches.has(row.node.path)),
+    );
   }
+  // Before a listing exists only merged search rows are known, so the count of
+  // hidden children is unknown; the warning shows the parent's total instead.
+  group.moreCount =
+    previewNeeded && listing?.loaded
+      ? allRows.length - group.rows.length
+      : 0;
   return group;
 }
 

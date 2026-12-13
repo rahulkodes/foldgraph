@@ -18,10 +18,12 @@ import {
   HEADER_HEIGHT,
   ROW_HEIGHT,
   computeLayout,
+  noteFor,
+  showsMore,
 } from "../src/graph.js";
 import * as store from "../src/store.js";
 
-function node(path, kind = "folder", name = null) {
+function node(path, kind = "folder", name = null, extra = {}) {
   return {
     id: path,
     parentId: path.slice(0, path.lastIndexOf("/")) || null,
@@ -30,12 +32,14 @@ function node(path, kind = "folder", name = null) {
     kind,
     isSymlink: false,
     isPackage: false,
+    heavy: false,
     isHidden: false,
     hasChildren: kind === "folder" ? true : null,
     childCount: null,
     size: kind === "file" ? 12 : null,
     modifiedAt: null,
     error: null,
+    ...extra,
   };
 }
 
@@ -369,7 +373,7 @@ test("selecting a card expands it and leaving restores the preview", () => {
   assert.equal(findGroup(tree, "/test/Many").moreCount, 49);
 });
 
-test("an open descendant keeps its ancestor card full", () => {
+test("an expanded child keeps its anchor row without expanding its parent", () => {
   resetStore();
   store.setListing(
     "/test",
@@ -378,34 +382,197 @@ test("an open descendant keeps its ancestor card full", () => {
       node("/test/other.txt", "file"),
     ]),
   );
-  store.setListing(
-    "/test/Many",
-    listing([node("/test/Many/sub", "folder"), ...fileList("/test/Many", 53)]),
-  );
-  store.setListing("/test/Many/sub", listing(fileList("/test/Many/sub", 2)));
+  // The expanded child sits past the five-row preview on purpose.
+  const manyRows = [
+    ...fileList("/test/Many", 10),
+    node("/test/Many/zsub", "folder"),
+    ...Array.from({ length: 43 }, (_, index) =>
+      node(`/test/Many/tail-${String(index).padStart(2, "0")}.dat`, "file"),
+    ),
+  ];
+  store.setListing("/test/Many", listing(manyRows));
+  store.setListing("/test/Many/zsub", listing(fileList("/test/Many/zsub", 2)));
   store.setExpanded("/test/Many", true);
-  store.setExpanded("/test/Many/sub", true);
+  store.setExpanded("/test/Many/zsub", true);
   store.selectOnly("/test/other.txt");
 
   let tree = store.buildTree();
-  const many = findGroup(tree, "/test/Many");
-  assert.equal(many.rows.length, 54);
-  assert.equal(many.moreCount, 0);
+  let many = findGroup(tree, "/test/Many");
+  assert.equal(many.rowCount, 54);
+  assert.equal(many.moreCount, 48);
+  assert.equal(
+    many.rows.length,
+    6,
+    "five preview rows plus the open child's anchor row",
+  );
+  assert.equal(many.rows[5].node.path, "/test/Many/zsub");
   assert.equal(many.children.length, 1);
 
-  // The open descendant's edge anchors to a real row, never a fallback.
+  // The open child's edge anchors to a real row and its card still renders.
   const layout = computeLayout(tree);
   const edge = layout.edges.find(
-    (entry) => entry.from === "/test/Many" && entry.childPath === "/test/Many/sub",
+    (entry) => entry.from === "/test/Many" && entry.childPath === "/test/Many/zsub",
   );
   assert.ok(edge, "missing edge to the open descendant card");
   const card = layout.groups.find((entry) => entry.path === "/test/Many");
   assert.ok(edge.y1 >= card.y && edge.y1 <= card.y + card.height);
 
-  store.setExpanded("/test/Many/sub", false);
+  // Selecting the card itself still shows every row.
+  store.selectOnly("/test/Many");
   tree = store.buildTree();
-  assert.equal(findGroup(tree, "/test/Many").rows.length, 5);
-  assert.equal(findGroup(tree, "/test/Many").moreCount, 49);
+  many = findGroup(tree, "/test/Many");
+  assert.equal(many.rows.length, 54);
+  assert.equal(many.moreCount, 0);
+
+  // Closing the child restores the plain five-row preview.
+  store.selectOnly("/test/other.txt");
+  store.setExpanded("/test/Many/zsub", false);
+  tree = store.buildTree();
+  many = findGroup(tree, "/test/Many");
+  assert.equal(many.rows.length, 5);
+  assert.equal(many.moreCount, 49);
+});
+
+test("a heavy folder stays at its preview even when selected", () => {
+  resetStore();
+  store.setListing(
+    "/test",
+    listing([
+      node("/test/node_modules", "folder", null, { heavy: true }),
+      node("/test/other.txt", "file"),
+    ]),
+  );
+  store.setListing("/test/node_modules", listing(fileList("/test/node_modules", 40)));
+  store.setExpanded("/test/node_modules", true);
+  store.selectOnly("/test/node_modules");
+
+  const tree = store.buildTree();
+  const group = findGroup(tree, "/test/node_modules");
+  assert.equal(group.heavyGuard, true);
+  assert.equal(group.total, 40);
+  assert.equal(group.rows.length, 5);
+  assert.equal(group.moreCount, 35);
+
+  const note = noteFor(group);
+  assert.equal(note.kind, "heavy");
+  assert.equal(note.loadAll, true);
+  assert.equal(note.total, 40);
+  assert.match(note.text, /thousands/);
+
+  // The warning takes two slots; a guarded card never reserves the +N pill.
+  assert.equal(showsMore(group), false);
+  const card = computeLayout(tree).groups.find(
+    (entry) => entry.path === "/test/node_modules",
+  );
+  assert.equal(
+    card.height,
+    HEADER_HEIGHT + GROUP_PADDING * 2 + (5 + 2) * ROW_HEIGHT,
+  );
+});
+
+test("a heavy folder with no listing reports the parent's total", () => {
+  resetStore();
+  store.setListing(
+    "/test",
+    listing([
+      node("/test/node_modules", "folder", null, {
+        heavy: true,
+        childCount: 1204,
+      }),
+    ]),
+  );
+  store.setExpanded("/test/node_modules", true);
+  store.selectOnly("/test/node_modules");
+
+  const tree = store.buildTree();
+  const group = findGroup(tree, "/test/node_modules");
+  assert.equal(group.heavyGuard, true);
+  assert.equal(group.listing, null);
+  assert.equal(group.rows.length, 0);
+  assert.equal(group.moreCount, 0);
+  const note = noteFor(group);
+  assert.equal(note.total, 1204);
+  const card = computeLayout(tree).groups.find(
+    (entry) => entry.path === "/test/node_modules",
+  );
+  assert.equal(card.height, HEADER_HEIGHT + GROUP_PADDING * 2 + 2 * ROW_HEIGHT);
+});
+
+test("Load all turns a guarded heavy folder into a normal card", () => {
+  resetStore();
+  store.setListing(
+    "/test",
+    listing([
+      node("/test/node_modules", "folder", null, { heavy: true }),
+      node("/test/other.txt", "file"),
+    ]),
+  );
+  store.setListing("/test/node_modules", listing(fileList("/test/node_modules", 40)));
+  store.setExpanded("/test/node_modules", true);
+  store.selectOnly("/test/node_modules");
+
+  let tree = store.buildTree();
+  assert.equal(findGroup(tree, "/test/node_modules").rows.length, 5);
+  assert.equal(findGroup(tree, "/test/node_modules").heavyGuard, true);
+
+  // Load all: the folder becomes deep-loaded and the card renders every row
+  // because the selection still owns it.
+  store.markDeepLoaded("/test/node_modules");
+  tree = store.buildTree();
+  const group = findGroup(tree, "/test/node_modules");
+  assert.equal(group.heavyGuard, false);
+  assert.equal(group.rows.length, 40);
+  assert.equal(group.moreCount, 0);
+  assert.equal(noteFor(group), null);
+
+  // Leaving the card then follows the ordinary preview rule.
+  store.selectOnly("/test/other.txt");
+  tree = store.buildTree();
+  const preview = findGroup(tree, "/test/node_modules");
+  assert.equal(preview.heavyGuard, false);
+  assert.equal(preview.rows.length, 5);
+  assert.equal(preview.moreCount, 35);
+  assert.equal(showsMore(preview), true);
+});
+
+test("a guarded heavy folder keeps a direct search match visible", () => {
+  resetStore();
+  store.setListing(
+    "/test",
+    listing([
+      node("/test/node_modules", "folder", null, { heavy: true }),
+      node("/test/other.txt", "file"),
+    ]),
+  );
+  store.setListing("/test/node_modules", listing(fileList("/test/node_modules", 40)));
+  store.setExpanded("/test/node_modules", true);
+  store.selectOnly("/test/other.txt");
+  store.setSearch("target");
+  store.setSearchResults({
+    matches: [
+      {
+        path: "/test/node_modules/item-30.dat",
+        parentId: "/test/node_modules",
+        name: "item-30.dat",
+        kind: "file",
+        isSymlink: false,
+        isPackage: false,
+        isHidden: false,
+      },
+    ],
+    truncated: false,
+    skipped: 0,
+  });
+
+  const tree = store.buildTree();
+  const group = findGroup(tree, "/test/node_modules");
+  assert.equal(group.heavyGuard, true);
+  assert.equal(group.rows.length, 6);
+  assert.ok(
+    group.rows.some((row) => row.node.path === "/test/node_modules/item-30.dat"),
+    "the matched row must not hide behind the guard",
+  );
+  assert.equal(showsMore(group), false);
 });
 
 test("an expanded folder inside a collapsed branch does not keep the root full", () => {

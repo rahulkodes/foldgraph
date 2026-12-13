@@ -48,6 +48,10 @@ pub struct NodeDto {
     pub kind: NodeKind,
     pub is_symlink: bool,
     pub is_package: bool,
+    /// A directory whose name marks it as generated or vendored (see
+    /// `is_heavy_dir`). The renderer keeps such a folder at its preview and
+    /// asks before listing it.
+    pub heavy: bool,
     pub is_hidden: bool,
     pub has_children: Option<bool>,
     pub child_count: Option<u32>,
@@ -170,6 +174,7 @@ pub fn snapshot(root: &RootDir, root_id: &str, depth: u8) -> Result<GraphSnapsho
         kind: NodeKind::Folder,
         is_symlink: false,
         is_package: false,
+        heavy: false,
         is_hidden: root_name.starts_with('.'),
         has_children: Some(total > 0),
         child_count: Some(total),
@@ -314,6 +319,7 @@ fn build_node(parent: &Path, item: &EntryItem, count_folder_children: bool) -> N
         kind: NodeKind::File,
         is_symlink: false,
         is_package: false,
+        heavy: false,
         is_hidden: is_hidden(&item.name, None),
         has_children: None,
         child_count: None,
@@ -356,6 +362,7 @@ fn build_node(parent: &Path, item: &EntryItem, count_folder_children: bool) -> N
 
     if file_type.is_dir() && !is_package_name(&item.name) {
         node.kind = NodeKind::Folder;
+        node.heavy = is_heavy_dir(&item.name);
         if count_folder_children {
             match count_children(&path) {
                 Ok(count) => {
@@ -455,6 +462,49 @@ pub(crate) fn is_package_name(name: &OsStr) -> bool {
                 .any(|package| extension.eq_ignore_ascii_case(package))
         })
         .unwrap_or(false)
+}
+
+/// Directory names that habitually hold thousands of generated or vendored
+/// entries. Listing one is slow and rarely what the user wants, so the
+/// renderer keeps them at their preview behind an explicit "Load all".
+const HEAVY_DIR_NAMES: &[&str] = &[
+    "node_modules",
+    ".git",
+    ".venv",
+    "venv",
+    "env",
+    "target",
+    "dist",
+    "build",
+    "out",
+    ".next",
+    ".nuxt",
+    ".cache",
+    ".gradle",
+    ".dart_tool",
+    ".tox",
+    ".mypy_cache",
+    ".pytest_cache",
+    ".pnpm-store",
+    ".turbo",
+    ".parcel-cache",
+    "coverage",
+    "vendor",
+    "Pods",
+    "DerivedData",
+    "__pycache__",
+    ".idea",
+    ".vs",
+];
+
+/// True when a directory name marks a heavy folder. Exact, ASCII
+/// case-insensitive match: `node_modules` and `Node_Modules` both count, while
+/// a lookalike such as `node_modules.bak` does not.
+pub(crate) fn is_heavy_dir(name: &OsStr) -> bool {
+    let name = name.to_string_lossy();
+    HEAVY_DIR_NAMES
+        .iter()
+        .any(|heavy| name.eq_ignore_ascii_case(heavy))
 }
 
 fn display_path(path: &Path) -> String {

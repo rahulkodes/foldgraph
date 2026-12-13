@@ -89,12 +89,15 @@ const O = OTHER.path;
 function node(options) {
   return {
     id: options.path,
-    parentId: options.parentId ?? null,
+    parentId:
+      options.parentId ??
+      (options.path.slice(0, options.path.lastIndexOf("/")) || null),
     name: options.name,
     path: options.path,
     kind: options.kind ?? "file",
     isSymlink: false,
     isPackage: false,
+    heavy: Boolean(options.heavy),
     isHidden: Boolean(options.isHidden),
     hasChildren: options.hasChildren ?? null,
     childCount: options.childCount ?? null,
@@ -106,7 +109,18 @@ function node(options) {
 
 const MANY_PATH = `${R}/Many`;
 const FEW_PATH = `${R}/Few`;
+const HEAVY_PATH = `${R}/node_modules`;
 const DEEP_TARGET = `${R}/Work/Deep/Level2/target.txt`;
+
+/** A heavy folder: real listings must only happen after an explicit Load all. */
+const HEAVY_ITEMS = Array.from({ length: 12 }, (_, index) =>
+  node({
+    parentId: HEAVY_PATH,
+    name: `pkg-${String(index + 1).padStart(2, "0")}.js`,
+    path: `${HEAVY_PATH}/pkg-${String(index + 1).padStart(2, "0")}.js`,
+    size: 64,
+  }),
+);
 
 /** 54-child card: a folder first, then 53 files sorted after it by the preview. */
 const MANY_ITEMS = Array.from({ length: 53 }, (_, index) =>
@@ -131,6 +145,7 @@ const FIXTURE = {
     node({ name: "five.txt", path: `${R}/five.txt` }),
     node({ name: "Conflict.txt", path: `${R}/Conflict.txt` }),
     node({ name: "case.txt", path: `${R}/case.txt` }),
+    node({ name: "node_modules", path: HEAVY_PATH, kind: "folder", hasChildren: true, childCount: 12, size: null, heavy: true }),
   ],
   [`${R}/Work`]: [
     node({ parentId: `${R}/Work`, name: "Deep", path: `${R}/Work/Deep`, kind: "folder", hasChildren: true, childCount: 1, size: null }),
@@ -142,6 +157,7 @@ const FIXTURE = {
   [`${R}/Work/Deep/Level2`]: [
     node({ parentId: `${R}/Work/Deep/Level2`, name: "target.txt", path: DEEP_TARGET }),
   ],
+  [HEAVY_PATH]: HEAVY_ITEMS,
   [`${R}/Archive`]: [],
   [`${R}/Photos`]: [
     node({ parentId: `${R}/Photos`, name: "shot.png", path: `${R}/Photos/shot.png`, size: 4096 }),
@@ -190,6 +206,40 @@ const CAP_FIXTURE = {
       path: `${CP}/cap-${String(index).padStart(4, "0")}.txt`,
     }),
   ),
+};
+
+/**
+ * RKS-64 selection-only disclosure: the folder that opens a child sits past
+ * the five-row preview, so the anchor row has to be kept explicitly.
+ */
+const ANCHOR_ROOT = {
+  rootId: "root-anchor",
+  path: "/Users/tester/anchor",
+  name: "anchor",
+  lastOpenedAt: 1765000000,
+};
+const AN = ANCHOR_ROOT.path;
+const AN_OPEN = `${AN}/Big`;
+const AN_LATE = `${AN}/Big/zz-late`;
+const ANCHOR_FIXTURE = {
+  [AN]: [
+    node({ name: "Big", path: AN_OPEN, kind: "folder", hasChildren: true, childCount: 21, size: null }),
+    node({ name: "other.txt", path: `${AN}/other.txt` }),
+  ],
+  [AN_OPEN]: [
+    ...Array.from({ length: 20 }, (_, index) =>
+      node({
+        parentId: AN_OPEN,
+        name: `row-${String(index + 1).padStart(2, "0")}.txt`,
+        path: `${AN_OPEN}/row-${String(index + 1).padStart(2, "0")}.txt`,
+      }),
+    ),
+    node({ parentId: AN_OPEN, name: "zz-late", path: AN_LATE, kind: "folder", hasChildren: true, childCount: 2, size: null }),
+  ],
+  [AN_LATE]: [
+    node({ parentId: AN_LATE, name: "a.md", path: `${AN_LATE}/a.md`, size: 10 }),
+    node({ parentId: AN_LATE, name: "b.md", path: `${AN_LATE}/b.md`, size: 20 }),
+  ],
 };
 
 /** A 24-level chain so Load more batches and the 20-level cap are exercised. */
@@ -2665,12 +2715,16 @@ async function runPass(deviceScaleFactor) {
   const subCard = await previewPage
     .locator(`.dir-group[data-path="${MANY_PATH}/sub"]`)
     .count();
+  const subRowVisible = await previewPage
+    .locator(`.file-row[data-path="${MANY_PATH}/sub"]`)
+    .count();
   check(
-    `${prefix}: a card stays expanded while a descendant is still open`,
-    openDescendant.rows === 54 &&
-      openDescendant.more === null &&
-      subCard === 1,
-    { openDescendant, subCard },
+    `${prefix}: an open descendant no longer pins its ancestor card full`,
+    openDescendant.rows === 5 &&
+      openDescendant.more === "+49 more" &&
+      subCard === 1 &&
+      subRowVisible === 1,
+    { openDescendant, subCard, subRowVisible },
   );
 
   await clickPreview(
@@ -2743,6 +2797,253 @@ async function runPass(deviceScaleFactor) {
     deepReveal,
   );
   await previewPage.close();
+
+  // RKS-64: selection alone drives disclosure. An open child past the preview
+  // keeps only its anchor row, and a heavy folder never loads without Load all.
+  const anchorPage = await browser.newPage({
+    viewport: { width: 1600, height: 1000 },
+    deviceScaleFactor,
+  });
+  await anchorPage.addInitScript(installStub, {
+    fixture: ANCHOR_FIXTURE,
+    ROOT: ANCHOR_ROOT,
+  });
+  await anchorPage.goto(`http://127.0.0.1:${port}/index.html?defaults=1`);
+  await anchorPage.waitForSelector(`.file-row[data-path="${AN_OPEN}"]`, {
+    timeout: 15000,
+  });
+  await anchorPage.evaluate((path) => {
+    document.querySelector(`.file-row[data-path="${path}"]`)?.click();
+  }, AN_OPEN);
+  await anchorPage.waitForSelector(`.file-row[data-path="${AN_OPEN}/row-01.txt"]`, {
+    timeout: 5000,
+  });
+  await anchorPage.waitForTimeout(250);
+  const anchorExpanded = await anchorPage.evaluate((path) => {
+    const body = document
+      .querySelector(`.dir-group[data-path="${path}"]`)
+      ?.querySelector(":scope > .dir-group__body");
+    return {
+      rows: body ? body.querySelectorAll(":scope > .file-row").length : -1,
+      more: body?.querySelector(":scope > .group-more")?.textContent ?? null,
+    };
+  }, AN_OPEN);
+  check(
+    `${prefix}: selecting a card shows every row`,
+    anchorExpanded.rows === 21 && anchorExpanded.more === null,
+    anchorExpanded,
+  );
+
+  // Open a child that sits past the preview, then move the selection away.
+  await anchorPage.evaluate((path) => {
+    document
+      .querySelector(`.file-row[data-path="${path}"] .file-row__chevron`)
+      ?.click();
+  }, AN_LATE);
+  await anchorPage.waitForSelector(`.dir-group[data-path="${AN_LATE}"]`, {
+    timeout: 5000,
+  });
+  await anchorPage.waitForTimeout(250);
+  await anchorPage.evaluate((path) => {
+    document.querySelector(`.file-row[data-path="${path}"]`)?.click();
+  }, `${AN}/other.txt`);
+  await anchorPage.waitForTimeout(350);
+  const anchorCollapsed = await anchorPage.evaluate(
+    ({ open, late, other }) => {
+      const body = document
+        .querySelector(`.dir-group[data-path="${open}"]`)
+        ?.querySelector(":scope > .dir-group__body");
+      const row = document.querySelector(`.file-row[data-path="${late}"]`);
+      return {
+        rows: body ? body.querySelectorAll(":scope > .file-row").length : -1,
+        more: body?.querySelector(":scope > .group-more")?.textContent ?? null,
+        lateRow: Boolean(row),
+        lateRowInPreview: body
+          ? [...body.querySelectorAll(":scope > .file-row")].some(
+              (candidate) => candidate.dataset.path === late,
+            )
+          : false,
+        lateCard: Boolean(document.querySelector(`.dir-group[data-path="${late}"]`)),
+        selected: window.foldgraph.state.selected,
+        other,
+      };
+    },
+    { open: AN_OPEN, late: AN_LATE, other: `${AN}/other.txt` },
+  );
+  check(
+    `${prefix}: selection leaving restores the preview and keeps the open child's anchor row`,
+    anchorCollapsed.selected === anchorCollapsed.other &&
+      anchorCollapsed.rows === 6 &&
+      anchorCollapsed.more === "+15 more" &&
+      anchorCollapsed.lateRow &&
+      anchorCollapsed.lateRowInPreview &&
+      anchorCollapsed.lateCard,
+    anchorCollapsed,
+  );
+  await anchorPage.close();
+
+  // RKS-64 heavy folders: selecting one shows the warning and Load all, never a
+  // listing; Load all lists it once and the guard stays off for the session.
+  const heavyPage = await browser.newPage({
+    viewport: { width: 1600, height: 1000 },
+    deviceScaleFactor,
+  });
+  await heavyPage.addInitScript(installStub, { fixture: FIXTURE, ROOT });
+  await heavyPage.goto(`http://127.0.0.1:${port}/index.html?defaults=1`);
+  // The heavy row sits past the root's five-row preview; select the root card
+  // through its +N summary so every root row paints.
+  await heavyPage.waitForSelector(`.dir-group[data-path="${R}"] .group-more`, {
+    timeout: 15000,
+  });
+  await heavyPage.evaluate((root) => {
+    document
+      .querySelector(`.dir-group[data-path="${root}"] .group-more`)
+      ?.click();
+  }, R);
+  await heavyPage.waitForSelector(`.file-row[data-path="${HEAVY_PATH}"]`, {
+    timeout: 5000,
+  });
+  const heavyMark = await heavyPage.evaluate(
+    () => window.__TAURI_CALLS__.lists.length,
+  );
+  await heavyPage.evaluate((path) => {
+    document.querySelector(`.file-row[data-path="${path}"]`)?.click();
+  }, HEAVY_PATH);
+  await heavyPage.waitForSelector(`.dir-group[data-path="${HEAVY_PATH}"]`, {
+    timeout: 5000,
+  });
+  await heavyPage.waitForTimeout(300);
+  const heavyGuarded = await heavyPage.evaluate(
+    ({ path, mark }) => {
+      const card = document.querySelector(`.dir-group[data-path="${path}"]`);
+      const body = card?.querySelector(":scope > .dir-group__body");
+      const note = body?.querySelector(":scope > .group-note--heavy");
+      return {
+        rows: body ? body.querySelectorAll(":scope > .file-row").length : -1,
+        more: body?.querySelector(":scope > .group-more")?.textContent ?? null,
+        note: note?.textContent ?? null,
+        action: note?.querySelector(".group-note__action")?.textContent ?? null,
+        noteFits: note ? note.scrollHeight <= note.clientHeight + 1 : false,
+        selected: window.foldgraph.state.selected,
+        listed: window.__TAURI_CALLS__.lists
+          .slice(mark)
+          .map((call) => call.dir),
+        height: card?.getBoundingClientRect().height ?? 0,
+      };
+    },
+    { path: HEAVY_PATH, mark: heavyMark },
+  );
+  check(
+    `${prefix}: a heavy folder stays at its preview with a warning and Load all`,
+    heavyGuarded.selected === HEAVY_PATH &&
+      heavyGuarded.rows === 0 &&
+      heavyGuarded.more === null &&
+      heavyGuarded.note?.includes("thousands of items") &&
+      heavyGuarded.note?.includes("12 items") &&
+      heavyGuarded.action === "Load all" &&
+      heavyGuarded.noteFits &&
+      !heavyGuarded.listed.includes(HEAVY_PATH) &&
+      Math.abs(heavyGuarded.height - (28 + 8 + 2 * 28)) <= 0.5,
+    heavyGuarded,
+  );
+
+  await heavyPage.evaluate((path) => {
+    document
+      .querySelector(
+        `.dir-group[data-path="${path}"] .group-note__action`,
+      )
+      ?.click();
+  }, HEAVY_PATH);
+  await heavyPage.waitForFunction(
+    (path) =>
+      document.querySelectorAll(
+        `.dir-group[data-path="${path}"] .dir-group__body > .file-row`,
+      ).length === 12,
+    HEAVY_PATH,
+    { timeout: 8000 },
+  );
+  await heavyPage.waitForTimeout(300);
+  const heavyLoaded = await heavyPage.evaluate(
+    ({ path, mark }) => {
+      const card = document.querySelector(`.dir-group[data-path="${path}"]`);
+      const body = card?.querySelector(":scope > .dir-group__body");
+      return {
+        rows: body ? body.querySelectorAll(":scope > .file-row").length : -1,
+        more: body?.querySelector(":scope > .group-more")?.textContent ?? null,
+        note: Boolean(body?.querySelector(".group-note--heavy")),
+        listed: window.__TAURI_CALLS__.lists
+          .slice(mark)
+          .map((call) => call.dir)
+          .filter((dir) => dir === path).length,
+        height: card?.getBoundingClientRect().height ?? 0,
+      };
+    },
+    { path: HEAVY_PATH, mark: heavyMark },
+  );
+  check(
+    `${prefix}: Load all lists the heavy folder once and removes the warning`,
+    heavyLoaded.rows === 12 &&
+      heavyLoaded.more === null &&
+      heavyLoaded.note === false &&
+      heavyLoaded.listed === 1 &&
+      Math.abs(heavyLoaded.height - (28 + 8 + 12 * 28)) <= 0.5,
+    heavyLoaded,
+  );
+
+  // The guard stays off for the session: leaving the card follows the ordinary
+  // five-row preview, and returning to it never re-lists the folder.
+  const heavyReloadMark = await heavyPage.evaluate(
+    () => window.__TAURI_CALLS__.lists.length,
+  );
+  await heavyPage.evaluate((path) => {
+    document.querySelector(`.file-row[data-path="${path}"]`)?.click();
+  }, `${R}/one.txt`);
+  await heavyPage.waitForTimeout(300);
+  const heavyPreview = await heavyPage.evaluate((path) => {
+    const card = document.querySelector(`.dir-group[data-path="${path}"]`);
+    const body = card?.querySelector(":scope > .dir-group__body");
+    return {
+      rows: body ? body.querySelectorAll(":scope > .file-row").length : -1,
+      more: body?.querySelector(":scope > .group-more")?.textContent ?? null,
+      note: Boolean(body?.querySelector(".group-note--heavy")),
+    };
+  }, HEAVY_PATH);
+  check(
+    `${prefix}: a deep-loaded heavy folder follows the ordinary preview`,
+    heavyPreview.rows === 5 &&
+      heavyPreview.more === "+7 more" &&
+      heavyPreview.note === false,
+    heavyPreview,
+  );
+
+  await heavyPage.evaluate((path) => {
+    document
+      .querySelector(`.dir-group[data-path="${path}"] .group-more`)
+      ?.click();
+  }, HEAVY_PATH);
+  await heavyPage.waitForTimeout(300);
+  const heavyRevisited = await heavyPage.evaluate(
+    ({ path, mark }) => {
+      const card = document.querySelector(`.dir-group[data-path="${path}"]`);
+      const body = card?.querySelector(":scope > .dir-group__body");
+      return {
+        rows: body ? body.querySelectorAll(":scope > .file-row").length : -1,
+        note: Boolean(body?.querySelector(".group-note--heavy")),
+        selected: window.foldgraph.state.selected,
+        lists: window.__TAURI_CALLS__.lists.slice(mark).map((call) => call.dir),
+      };
+    },
+    { path: HEAVY_PATH, mark: heavyReloadMark },
+  );
+  check(
+    `${prefix}: the heavy guard stays off after Load all`,
+    heavyRevisited.selected === HEAVY_PATH &&
+      heavyRevisited.rows === 12 &&
+      heavyRevisited.note === false &&
+      !heavyRevisited.lists.includes(HEAVY_PATH),
+    heavyRevisited,
+  );
+  await heavyPage.close();
 
   // RKS-62 review: a folded root must still reveal a deep match, and the
   // reveal must refresh the depth HUD the batch loader owns.

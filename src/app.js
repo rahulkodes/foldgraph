@@ -156,6 +156,7 @@ function createGraph() {
       graph?.focusItem(path);
     },
     onRetry: (path) => retryDirectory(path),
+    onLoadAll: (path) => loadAllHeavy(path),
     onBackgroundClick: () => {
       if (state.selection.size > 0 || state.selected) clearSelection();
     },
@@ -244,6 +245,7 @@ function handleFsChanged(payload) {
   if (!dir) return;
   if (dir !== state.root.path && !store.isExpanded(dir)) return;
   if (state.blocked.has(dir)) return;
+  if (store.isHeavyGuarded(dir)) return;
   void refreshDirectory(dir, { force: true }).then(({ changed }) => {
     if (changed && state.root && state.root.rootId === payload.rootId) {
       loadedDepth = deepestLoadedDepth();
@@ -1135,7 +1137,7 @@ async function refreshAfter({ moves = [], remove = [] } = {}) {
   if (!state.root || state.root.rootId !== id) return;
 
   const expanded = [...state.expanded].filter(
-    (dir) => dir !== state.root.path,
+    (dir) => dir !== state.root.path && !store.isHeavyGuarded(dir),
   );
   await mapLimit(expanded, 8, async (dir) => {
     const loaded = (await loadListing(dir)).ok;
@@ -1261,7 +1263,13 @@ async function rescanExpanded({ retryDirs = [] } = {}) {
   const id = state.root.rootId;
   const dirs = [state.root.path];
   for (const dir of [...state.expanded].sort()) {
-    if (dir !== state.root.path && !state.blocked.has(dir)) dirs.push(dir);
+    if (
+      dir !== state.root.path &&
+      !state.blocked.has(dir) &&
+      !store.isHeavyGuarded(dir)
+    ) {
+      dirs.push(dir);
+    }
   }
   for (const dir of retryDirs) {
     if (!state.blocked.has(dir) && !dirs.includes(dir)) dirs.push(dir);
@@ -1301,7 +1309,13 @@ function watchedDirs() {
   if (!state.root) return [];
   const dirs = [state.root.path];
   for (const dir of [...state.expanded].sort()) {
-    if (dir !== state.root.path && !state.blocked.has(dir)) dirs.push(dir);
+    if (
+      dir !== state.root.path &&
+      !state.blocked.has(dir) &&
+      !store.isHeavyGuarded(dir)
+    ) {
+      dirs.push(dir);
+    }
   }
   return dirs;
 }
@@ -1408,9 +1422,15 @@ function dirsAtLevel(level) {
   for (let current = 1; current < level; current += 1) {
     const next = [];
     for (const dir of dirs) {
-      if (dir !== state.root.path && !state.expanded.has(dir)) continue;
+      if (
+        dir !== state.root.path &&
+        (!state.expanded.has(dir) || store.isHeavyGuarded(dir))
+      ) {
+        continue;
+      }
       for (const node of store.expandableChildren(dir)) {
         if (state.blocked.has(node.path) || node.error) continue;
+        if (store.isHeavyGuarded(node.path)) continue;
         next.push(node.path);
       }
     }
@@ -1427,6 +1447,7 @@ function frontierFolders() {
     if (state.blocked.has(dir)) continue;
     for (const node of store.expandableChildren(dir)) {
       if (state.blocked.has(node.path) || node.error) continue;
+      if (store.isHeavyGuarded(node.path)) continue;
       folders.push(node.path);
     }
   }
@@ -1484,6 +1505,7 @@ async function expandToDepth(targetLevel, { warnAtCap = false } = {}) {
         if (state.blocked.has(dir)) continue;
         for (const node of store.expandableChildren(dir)) {
           if (state.blocked.has(node.path) || node.error) continue;
+          if (store.isHeavyGuarded(node.path)) continue;
           folders.push(node.path);
         }
       }
@@ -1779,6 +1801,12 @@ async function toggleExpand(path, expanded, { animate = true } = {}) {
   }
 
   store.setExpanded(path, true);
+  // A heavy folder never lists on select, expand, spring-load, or focus: it
+  // paints its warning and waits for the explicit Load all (RKS-64).
+  if (store.isHeavyGuarded(path)) {
+    renderStructure({ animate });
+    return;
+  }
   const recordLoadedDepth = () => {
     loadedDepth = Math.max(loadedDepth, deepestLoadedDepth());
     refreshLoadComplete();
@@ -1796,6 +1824,36 @@ async function toggleExpand(path, expanded, { animate = true } = {}) {
   recordLoadedDepth();
   state.status = state.banner ? "Folder unavailable" : "Ready";
   renderStructure({ animate });
+}
+
+/**
+ * **Load all** on a heavy folder: the only path that lists one. The session
+ * marks the folder deep-loaded so it renders as a normal card from now on; the
+ * existing entry and node/level caps still bound the listing.
+ * @param {string} path
+ */
+async function loadAllHeavy(path) {
+  const id = rootId();
+  const node = store.nodeFor(path);
+  if (!id || !node) return;
+  store.markDeepLoaded(path);
+  store.setExpanded(path, true);
+  if (state.listings.get(path)?.loaded) {
+    loadedDepth = Math.max(loadedDepth, deepestLoadedDepth());
+    refreshLoadComplete();
+    renderStructure();
+    return;
+  }
+  store.setLoading(path, true);
+  state.status = "Scanning…";
+  renderStructure();
+  await loadListing(path);
+  if (!state.root || state.root.rootId !== id) return;
+  loadedDepth = Math.max(loadedDepth, deepestLoadedDepth());
+  refreshLoadComplete();
+  state.status = state.banner ? "Folder unavailable" : "Ready";
+  renderStructure();
+  if (state.selected) void loadDetails(state.selected);
 }
 
 async function retryDirectory(path) {

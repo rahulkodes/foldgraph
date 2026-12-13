@@ -175,6 +175,7 @@ tree produce identical JSON.
       "kind": "folder",
       "isSymlink": false,
       "isPackage": false,
+      "heavy": false,
       "isHidden": false,
       "hasChildren": true,
       "childCount": 2,
@@ -189,7 +190,9 @@ tree produce identical JSON.
 
 A folder at the depth limit reports `hasChildren: null` and `childCount: null` rather than reading
 a second directory. `truncated` is true when the 5,000-node cap was hit. `kind` is `"folder"` or
-`"file"`; packages are files with `isPackage: true`.
+`"file"`; packages are files with `isPackage: true`. `heavy` marks a folder whose name means it
+usually holds thousands of generated entries (`node_modules`, `.git`, `target`, …); the UI keeps
+those at their preview until the user asks for them, and the field is advisory for adapters.
 
 ### `RootSettings`
 
