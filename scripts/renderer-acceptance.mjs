@@ -111,6 +111,9 @@ const MANY_PATH = `${R}/Many`;
 const FEW_PATH = `${R}/Few`;
 const HEAVY_PATH = `${R}/node_modules`;
 const DEEP_TARGET = `${R}/Work/Deep/Level2/target.txt`;
+const WORK_PATH = `${R}/Work`;
+const DEEP_PATH = `${R}/Work/Deep`;
+const LEVEL2_PATH = `${R}/Work/Deep/Level2`;
 
 /** A heavy folder: real listings must only happen after an explicit Load all. */
 const HEAVY_ITEMS = Array.from({ length: 12 }, (_, index) =>
@@ -3044,6 +3047,598 @@ async function runPass(deviceScaleFactor) {
     heavyRevisited,
   );
   await heavyPage.close();
+
+  // RKS-75: collapse keeps the parent card under the camera, moves selection
+  // out of the disappearing subtree, and eases instead of jumping. The fixture
+  // already carries the Work → Deep → Level2 chain.
+  const collapsePage = await browser.newPage({
+    viewport: { width: 1600, height: 1000 },
+    deviceScaleFactor,
+  });
+  await collapsePage.addInitScript(installStub, { fixture: FIXTURE, ROOT });
+  await collapsePage.goto(`http://127.0.0.1:${port}/index.html?defaults=1`);
+  await collapsePage.waitForSelector(`.file-row[data-path="${WORK_PATH}"]`, {
+    timeout: 15000,
+  });
+
+  /**
+   * Reveal the shared three-level chain (or re-open it after a fold) and select
+   * the deep file. Ends with a whole-tree Fit so every gesture starts from the
+   * same, fully visible camera baseline; the collapse checks spy on Fit after
+   * this point.
+   */
+  async function prepareDeepChain(page) {
+    await page.evaluate(
+      async ({ root, chain, target }) => {
+        const sleep = (ms) =>
+          new Promise((resolve) => setTimeout(resolve, ms));
+        const more = document.querySelector(
+          `.dir-group[data-path="${root}"] .group-more`,
+        );
+        if (more) {
+          more.click();
+          await sleep(300);
+        }
+        for (const path of chain) {
+          const folded = document.querySelector(
+            `.dir-group[data-path="${path}"].is-folded .dir-group__fold`,
+          );
+          if (folded) {
+            folded.click();
+            await sleep(320);
+          }
+          if (!document.querySelector(`.dir-group[data-path="${path}"]`)) {
+            document
+              .querySelector(
+                `.file-row[data-path="${path}"] .file-row__chevron`,
+              )
+              ?.click();
+            await sleep(340);
+          }
+          if (!document.querySelector(`.dir-group[data-path="${path}"]`)) {
+            throw new Error(`RKS-75: could not open ${path}`);
+          }
+        }
+        document.querySelector(`.file-row[data-path="${target}"]`)?.click();
+        await sleep(300);
+        window.foldgraph.graph.fit();
+        await sleep(260);
+      },
+      {
+        root: R,
+        chain: [WORK_PATH, DEEP_PATH, LEVEL2_PATH],
+        target: DEEP_TARGET,
+      },
+    );
+    await page.waitForFunction(
+      (path) => window.foldgraph.state.selected === path,
+      DEEP_TARGET,
+      { timeout: 5000 },
+    );
+  }
+
+  await prepareDeepChain(collapsePage);
+  const deepChain = await collapsePage.evaluate(
+    ({ work, deep, level2, target }) => ({
+      selected: window.foldgraph.state.selected,
+      workCard: Boolean(document.querySelector(`.dir-group[data-path="${work}"]`)),
+      deepCard: Boolean(document.querySelector(`.dir-group[data-path="${deep}"]`)),
+      level2Card: Boolean(
+        document.querySelector(`.dir-group[data-path="${level2}"]`),
+      ),
+      targetRow: Boolean(
+        document.querySelector(`.file-row[data-path="${target}"]`),
+      ),
+      inspector: document.querySelector(".inspector__name")?.textContent ?? null,
+    }),
+    { work: WORK_PATH, deep: DEEP_PATH, level2: LEVEL2_PATH, target: DEEP_TARGET },
+  );
+  check(
+    `${prefix}: RKS-75 opens Work → Deep → Level2 and selects the deep file`,
+    deepChain.selected === DEEP_TARGET &&
+      deepChain.workCard &&
+      deepChain.deepCard &&
+      deepChain.level2Card &&
+      deepChain.targetRow &&
+      deepChain.inspector === "target.txt",
+    deepChain,
+  );
+
+  const workCardPoint = await collapsePage.evaluate((path) => {
+    const rect = document
+      .querySelector(`.dir-group[data-path="${path}"]`)
+      ?.getBoundingClientRect();
+    return rect ? { x: rect.left + rect.width / 2, y: rect.top + 14 } : null;
+  }, WORK_PATH);
+
+  const collapseTween = await collapsePage.evaluate(async ({ path }) => {
+    const world = document.querySelector(".world");
+    const view = window.foldgraph.graph;
+    let fitCalls = 0;
+    const originalFit = view.fit;
+    view.fit = function (...args) {
+      fitCalls += 1;
+      return originalFit.apply(this, args);
+    };
+    const samples = [];
+    let last = world.style.transform;
+    const start = performance.now();
+    const timer = setInterval(() => {
+      const value = world.style.transform;
+      if (value !== last) {
+        samples.push({ t: performance.now() - start, value });
+        last = value;
+      }
+    }, 10);
+    const before = last;
+    document
+      .querySelector(`.file-row[data-path="${path}"] .file-row__chevron`)
+      ?.click();
+    const atClick = world.style.transform;
+    await new Promise((resolve) => setTimeout(resolve, 650));
+    clearInterval(timer);
+    view.fit = originalFit;
+    return { before, atClick, final: world.style.transform, fitCalls, samples };
+  }, { path: WORK_PATH });
+
+  const afterCollapse = await collapsePage.evaluate(
+    ({ work, root, target }) => {
+      const rootRect = document
+        .querySelector(`.dir-group[data-path="${root}"]`)
+        ?.getBoundingClientRect();
+      const primary = document.querySelector(
+        ".file-row.is-primary, .dir-group.is-primary",
+      );
+      return {
+        selected: window.foldgraph.state.selected,
+        selection: [...window.foldgraph.state.selection],
+        inspector: document.querySelector(".inspector__name")?.textContent ?? null,
+        primary: primary?.dataset.path ?? null,
+        primaryRendered: Boolean(document.querySelector(`[data-path="${work}"]`)),
+        rootHeader: rootRect
+          ? { x: rootRect.left + rootRect.width / 2, y: rootRect.top + 14 }
+          : null,
+        workCard: Boolean(document.querySelector(`.dir-group[data-path="${work}"]`)),
+        targetRow: Boolean(
+          document.querySelector(`.file-row[data-path="${target}"]`),
+        ),
+      };
+    },
+    { work: WORK_PATH, root: R, target: DEEP_TARGET },
+  );
+  const tweenDuration =
+    collapseTween.samples.length > 1
+      ? collapseTween.samples.at(-1).t - collapseTween.samples[0].t
+      : 0;
+  check(
+    `${prefix}: RKS-75 collapse moves selection and the inspector to Work`,
+    afterCollapse.selected === WORK_PATH &&
+      afterCollapse.selection.length === 1 &&
+      afterCollapse.selection[0] === WORK_PATH &&
+      afterCollapse.inspector === "Work" &&
+      afterCollapse.primary === WORK_PATH &&
+      afterCollapse.primaryRendered &&
+      afterCollapse.workCard === false &&
+      afterCollapse.targetRow === false,
+    afterCollapse,
+  );
+  check(
+    `${prefix}: RKS-75 collapse eases one 250–350 ms camera move and never refits`,
+    collapseTween.before === collapseTween.atClick &&
+      collapseTween.final !== collapseTween.before &&
+      collapseTween.samples.length > 5 &&
+      tweenDuration >= 250 &&
+      tweenDuration <= 350 &&
+      collapseTween.fitCalls === 0,
+    {
+      before: collapseTween.before,
+      atClick: collapseTween.atClick,
+      final: collapseTween.final,
+      sampleCount: collapseTween.samples.length,
+      tweenDuration,
+      fitCalls: collapseTween.fitCalls,
+    },
+  );
+  const anchoredOnParent =
+    workCardPoint && afterCollapse.rootHeader
+      ? Math.abs(afterCollapse.rootHeader.x - workCardPoint.x) <= 1.5 &&
+        Math.abs(afterCollapse.rootHeader.y - workCardPoint.y) <= 1.5
+      : false;
+  check(
+    `${prefix}: RKS-75 collapse puts the parent card where the closed card was`,
+    anchoredOnParent,
+    { workCardPoint, rootHeader: afterCollapse.rootHeader },
+  );
+
+  const beforeReexpand = await collapsePage.evaluate(
+    () => document.querySelector(".world").style.transform,
+  );
+  await collapsePage.evaluate((path) => {
+    document
+      .querySelector(`.file-row[data-path="${path}"] .file-row__chevron`)
+      ?.click();
+  }, WORK_PATH);
+  await collapsePage.waitForSelector(`.dir-group[data-path="${WORK_PATH}"]`, {
+    timeout: 5000,
+  });
+  await collapsePage.waitForTimeout(450);
+  const reexpanded = await collapsePage.evaluate(
+    ({ work, deep, target }) => ({
+      transform: document.querySelector(".world").style.transform,
+      workCard: Boolean(document.querySelector(`.dir-group[data-path="${work}"]`)),
+      deepCard: Boolean(document.querySelector(`.dir-group[data-path="${deep}"]`)),
+      targetRow: Boolean(
+        document.querySelector(`.file-row[data-path="${target}"]`),
+      ),
+    }),
+    { work: WORK_PATH, deep: DEEP_PATH, target: DEEP_TARGET },
+  );
+  check(
+    `${prefix}: RKS-75 re-expanding a visible card leaves the camera untouched`,
+    reexpanded.transform === beforeReexpand &&
+      reexpanded.workCard &&
+      reexpanded.deepCard &&
+      reexpanded.targetRow,
+    reexpanded,
+  );
+
+  const siblingExpand = await collapsePage.evaluate(
+    async ({ sibling, work }) => {
+      const world = document.querySelector(".world");
+      const calls = [];
+      const original = Element.prototype.animate;
+      Element.prototype.animate = function (...args) {
+        calls.push(Number(args[1]?.duration) || 0);
+        return original.apply(this, args);
+      };
+      const before = world.style.transform;
+      document
+        .querySelector(`.file-row[data-path="${sibling}"] .file-row__chevron`)
+        ?.click();
+      await new Promise((resolve) => setTimeout(resolve, 480));
+      Element.prototype.animate = original;
+      return {
+        before,
+        after: world.style.transform,
+        calls,
+        siblingCard: Boolean(
+          document.querySelector(`.dir-group[data-path="${sibling}"]`),
+        ),
+        workCard: Boolean(document.querySelector(`.dir-group[data-path="${work}"]`)),
+      };
+    },
+    { sibling: `${R}/Photos`, work: WORK_PATH },
+  );
+  check(
+    `${prefix}: RKS-75 expanding a sibling reflows cards without touching the camera`,
+    siblingExpand.before === siblingExpand.after &&
+      siblingExpand.siblingCard &&
+      siblingExpand.workCard &&
+      siblingExpand.calls.some(
+        (duration) => duration >= 160 && duration <= 200,
+      ),
+    siblingExpand,
+  );
+
+  await collapsePage.evaluate((target) => {
+    document.querySelector(`.file-row[data-path="${target}"]`)?.click();
+  }, DEEP_TARGET);
+  await collapsePage.waitForTimeout(350);
+  await collapsePage.evaluate((outside) => {
+    document
+      .querySelector(`.file-row[data-path="${outside}"]`)
+      ?.dispatchEvent(new MouseEvent("click", { bubbles: true, metaKey: true }));
+  }, `${R}/one.txt`);
+  await collapsePage.waitForTimeout(250);
+  await collapsePage.evaluate((path) => {
+    document
+      .querySelector(`.file-row[data-path="${path}"] .file-row__chevron`)
+      ?.click();
+  }, WORK_PATH);
+  await collapsePage.waitForTimeout(600);
+  const multiAfter = await collapsePage.evaluate(
+    ({ work, outside, target }) => ({
+      selected: window.foldgraph.state.selected,
+      selection: [...window.foldgraph.state.selection],
+      inspector: document.querySelector(".inspector__name")?.textContent ?? null,
+      workSelected: document
+        .querySelector(`.file-row[data-path="${work}"]`)
+        ?.classList.contains("is-selected") === true,
+      workPrimary: document
+        .querySelector(`.file-row[data-path="${work}"]`)
+        ?.classList.contains("is-primary") === true,
+      outsidePrimary: document
+        .querySelector(`.file-row[data-path="${outside}"]`)
+        ?.classList.contains("is-primary") === true,
+      targetRow: Boolean(
+        document.querySelector(`.file-row[data-path="${target}"]`),
+      ),
+    }),
+    { work: WORK_PATH, outside: `${R}/one.txt`, target: DEEP_TARGET },
+  );
+  check(
+    `${prefix}: RKS-75 collapse keeps an outside selection and its primary`,
+    multiAfter.selected === `${R}/one.txt` &&
+      multiAfter.selection.length === 2 &&
+      multiAfter.selection.includes(WORK_PATH) &&
+      multiAfter.selection.includes(`${R}/one.txt`) &&
+      multiAfter.inspector === "one.txt" &&
+      multiAfter.workSelected &&
+      multiAfter.outsidePrimary &&
+      multiAfter.workPrimary === false &&
+      multiAfter.targetRow === false,
+    multiAfter,
+  );
+
+  await prepareDeepChain(collapsePage);
+  await collapsePage.emulateMedia({ reducedMotion: "reduce" });
+  const reducedCollapse = await collapsePage.evaluate(async ({ path }) => {
+    const world = document.querySelector(".world");
+    const calls = [];
+    const original = Element.prototype.animate;
+    Element.prototype.animate = function (...args) {
+      calls.push(Number(args[1]?.duration) || 0);
+      return original.apply(this, args);
+    };
+    const before = world.style.transform;
+    document
+      .querySelector(`.file-row[data-path="${path}"] .file-row__chevron`)
+      ?.click();
+    const atClick = world.style.transform;
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    const settled = world.style.transform;
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    Element.prototype.animate = original;
+    return {
+      before,
+      atClick,
+      settled,
+      later: world.style.transform,
+      calls,
+      selected: window.foldgraph.state.selected,
+    };
+  }, { path: WORK_PATH });
+  await collapsePage.emulateMedia({ reducedMotion: "no-preference" });
+  check(
+    `${prefix}: RKS-75 reduced motion applies the final camera instantly`,
+    reducedCollapse.atClick !== reducedCollapse.before &&
+      reducedCollapse.atClick === reducedCollapse.settled &&
+      reducedCollapse.atClick === reducedCollapse.later &&
+      reducedCollapse.calls.length === 0 &&
+      reducedCollapse.selected === WORK_PATH,
+    reducedCollapse,
+  );
+
+  await prepareDeepChain(collapsePage);
+  await collapsePage.evaluate(() => {
+    document.documentElement.dataset.animations = "off";
+  });
+  const motionOffCollapse = await collapsePage.evaluate(async ({ path }) => {
+    const world = document.querySelector(".world");
+    const calls = [];
+    const original = Element.prototype.animate;
+    Element.prototype.animate = function (...args) {
+      calls.push(Number(args[1]?.duration) || 0);
+      return original.apply(this, args);
+    };
+    const before = world.style.transform;
+    document
+      .querySelector(`.file-row[data-path="${path}"] .file-row__chevron`)
+      ?.click();
+    const atClick = world.style.transform;
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    const settled = world.style.transform;
+    await new Promise((resolve) => setTimeout(resolve, 400));
+    Element.prototype.animate = original;
+    return {
+      before,
+      atClick,
+      settled,
+      later: world.style.transform,
+      calls,
+      selected: window.foldgraph.state.selected,
+    };
+  }, { path: WORK_PATH });
+  await collapsePage.evaluate(() => {
+    document.documentElement.dataset.animations = "on";
+  });
+  check(
+    `${prefix}: RKS-75 animations off applies the final camera instantly`,
+    motionOffCollapse.atClick !== motionOffCollapse.before &&
+      motionOffCollapse.atClick === motionOffCollapse.settled &&
+      motionOffCollapse.atClick === motionOffCollapse.later &&
+      motionOffCollapse.calls.length === 0 &&
+      motionOffCollapse.selected === WORK_PATH,
+    motionOffCollapse,
+  );
+
+  // A new gesture always wins: Fit during a collapse tween cancels it cleanly.
+  await prepareDeepChain(collapsePage);
+  const collapseInterrupt = await collapsePage.evaluate(async ({ path }) => {
+    const world = document.querySelector(".world");
+    const view = window.foldgraph.graph;
+    document
+      .querySelector(`.file-row[data-path="${path}"] .file-row__chevron`)
+      ?.click();
+    await new Promise((resolve) => requestAnimationFrame(resolve));
+    view.fit();
+    const atFit = world.style.transform;
+    await new Promise((resolve) => setTimeout(resolve, 450));
+    return {
+      atFit,
+      later: world.style.transform,
+      selected: window.foldgraph.state.selected,
+    };
+  }, { path: WORK_PATH });
+  check(
+    `${prefix}: RKS-75 Fit cancels an in-flight collapse camera move`,
+    collapseInterrupt.atFit === collapseInterrupt.later,
+    collapseInterrupt,
+  );
+
+  // The root has no parent: folding it keeps its own header at the same
+  // on-screen anchor (the world may pan because the root was centred on its
+  // children before the fold).
+  const rootBeforeFold = await collapsePage.evaluate((root) => {
+    const rect = document
+      .querySelector(`.dir-group[data-path="${root}"]`)
+      ?.getBoundingClientRect();
+    return {
+      point: rect ? { x: rect.left + rect.width / 2, y: rect.top + 14 } : null,
+      transform: document.querySelector(".world").style.transform,
+    };
+  }, R);
+  await collapsePage.evaluate((root) => {
+    document
+      .querySelector(`.dir-group[data-path="${root}"] .dir-group__fold`)
+      ?.click();
+  }, R);
+  await collapsePage.waitForTimeout(500);
+  const rootFold = await collapsePage.evaluate((root) => {
+    const rect = document
+      .querySelector(`.dir-group[data-path="${root}"]`)
+      ?.getBoundingClientRect();
+    return {
+      point: rect ? { x: rect.left + rect.width / 2, y: rect.top + 14 } : null,
+      transform: document.querySelector(".world").style.transform,
+      folded: document
+        .querySelector(`.dir-group[data-path="${root}"]`)
+        ?.classList.contains("is-folded") === true,
+      selected: window.foldgraph.state.selected,
+    };
+  }, R);
+  const rootStayed =
+    rootBeforeFold.point && rootFold.point
+      ? Math.abs(rootBeforeFold.point.x - rootFold.point.x) <= 1.5 &&
+        Math.abs(rootBeforeFold.point.y - rootFold.point.y) <= 1.5
+      : false;
+  check(
+    `${prefix}: RKS-75 folding the root keeps its own card under the camera`,
+    rootStayed && rootFold.folded && rootFold.selected === R,
+    { before: rootBeforeFold, after: rootFold, rootStayed },
+  );
+  await collapsePage.close();
+
+  // RKS-75: every collapse gesture produces the same one-tween, parent-anchored
+  // result: a single row click, the card's fold button, Left, and Backspace.
+  const gesturePage = await browser.newPage({
+    viewport: { width: 1600, height: 1000 },
+    deviceScaleFactor,
+  });
+  await gesturePage.addInitScript(installStub, { fixture: FIXTURE, ROOT });
+  await gesturePage.goto(`http://127.0.0.1:${port}/index.html?defaults=1`);
+  await gesturePage.waitForSelector(`.file-row[data-path="${WORK_PATH}"]`, {
+    timeout: 15000,
+  });
+
+  async function recordCollapseGesture(label, perform) {
+    await prepareDeepChain(gesturePage);
+    const pre = await gesturePage.evaluate((work) => {
+      const world = document.querySelector(".world");
+      const rect = document
+        .querySelector(`.dir-group[data-path="${work}"]`)
+        ?.getBoundingClientRect();
+      const record = {
+        before: world.style.transform,
+        point: rect
+          ? { x: rect.left + rect.width / 2, y: rect.top + 14 }
+          : null,
+        samples: [],
+        last: world.style.transform,
+        timer: 0,
+      };
+      record.timer = setInterval(() => {
+        const value = world.style.transform;
+        if (value !== record.last) {
+          record.samples.push({ t: performance.now(), value });
+          record.last = value;
+        }
+      }, 10);
+      window.__RKS75_GESTURE__ = record;
+      return { before: record.before, point: record.point };
+    }, WORK_PATH);
+
+    await perform();
+    await gesturePage.waitForTimeout(650);
+    const post = await gesturePage.evaluate(
+      ({ work, root, target }) => {
+        const record = window.__RKS75_GESTURE__;
+        clearInterval(record.timer);
+        const rootRect = document
+          .querySelector(`.dir-group[data-path="${root}"]`)
+          ?.getBoundingClientRect();
+        const primary = document.querySelector(
+          ".file-row.is-primary, .dir-group.is-primary",
+        );
+        return {
+          final: document.querySelector(".world").style.transform,
+          samples: record.samples.length,
+          duration:
+            record.samples.length > 1
+              ? record.samples.at(-1).t - record.samples[0].t
+              : 0,
+          selected: window.foldgraph.state.selected,
+          selection: [...window.foldgraph.state.selection],
+          inspector:
+            document.querySelector(".inspector__name")?.textContent ?? null,
+          primary: primary?.dataset.path ?? null,
+          point: record.point,
+          rootHeader: rootRect
+            ? { x: rootRect.left + rootRect.width / 2, y: rootRect.top + 14 }
+            : null,
+          targetRow: Boolean(
+            document.querySelector(`.file-row[data-path="${target}"]`),
+          ),
+        };
+      },
+      { work: WORK_PATH, root: R, target: DEEP_TARGET },
+    );
+    const anchored =
+      post.point && post.rootHeader
+        ? Math.abs(post.point.x - post.rootHeader.x) <= 1.5 &&
+          Math.abs(post.point.y - post.rootHeader.y) <= 1.5
+        : false;
+    check(
+      `${prefix}: RKS-75 ${label} collapse selects Work, lands on the parent, and tweens once`,
+      post.selected === WORK_PATH &&
+        post.selection.length === 1 &&
+        post.selection[0] === WORK_PATH &&
+        post.inspector === "Work" &&
+        post.primary === WORK_PATH &&
+        post.targetRow === false &&
+        post.final !== pre.before &&
+        post.samples > 5 &&
+        post.duration >= 250 &&
+        post.duration <= 350 &&
+        anchored,
+      post,
+    );
+  }
+
+  await recordCollapseGesture("row-click", async () => {
+    await gesturePage.evaluate((path) => {
+      document.querySelector(`.file-row[data-path="${path}"]`)?.click();
+    }, WORK_PATH);
+  });
+
+  await recordCollapseGesture("fold-button", async () => {
+    await gesturePage.evaluate((path) => {
+      document
+        .querySelector(`.dir-group[data-path="${path}"] .dir-group__fold`)
+        ?.click();
+    }, WORK_PATH);
+  });
+
+  await recordCollapseGesture("Left", async () => {
+    await gesturePage.locator(`.file-row[data-path="${WORK_PATH}"]`).focus();
+    await gesturePage.keyboard.press("ArrowLeft");
+  });
+
+  await recordCollapseGesture("Backspace", async () => {
+    await gesturePage.locator(`.file-row[data-path="${WORK_PATH}"]`).focus();
+    await gesturePage.keyboard.press("Backspace");
+  });
+  await gesturePage.close();
 
   // RKS-62 review: a folded root must still reveal a deep match, and the
   // reveal must refresh the depth HUD the batch loader owns.

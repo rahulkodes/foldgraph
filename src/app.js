@@ -6,7 +6,7 @@
  * pan/zoom), so typing in the search field never loses focus.
  */
 
-import { createGraphView } from "./graph.js";
+import { createGraphView, STRUCTURE_CAMERA_DURATION } from "./graph.js";
 import { createDragController } from "./drag.js";
 import { createOperations } from "./ops.js";
 import * as format from "./format.js";
@@ -148,12 +148,17 @@ function createGraph() {
     onSelect: (path, event, context) => handleRowSelect(path, event, context),
     onToggleExpand: (path, expanded) => toggleExpand(path, expanded),
     onToggleFold: (path) => {
-      store.toggleFolded(path);
-      renderStructure({ animate: true });
+      if (store.isFolded(path)) {
+        finishUnfold(path);
+      } else {
+        finishCollapse(path, () => store.toggleFolded(path), {
+          animate: true,
+        });
+      }
       // The toggle rebuilt the tree, so the fold button is detached and focus
       // would fall back to the stale selection. Return it to the group row so
       // the tree keys keep working after a fold/unfold.
-      graph?.focusItem(path);
+      graph?.focusItem(path, { moveCamera: false });
     },
     onRetry: (path) => retryDirectory(path),
     onLoadAll: (path) => loadAllHeavy(path),
@@ -738,9 +743,8 @@ function collapseTreeItem() {
   if (item.kind === "group") {
     if (item.path === state.root?.path) return;
     if (item.expanded) {
-      store.toggleFolded(item.path);
-      renderStructure();
-      graph?.focusItem(item.path);
+      finishCollapse(item.path, () => store.toggleFolded(item.path));
+      graph?.focusItem(item.path, { moveCamera: false });
       return;
     }
     const parent = store.parentOf(item.path);
@@ -749,7 +753,9 @@ function collapseTreeItem() {
   }
 
   if (item.kind === "folder" && item.expanded) {
-    void toggleExpand(item.path, false).then(() => graph?.focusItem(item.path));
+    void toggleExpand(item.path, false).then(() =>
+      graph?.focusItem(item.path, { moveCamera: false }),
+    );
     return;
   }
 
@@ -782,9 +788,8 @@ function expandTreeItem() {
 
   if (item.kind === "group") {
     if (!item.expanded) {
-      store.toggleFolded(item.path);
-      renderStructure();
-      graph?.focusItem(item.path);
+      finishUnfold(item.path);
+      graph?.focusItem(item.path, { moveCamera: false });
       return;
     }
     const child = firstDeeperEntry(order, index, item);
@@ -795,9 +800,8 @@ function expandTreeItem() {
   if (item.kind !== "folder") return;
   if (store.isFolded(item.path)) {
     // Folded through the group's fold button: ArrowRight re-expands it.
-    store.toggleFolded(item.path);
-    renderStructure();
-    graph?.focusItem(item.path);
+    finishUnfold(item.path);
+    graph?.focusItem(item.path, { moveCamera: false });
     return;
   }
   if (item.expanded) {
@@ -807,7 +811,9 @@ function expandTreeItem() {
   }
   const node = store.nodeFor(item.path);
   if (!node || !store.canExpand(node)) return;
-  void toggleExpand(item.path, true).then(() => graph?.focusItem(item.path));
+  void toggleExpand(item.path, true).then(() =>
+    graph?.focusItem(item.path, { moveCamera: false }),
+  );
 }
 
 function openInspectorPreview() {
@@ -905,8 +911,7 @@ function handleRowSelect(path, event = {}, { header = false } = {}) {
 
   if (plain && header) {
     if (store.isFolded(path)) {
-      store.toggleFolded(path);
-      renderStructure({ animate: true });
+      finishUnfold(path);
       loadDetails(path);
       return;
     }
@@ -1784,8 +1789,76 @@ async function loadDetails(path) {
 }
 
 /**
- * Expand or collapse one folder. User-driven calls animate the reflow; search
- * reveals, spring-loads, and new-folder setup pass `animate: false`.
+ * Rebuild after a user-driven expansion and keep the new card on screen only
+ * when it landed outside the viewport. A visible row must not move the camera.
+ * @param {string} path
+ * @param {{ animate?: boolean }} [options]
+ */
+function renderExpandedCard(path, { animate = true } = {}) {
+  renderStructure({ animate });
+  if (animate) {
+    graph?.ensurePathVisible(path, {
+      animate: true,
+      duration: STRUCTURE_CAMERA_DURATION,
+    });
+  }
+}
+
+/**
+ * Unfold a group card in place without recentring it: the card is already where
+ * the user clicked, so only an off-screen card moves the camera.
+ * @param {string} path
+ */
+function finishUnfold(path) {
+  store.toggleFolded(path);
+  renderExpandedCard(path);
+}
+
+/**
+ * Finish a user-driven collapse. The closed card's on-screen anchor is read
+ * before the rebuild; any selection inside the subtree moves to the folder;
+ * after the layout pass the parent card is placed where the folder used to be
+ * (or centred when that point was off-screen). Fit is never involved, and with
+ * motion off the final position is applied as-is.
+ *
+ * @param {string} path
+ * @param {() => void} mutate state change that collapses `path`
+ * @param {{ animate?: boolean }} [options]
+ * @returns {boolean} whether the selection moved
+ */
+function finishCollapse(path, mutate, { animate = true } = {}) {
+  const captured = animate ? graph?.viewportRectOf(path) ?? null : null;
+  const primaryBefore = state.selected;
+  const selectionMoved = store.remapSelectionAfterCollapse(path);
+  mutate();
+  renderStructure({ animate });
+  if (animate) {
+    const anchor = store.parentOf(path) ?? path;
+    if (captured?.visible) {
+      graph?.anchorPath(
+        anchor,
+        { x: captured.anchorX, y: captured.anchorY },
+        { animate: true, duration: STRUCTURE_CAMERA_DURATION },
+      );
+    } else {
+      graph?.focusPath(anchor, {
+        animate: true,
+        duration: STRUCTURE_CAMERA_DURATION,
+      });
+    }
+  }
+  // remapSelectionAfterCollapse already reset the details when the primary
+  // moved, so this request owns the newest details token.
+  if (state.selected && state.selected !== primaryBefore) {
+    void loadDetails(state.selected);
+  }
+  return selectionMoved;
+}
+
+/**
+ * Expand or collapse one folder. User-driven calls animate the reflow and keep
+ * the camera on the card; search reveals, spring-loads, and new-folder setup
+ * pass `animate: false` and stay camera-still.
  * @param {string} path
  * @param {boolean} expanded
  * @param {{ animate?: boolean }} [options]
@@ -1795,8 +1868,8 @@ async function toggleExpand(path, expanded, { animate = true } = {}) {
   if (!node || !store.canExpand(node)) return;
 
   if (!expanded) {
-    store.setExpanded(path, false);
-    renderStructure({ animate });
+    if (!store.isExpanded(path)) return;
+    finishCollapse(path, () => store.setExpanded(path, false), { animate });
     return;
   }
 
@@ -1804,7 +1877,7 @@ async function toggleExpand(path, expanded, { animate = true } = {}) {
   // A heavy folder never lists on select, expand, spring-load, or focus: it
   // paints its warning and waits for the explicit Load all (RKS-64).
   if (store.isHeavyGuarded(path)) {
-    renderStructure({ animate });
+    renderExpandedCard(path, { animate });
     return;
   }
   const recordLoadedDepth = () => {
@@ -1813,17 +1886,17 @@ async function toggleExpand(path, expanded, { animate = true } = {}) {
   };
   if (state.listings.get(path)?.loaded) {
     recordLoadedDepth();
-    renderStructure({ animate });
+    renderExpandedCard(path, { animate });
     return;
   }
 
   store.setLoading(path, true);
   state.status = "Scanning…";
-  renderStructure({ animate });
+  renderExpandedCard(path, { animate });
   await loadListing(path);
   recordLoadedDepth();
   state.status = state.banner ? "Folder unavailable" : "Ready";
-  renderStructure({ animate });
+  renderExpandedCard(path, { animate });
 }
 
 /**
@@ -2640,7 +2713,9 @@ function onKeyDown(event) {
     moveTreeFocus(-1);
     return;
   }
-  if (event.key === "ArrowLeft") {
+  if (event.key === "ArrowLeft" || event.key === "Backspace") {
+    // Plain Backspace aliases Left. Cmd/Ctrl+Backspace (Trash) is handled
+    // above, and typing/editing already returned before this point.
     event.preventDefault();
     collapseTreeItem();
     return;

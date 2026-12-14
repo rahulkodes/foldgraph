@@ -121,7 +121,7 @@ documentation:
   `app_data_dir/settings.json`; a profile written before settings were versioned is upgraded once
   to `showFiles: true` (RKS-64) and stamped `settingsVersion: 1`, after which the Show files
   toggle wins and persists. Missing fields take the new defaults. Failed writes roll the UI back.
-- Keyboard navigation over the visible graph in layout order: Up/Down, Left/Right
+- Keyboard navigation over the visible graph in layout order: Up/Down, Left/Backspace/Right
   (collapse-or-parent, expand-or-first-child), Home/End, Return rename, Space opens the inspector
   preview, Numpad Enter or Cmd/Ctrl+Down opens the item, Cmd/Ctrl+Delete trashes with confirmation,
   Cmd/Ctrl+0 fits, and Cmd/Ctrl+Z / Shift+Cmd/Ctrl+Z undo/redo. Navigation is ignored while typing
@@ -653,6 +653,28 @@ Create a fixture with a 54-item folder whose child folder sorts **after** the fi
    `settingsVersion: 1` and `showFiles: true`. Turn Show files off and relaunch: files stay hidden
    (the migration never runs twice), and turning it back on persists the same way.
 
+### Collapse focus and camera motion QA (RKS-75)
+
+Create a fixture with `Work/Deep/Level2/target.txt`, a sibling folder or two, and enough rows that
+the root card starts with a five-row preview.
+
+1. Expand `Work`, then `Deep`, then `Level2`, and select `target.txt`. Collapse `Work` with its
+   chevron: the selection and inspector become `Work`, the root card slides to where the `Work`
+   card was over ~300 ms, and no Fit/refit runs (the view never jumps to a corner). `Work` stays
+   under the pointer.
+2. Repeat with a single click on the open `Work` row, the `Minimize` button on the `Work` card,
+   `Left`, and `Backspace`: each gesture produces exactly one camera move and the same result.
+   With a descendant selected, the primary ring moves to `Work` and never to an unrendered node.
+3. Re-expand `Work` while its row is visible: the card returns with no camera change. Expand a
+   sibling: only the affected cards reflow over ~180 ms and the camera transform is unchanged.
+4. Cmd/Ctrl-click an outside row while a deep row is selected, then collapse the folder on the
+   path: the deep selection becomes the collapsed folder, the outside row stays selected (and
+   primary if it was), and the inspector follows the primary.
+5. Turn macOS Reduce Motion on (or Animations off in Settings) and repeat steps 1 and 3: the
+   camera applies the final position instantly with no intermediate fit, and no card reflow plays.
+6. Collapse the root group: it stays exactly where it is (there is no parent to move to). Pan and
+   zoom during a collapse tween, then press Fit: the new gesture cancels the tween cleanly.
+
 ### Packaged-app QA (T9)
 
 Run on the build machine (macOS 27.2.1, Apple silicon, no Developer ID identity). The app was
@@ -737,6 +759,13 @@ as a drop target, and a deep search reveal that cannot be hidden by a preview.
 The RKS-64 checks cover selection-only disclosure (an open child keeps its anchor row but no
 longer pins its parent open), a heavy folder's warning and **Load all** with no listing before the
 click and no re-listing afterwards, and the persisted settings upgrade.
+
+The RKS-75 checks cover collapse focus: selection and inspector move from a deep descendant to the
+collapsed folder, the parent card lands on the closed card's old screen position, the camera tween
+runs 250–350 ms once (and not at all for a visible expand), Fit is never called, every collapse
+gesture (chevron, row click, fold button, Left, Backspace) matches, outside selections survive,
+reduced motion or the animations setting applies the final camera position instantly, a Fit during
+the tween cancels it cleanly, and folding the root stays on its own card.
 
 ## Security baseline
 

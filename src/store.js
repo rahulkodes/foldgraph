@@ -573,6 +573,43 @@ export function pruneSelection() {
   }
 }
 
+/**
+ * Keep selection visible when a folder is about to be collapsed. Every selected
+ * path inside the disappearing subtree is replaced by the collapsed folder
+ * itself (its row stays in the parent card); selections outside the subtree
+ * stay put; the primary and the shift anchor follow only when they were inside.
+ * The inspector is cleared only when the primary actually moved, so a run that
+ * merely drops a non-primary descendant keeps showing the outside row.
+ *
+ * @param {string} path
+ * @returns {boolean} whether any selection or anchor changed
+ */
+export function remapSelectionAfterCollapse(path) {
+  if (!path) return false;
+  const inside = (value) =>
+    value != null && value !== path && isDescendant(value, path);
+  const next = new Set();
+  let dropped = false;
+  for (const selected of state.selection) {
+    if (selected === path) next.add(path);
+    else if (inside(selected)) dropped = true;
+    else next.add(selected);
+  }
+  const primaryMoved = inside(state.selected);
+  const adoptPrimary = state.selected == null && dropped;
+  const anchorMoved = inside(state.selectionAnchor);
+  if (!dropped && !primaryMoved && !anchorMoved) return false;
+
+  if (dropped || primaryMoved) next.add(path);
+  state.selection = next;
+  if (primaryMoved || adoptPrimary) {
+    state.selected = path;
+    resetDetails();
+  }
+  if (anchorMoved) state.selectionAnchor = path;
+  return true;
+}
+
 /** Remove paths that a batch sent to Trash from every view-state set. */
 export function forgetPaths(paths) {
   for (const path of paths ?? []) {
