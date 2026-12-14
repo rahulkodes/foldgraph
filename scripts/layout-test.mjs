@@ -17,9 +17,12 @@ import {
   GROUP_PADDING,
   HEADER_HEIGHT,
   ROW_HEIGHT,
+  cameraPanForItem,
   computeLayout,
+  itemHeaderVisible,
   noteFor,
   showsMore,
+  viewportRectForItem,
 } from "../src/graph.js";
 import * as store from "../src/store.js";
 
@@ -281,6 +284,70 @@ test("a child card without its anchor row draws no fallback edge", () => {
   ]);
   const layout = computeLayout(parent);
   assert.equal(layout.edges.length, 0);
+});
+
+/* ------------------------------------------------------ camera target math */
+
+function cameraItem(overrides = {}) {
+  return {
+    x: 580,
+    y: 240,
+    width: COLUMN_WIDTH,
+    height: 300,
+    headerHeight: HEADER_HEIGHT,
+    anchorY: 240 + HEADER_HEIGHT / 2,
+    ...overrides,
+  };
+}
+
+test("a camera target centres an item when no point is given", () => {
+  const item = cameraItem();
+  const viewportSize = { width: 1200, height: 800 };
+  const pan = cameraPanForItem(item, viewportSize, 1);
+  close(
+    pan.x + item.x + item.width / 2,
+    viewportSize.width / 2,
+    "anchor x",
+  );
+  close(pan.y + item.anchorY, viewportSize.height / 2, "anchor y");
+});
+
+test("a camera target anchors a card header at a captured point at any scale", () => {
+  const item = cameraItem();
+  const point = { x: 412.5, y: 287.25 };
+  for (const scale of [1, 1.5, 2]) {
+    const pan = cameraPanForItem(
+      item,
+      { width: 1400, height: 900 },
+      scale,
+      point,
+    );
+    const rect = viewportRectForItem(item, pan, scale);
+    close(rect.anchorX, point.x, `anchor x at scale ${scale}`);
+    close(rect.anchorY, point.y, `anchor y at scale ${scale}`);
+    close(rect.width, item.width * scale, `width at scale ${scale}`);
+    close(rect.height, item.height * scale, `height at scale ${scale}`);
+  }
+});
+
+test("visibility is judged on the header band, with an optional margin", () => {
+  const item = cameraItem({
+    y: 100,
+    anchorY: 100 + HEADER_HEIGHT / 2,
+    height: 2000,
+  });
+  const viewportSize = { width: 1200, height: 800 };
+  assert.equal(itemHeaderVisible(item, { x: 20, y: 20 }, 1, viewportSize), true);
+  // A card whose header sits past the right edge is not visible.
+  assert.equal(
+    itemHeaderVisible(item, { x: 1100, y: 20 }, 1, viewportSize),
+    false,
+  );
+  // The margin keeps a header flush with the edge out of "already visible".
+  assert.equal(
+    itemHeaderVisible(item, { x: 4 - item.x, y: 20 }, 1, viewportSize, 8),
+    false,
+  );
 });
 
 /* ------------------------------------------------------- store preview rules */
@@ -663,4 +730,86 @@ test("+N counts the filtered rows the card would show, not the raw total", () =>
   assert.equal(tree.rows.length, 5);
   assert.equal(tree.moreCount, 53);
   assert.equal(tree.rowCount, 58);
+});
+
+/* ------------------------------------ collapse selection remapping (RKS-75) */
+
+function deepSelectionFixture() {
+  resetStore();
+  store.setListing(
+    "/test",
+    listing([node("/test/Work", "folder"), node("/test/other.txt", "file")]),
+  );
+  store.setListing("/test/Work", listing([node("/test/Work/Deep", "folder")]));
+  store.setListing(
+    "/test/Work/Deep",
+    listing([node("/test/Work/Deep/target.txt", "file")]),
+  );
+  store.setExpanded("/test/Work", true);
+  store.setExpanded("/test/Work/Deep", true);
+}
+
+test("collapsing a folder moves a deep selection to the folder", () => {
+  deepSelectionFixture();
+  store.selectOnly("/test/Work/Deep/target.txt");
+  store.setDetails({ name: "target.txt" });
+
+  assert.equal(store.remapSelectionAfterCollapse("/test/Work"), true);
+  assert.deepEqual([...store.state.selection], ["/test/Work"]);
+  assert.equal(store.state.selected, "/test/Work");
+  assert.equal(store.state.selectionAnchor, "/test/Work");
+  // The inspector drops the hidden node and waits for the folder's details.
+  assert.equal(store.state.details, null);
+  assert.equal(store.state.detailsLoading, true);
+});
+
+test("collapsing preserves selections outside the subtree", () => {
+  deepSelectionFixture();
+  store.setSelection(
+    ["/test/Work/Deep/target.txt", "/test/other.txt"],
+    "/test/Work/Deep/target.txt",
+  );
+
+  assert.equal(store.remapSelectionAfterCollapse("/test/Work"), true);
+  assert.deepEqual(
+    [...store.state.selection].sort(),
+    ["/test/Work", "/test/other.txt"].sort(),
+  );
+  assert.equal(store.state.selected, "/test/Work");
+});
+
+test("an outside primary stays primary and keeps its inspector details", () => {
+  deepSelectionFixture();
+  store.setSelection(
+    ["/test/Work/Deep/target.txt", "/test/other.txt"],
+    "/test/other.txt",
+  );
+  store.setDetails({ name: "other.txt" });
+
+  assert.equal(store.remapSelectionAfterCollapse("/test/Work"), true);
+  assert.equal(store.state.selected, "/test/other.txt");
+  assert.deepEqual(
+    [...store.state.selection].sort(),
+    ["/test/Work", "/test/other.txt"].sort(),
+  );
+  assert.deepEqual(store.state.details, { name: "other.txt" });
+});
+
+test("collapsing a folder that already owns the selection is a no-op", () => {
+  deepSelectionFixture();
+  store.selectOnly("/test/Work");
+
+  assert.equal(store.remapSelectionAfterCollapse("/test/Work"), false);
+  assert.deepEqual([...store.state.selection], ["/test/Work"]);
+  assert.equal(store.state.selected, "/test/Work");
+  assert.equal(store.state.selectionAnchor, "/test/Work");
+});
+
+test("collapsing moves a shift anchor that was inside the subtree", () => {
+  deepSelectionFixture();
+  store.selectOnly("/test/Work/Deep/target.txt");
+  store.state.selectionAnchor = "/test/Work/Deep/target.txt";
+
+  store.remapSelectionAfterCollapse("/test/Work");
+  assert.equal(store.state.selectionAnchor, "/test/Work");
 });

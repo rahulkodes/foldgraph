@@ -23,6 +23,70 @@ export const ROW_INSET = 4;
 
 const ICON_CONCURRENCY = 8;
 
+/** Camera ease used by a user-driven expand or collapse. */
+export const STRUCTURE_CAMERA_DURATION = 300;
+
+/**
+ * Viewport-local box of one layout item. `anchorX`/`anchorY` are the point a
+ * camera move keeps stable: a card's header centre or a row's centre.
+ * @param {{ x: number, y: number, width: number, height: number, headerHeight: number, anchorY: number }} item
+ * @param {{ x: number, y: number }} pan
+ * @param {number} scale
+ */
+export function viewportRectForItem(item, pan, scale) {
+  const left = pan.x + item.x * scale;
+  const top = pan.y + item.y * scale;
+  return {
+    x: left,
+    y: top,
+    width: item.width * scale,
+    height: item.height * scale,
+    anchorX: left + (item.width / 2) * scale,
+    anchorY: pan.y + item.anchorY * scale,
+  };
+}
+
+/**
+ * The pan that places an item's anchor at a viewport-local point. The point
+ * defaults to the viewport centre, which is what a search reveal uses; a
+ * collapse passes the point the closed card occupied.
+ * @param {{ x: number, y: number, width: number, anchorY: number }} item
+ * @param {{ width: number, height: number }} viewportSize
+ * @param {number} scale
+ * @param {{ x: number, y: number } | null} [point]
+ */
+export function cameraPanForItem(item, viewportSize, scale, point = null) {
+  const target = point ?? {
+    x: viewportSize.width / 2,
+    y: viewportSize.height / 2,
+  };
+  return {
+    x: target.x - (item.x + item.width / 2) * scale,
+    y: target.y - item.anchorY * scale,
+  };
+}
+
+/**
+ * True when an item's header band is fully inside the viewport. A card can be
+ * taller than the viewport, so visibility is judged on its header, not its
+ * whole body. Used to decide whether an expand may move the camera at all.
+ * @param {{ x: number, y: number, width: number, headerHeight: number }} item
+ * @param {{ x: number, y: number }} pan
+ * @param {number} scale
+ * @param {{ width: number, height: number }} viewportSize
+ * @param {number} [margin]
+ */
+export function itemHeaderVisible(item, pan, scale, viewportSize, margin = 0) {
+  const left = pan.x + item.x * scale;
+  const top = pan.y + item.y * scale;
+  return (
+    left >= margin &&
+    top >= margin &&
+    left + item.width * scale <= viewportSize.width - margin &&
+    top + item.headerHeight * scale <= viewportSize.height - margin
+  );
+}
+
 /**
  * The visible tree node shape produced by `store.buildTree`.
  * @typedef {object} GroupModel
@@ -462,27 +526,75 @@ export function createGraphView(options) {
   /**
    * Center a node. `animate` runs a ~350 ms ease-in-out camera move instead of
    * the `.world` CSS transition; the rAF path disables that transition first.
+   * Search reveals keep this row-first, centred behaviour.
    * @param {string} path
    * @param {{ animate?: boolean, duration?: number }} [options]
    */
   function focusPath(path, { animate = false, duration = 350 } = {}) {
-    const row = layout.rows.find((entry) => entry.node.path === path);
-    const group = layout.groups.find((entry) => entry.path === path);
-    if (!row && !group) return false;
-    const centerX = row ? row.x + row.width / 2 : group.x + COLUMN_WIDTH / 2;
-    const centerY = row
-      ? row.y + ROW_HEIGHT / 2
-      : group.y + HEADER_HEIGHT / 2;
+    const item = layoutItem(path);
+    if (!item) return false;
     const rect = viewport.getBoundingClientRect();
-    const target = {
-      x: rect.width / 2 - centerX * scale,
-      y: rect.height / 2 - centerY * scale,
+    moveCameraTo(cameraPanForItem(item, rect, scale), { animate, duration });
+    return true;
+  }
+
+  /**
+   * The layout entry for a path. `preferGroup` picks the expanded card over the
+   * folder's row in its parent, which is what expand/collapse tracking wants;
+   * the default matches `focusPath` (row first) so search stays unchanged.
+   * @param {string} path
+   * @param {{ preferGroup?: boolean }} [options]
+   */
+  function layoutItem(path, { preferGroup = false } = {}) {
+    const group = layout.groups.find((entry) => entry.path === path);
+    const row = layout.rows.find((entry) => entry.node.path === path);
+    if (group && (preferGroup || !row)) return groupItem(group);
+    if (row) return rowItem(row);
+    return null;
+  }
+
+  function groupItem(group) {
+    return {
+      kind: "group",
+      x: group.x,
+      y: group.y,
+      width: COLUMN_WIDTH,
+      height: group.height,
+      headerHeight: HEADER_HEIGHT,
+      anchorY: group.y + HEADER_HEIGHT / 2,
     };
+  }
+
+  function rowItem(row) {
+    return {
+      kind: "row",
+      x: row.x,
+      y: row.y,
+      width: row.width,
+      height: row.height,
+      headerHeight: row.height,
+      anchorY: row.y + row.height / 2,
+    };
+  }
+
+  /**
+   * One camera path for every move. `animate` runs the single ease-in-out rAF
+   * tween; otherwise the final position applies immediately. Every caller goes
+   * through `cancelCamera()` first, so Fit, zoom, and pan always win.
+   * @param {{ x: number, y: number }} target
+   * @param {{ animate?: boolean, duration?: number }} [options]
+   */
+  function moveCameraTo(target, { animate = false, duration = 350 } = {}) {
     cancelCamera();
+    // A camera move to where the camera already sits is not a move: collapsing
+    // the root card, or expanding a visible row, must leave the transform alone.
+    if (Math.abs(target.x - pan.x) < 0.5 && Math.abs(target.y - pan.y) < 0.5) {
+      return;
+    }
     if (!animate || !animationsEnabled()) {
       pan = target;
       applyTransform();
-      return true;
+      return;
     }
 
     const start = { ...pan };
@@ -506,6 +618,70 @@ export function createGraphView(options) {
       }
     };
     cameraFrame = requestAnimationFrame(step);
+  }
+
+  /**
+   * The card's (or row's) viewport-local box and anchor. Cards win over rows so
+   * expand and collapse track the card a user just closed, not the row inside
+   * its parent. Returns null when the path is not rendered.
+   * @param {string} path
+   */
+  function viewportRectOf(path) {
+    const item = layoutItem(path, { preferGroup: true });
+    if (!item) return null;
+    const rect = viewport.getBoundingClientRect();
+    const geometry = viewportRectForItem(item, pan, scale);
+    return {
+      ...geometry,
+      kind: item.kind,
+      headerHeight: item.headerHeight * scale,
+      visible:
+        geometry.anchorX >= 0 &&
+        geometry.anchorX <= rect.width &&
+        geometry.anchorY >= 0 &&
+        geometry.anchorY <= rect.height,
+    };
+  }
+
+  /**
+   * Put a card's header centre (or a row's centre) at a viewport-local point.
+   * This is how a collapse keeps the parent where the closed card used to be.
+   * @param {string} path
+   * @param {{ x: number, y: number }} point
+   * @param {{ animate?: boolean, duration?: number }} [options]
+   */
+  function anchorPath(
+    path,
+    point,
+    { animate = true, duration = STRUCTURE_CAMERA_DURATION } = {},
+  ) {
+    if (!point) return false;
+    const item = layoutItem(path, { preferGroup: true });
+    if (!item) return false;
+    const rect = viewport.getBoundingClientRect();
+    moveCameraTo(cameraPanForItem(item, rect, scale, point), {
+      animate,
+      duration,
+    });
+    return true;
+  }
+
+  /**
+   * Bring a card back on screen only when its header is not already fully
+   * visible. Expanding or unfolding a row the user can see must not move the
+   * camera at all.
+   * @param {string} path
+   * @param {{ animate?: boolean, duration?: number, margin?: number }} [options]
+   */
+  function ensurePathVisible(
+    path,
+    { animate = true, duration = STRUCTURE_CAMERA_DURATION, margin = 8 } = {},
+  ) {
+    const item = layoutItem(path, { preferGroup: true });
+    if (!item) return false;
+    const rect = viewport.getBoundingClientRect();
+    if (itemHeaderVisible(item, pan, scale, rect, margin)) return false;
+    moveCameraTo(cameraPanForItem(item, rect, scale), { animate, duration });
     return true;
   }
 
@@ -517,9 +693,15 @@ export function createGraphView(options) {
     world.classList.remove("is-camera-animating");
   }
 
-  /** Center a node and move DOM focus to its row or group header. */
-  function focusItem(path) {
-    if (!focusPath(path)) return false;
+  /**
+   * Center a node and move DOM focus to its row or group header.
+   * `moveCamera: false` leaves the camera alone, for callers that already ran
+   * exactly one camera move (keyboard collapse/expand).
+   * @param {string} path
+   * @param {{ moveCamera?: boolean }} [options]
+   */
+  function focusItem(path, { moveCamera = true } = {}) {
+    if (moveCamera && !focusPath(path)) return false;
     const element = elementFor(path);
     if (!element) return false;
     setTabStop(path);
@@ -1166,6 +1348,9 @@ export function createGraphView(options) {
     zoomBy,
     focusPath,
     focusItem,
+    anchorPath,
+    ensurePathVisible,
+    viewportRectOf,
     setTabStop,
     getTabStop: () => tabStop,
     applySelection,
