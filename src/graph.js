@@ -88,6 +88,74 @@ export function itemHeaderVisible(item, pan, scale, viewportSize, margin = 0) {
 }
 
 /**
+ * Minimal pan delta that brings `rect` (already in viewport-local coordinates)
+ * inside the viewport margins. A box that fits shifts only by the missing
+ * edge delta; a box that is larger than the available viewport on an axis
+ * keeps its leading edge inside the margin band instead of being recentred.
+ * @param {{ x: number, y: number, width: number, height: number }} rect
+ * @param {{ width: number, height: number }} viewportSize
+ * @param {number} [margin]
+ * @returns {{ x: number, y: number }}
+ */
+export function minimalPanDelta(rect, viewportSize, margin = 8) {
+  return {
+    x: axisPanDelta(rect.x, rect.width, viewportSize.width, margin),
+    y: axisPanDelta(rect.y, rect.height, viewportSize.height, margin),
+  };
+}
+
+function axisPanDelta(start, size, extent, margin) {
+  const min = margin;
+  const max = Math.max(min, extent - margin);
+  if (size > max - min) {
+    if (start < min) return min - start;
+    if (start > max) return max - start;
+    return 0;
+  }
+  if (start < min) return min - start;
+  if (start + size > max) return max - (start + size);
+  return 0;
+}
+
+/**
+ * Convert a world-space box through the camera transform into viewport-local
+ * coordinates.
+ * @param {{ x: number, y: number, width: number, height: number }} box
+ * @param {{ x: number, y: number }} pan
+ * @param {number} scale
+ */
+export function worldBoxToViewport(box, pan, scale) {
+  return {
+    x: pan.x + box.x * scale,
+    y: pan.y + box.y * scale,
+    width: box.width * scale,
+    height: box.height * scale,
+  };
+}
+
+/**
+ * `minimalPanDelta` for a world-space box and the current camera.
+ * @param {{ x: number, y: number, width: number, height: number }} box
+ * @param {{ x: number, y: number }} pan
+ * @param {number} scale
+ * @param {{ width: number, height: number }} viewportSize
+ * @param {number} [margin]
+ */
+export function minimalPanDeltaForWorldRect(
+  box,
+  pan,
+  scale,
+  viewportSize,
+  margin = 8,
+) {
+  return minimalPanDelta(
+    worldBoxToViewport(box, pan, scale),
+    viewportSize,
+    margin,
+  );
+}
+
+/**
  * The visible tree node shape produced by `store.buildTree`.
  * @typedef {object} GroupModel
  * @property {string} path
@@ -121,6 +189,160 @@ export function computeLayout(tree, editing = null) {
   const edges = [];
   place(measured, 0, 0, groups, rows, edges);
 
+  let width = 0;
+  let height = 0;
+  for (const group of groups) {
+    width = Math.max(width, group.x + COLUMN_WIDTH);
+    height = Math.max(height, group.y + group.height);
+  }
+  return { width, height, groups, rows, edges };
+}
+
+/**
+ * Stabilize a freshly computed layout against the previous one.
+ *
+ * Existing cards keep their previous world y unless another card in the same
+ * column forces them down; new cards start at their computed y and are pushed
+ * down only to clear a collision. The anchor card (when both layouts contain
+ * it) is pinned to its previous y. Rows, edges, and bounds are rebuilt from the
+ * reconciled card positions so every endpoint stays attached.
+ *
+ * @param {{ groups: any[], rows?: any[], edges?: any[], width?: number, height?: number } | null} previous
+ * @param {ReturnType<typeof computeLayout>} next
+ * @param {{ anchorPath?: string | null }} [options]
+ */
+export function reconcileLayout(previous, next, { anchorPath = null } = {}) {
+  if (!next || next.groups.length === 0) {
+    return { width: 0, height: 0, groups: [], rows: [], edges: [] };
+  }
+  const previousGroups = new Map(
+    (previous?.groups ?? []).map((group) => [group.path, group]),
+  );
+  /** @type {Map<number, any[]>} */
+  const columns = new Map();
+  for (const group of next.groups) {
+    const column = columns.get(group.x) ?? [];
+    column.push(group);
+    columns.set(group.x, column);
+  }
+  /** @type {Map<string, number>} */
+  const placedY = new Map();
+  const desiredY = (group) => {
+    const old = previousGroups.get(group.path);
+    return old ? old.y : group.y;
+  };
+
+  for (const column of columns.values()) {
+    column.sort(
+      (left, right) =>
+        left.y - right.y || left.path.localeCompare(right.path),
+    );
+    const anchorIndex =
+      anchorPath && previousGroups.has(anchorPath)
+        ? column.findIndex((group) => group.path === anchorPath)
+        : -1;
+
+    if (anchorIndex < 0) {
+      let floor = -Infinity;
+      for (const group of column) {
+        const y = Math.max(desiredY(group), floor);
+        placedY.set(group.path, y);
+        floor = y + group.height;
+      }
+      continue;
+    }
+
+    const anchor = column[anchorIndex];
+    const anchorY = previousGroups.get(anchor.path).y;
+    const before = [];
+    let floor = -Infinity;
+    for (let index = 0; index < anchorIndex; index += 1) {
+      const group = column[index];
+      const y = Math.max(desiredY(group), floor);
+      before.push({ group, y });
+      floor = y + group.height;
+    }
+    // Cards before the anchor in the same column never push the anchor down:
+    // if growth makes them collide, pack them back upward out of its way.
+    if (before.length > 0 && floor > anchorY) {
+      let limit = anchorY;
+      for (let index = before.length - 1; index >= 0; index -= 1) {
+        const entry = before[index];
+        entry.y = Math.min(
+          desiredY(entry.group),
+          limit - entry.group.height,
+        );
+        limit = entry.y;
+      }
+      if (before[0].y < 0) {
+        let cursor = 0;
+        for (const entry of before) {
+          entry.y = Math.max(desiredY(entry.group), cursor);
+          cursor = entry.y + entry.group.height;
+        }
+      }
+    }
+    for (const entry of before) placedY.set(entry.group.path, entry.y);
+    const placedAnchorY = Math.max(
+      anchorY,
+      before.length > 0
+        ? before[before.length - 1].y +
+            before[before.length - 1].group.height
+        : anchorY,
+    );
+    placedY.set(anchor.path, placedAnchorY);
+    let cursor = placedAnchorY + anchor.height;
+    for (let index = anchorIndex + 1; index < column.length; index += 1) {
+      const group = column[index];
+      const y = Math.max(desiredY(group), cursor);
+      placedY.set(group.path, y);
+      cursor = y + group.height;
+    }
+  }
+
+  const groups = next.groups.map((group) => ({
+    ...group,
+    y: placedY.get(group.path) ?? group.y,
+  }));
+  const byPath = new Map(groups.map((group) => [group.path, group]));
+  const rows = [];
+  const edges = [];
+  for (const group of groups) {
+    if (group.folded) continue;
+    group.rows.forEach((row, index) => {
+      rows.push({
+        node: row.node,
+        dir: group.path,
+        expanded: row.expanded,
+        x: group.x + ROW_INSET,
+        y: group.y + HEADER_HEIGHT + GROUP_PADDING + index * ROW_HEIGHT,
+        width: COLUMN_WIDTH - ROW_INSET * 2,
+        height: ROW_HEIGHT,
+      });
+    });
+  }
+  for (const edge of next.edges) {
+    const parent = byPath.get(edge.from);
+    const child = byPath.get(edge.childPath);
+    if (!parent || !child) continue;
+    const rowIndex = parent.rows.findIndex(
+      (row) => row.node.path === edge.childPath,
+    );
+    if (rowIndex < 0) continue;
+    edges.push({
+      from: parent.path,
+      childPath: child.path,
+      x1: parent.x + COLUMN_WIDTH - ROW_INSET,
+      y1:
+        parent.y +
+        HEADER_HEIGHT +
+        GROUP_PADDING +
+        rowIndex * ROW_HEIGHT +
+        ROW_HEIGHT / 2,
+      x2: child.x,
+      y2: child.y + HEADER_HEIGHT / 2,
+    });
+  }
   let width = 0;
   let height = 0;
   for (const group of groups) {
@@ -322,6 +544,8 @@ export function createGraphView(options) {
   let panStart = { x: 0, y: 0 };
   let moved = false;
   let cameraFrame = 0;
+  /** @type {Set<{ frame: number }>} */
+  const edgeTweens = new Set();
 
   /** @type {Map<string, HTMLElement>} */
   const rowElements = new Map();
@@ -644,44 +868,50 @@ export function createGraphView(options) {
   }
 
   /**
-   * Put a card's header centre (or a row's centre) at a viewport-local point.
-   * This is how a collapse keeps the parent where the closed card used to be.
-   * @param {string} path
-   * @param {{ x: number, y: number }} point
-   * @param {{ animate?: boolean, duration?: number }} [options]
-   */
-  function anchorPath(
-    path,
-    point,
-    { animate = true, duration = STRUCTURE_CAMERA_DURATION } = {},
-  ) {
-    if (!point) return false;
-    const item = layoutItem(path, { preferGroup: true });
-    if (!item) return false;
-    const rect = viewport.getBoundingClientRect();
-    moveCameraTo(cameraPanForItem(item, rect, scale, point), {
-      animate,
-      duration,
-    });
-    return true;
-  }
-
-  /**
-   * Bring a card back on screen only when its header is not already fully
-   * visible. Expanding or unfolding a row the user can see must not move the
-   * camera at all.
-   * @param {string} path
+   * Bring one or more rows/cards into view by only the missing delta. Resolves
+   * each target row-first unless `preferGroup` is set (for card reveals), then
+   * computes the union viewport box and pans minimally. No target changes when
+   * everything already fits; no centred fallback or Fit is ever used.
+   * @param {(string | { path: string, preferGroup?: boolean })[] | string | { path: string, preferGroup?: boolean }} targets
    * @param {{ animate?: boolean, duration?: number, margin?: number }} [options]
    */
-  function ensurePathVisible(
-    path,
+  function revealPathsMinimally(
+    targets,
     { animate = true, duration = STRUCTURE_CAMERA_DURATION, margin = 8 } = {},
   ) {
-    const item = layoutItem(path, { preferGroup: true });
-    if (!item) return false;
+    cancelCamera();
+    const list = Array.isArray(targets) ? targets : targets ? [targets] : [];
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    let found = 0;
+    for (const target of list) {
+      const descriptor = typeof target === "string" ? { path: target } : target;
+      if (!descriptor?.path) continue;
+      const item = layoutItem(descriptor.path, {
+        preferGroup: descriptor.preferGroup === true,
+      });
+      if (!item) continue;
+      const box = viewportRectForItem(item, pan, scale);
+      minX = Math.min(minX, box.x);
+      minY = Math.min(minY, box.y);
+      maxX = Math.max(maxX, box.x + box.width);
+      maxY = Math.max(maxY, box.y + box.height);
+      found += 1;
+    }
+    if (found === 0) return false;
     const rect = viewport.getBoundingClientRect();
-    if (itemHeaderVisible(item, pan, scale, rect, margin)) return false;
-    moveCameraTo(cameraPanForItem(item, rect, scale), { animate, duration });
+    const delta = minimalPanDelta(
+      { x: minX, y: minY, width: maxX - minX, height: maxY - minY },
+      { width: rect.width, height: rect.height },
+      margin,
+    );
+    if (Math.abs(delta.x) < 0.5 && Math.abs(delta.y) < 0.5) return false;
+    moveCameraTo(
+      { x: pan.x + delta.x, y: pan.y + delta.y },
+      { animate, duration },
+    );
     return true;
   }
 
@@ -696,24 +926,53 @@ export function createGraphView(options) {
   /**
    * Center a node and move DOM focus to its row or group header.
    * `moveCamera: false` leaves the camera alone, for callers that already ran
-   * exactly one camera move (keyboard collapse/expand).
+   * exactly one camera move (keyboard collapse/expand). Keyboard focus moves
+   * the camera only by the minimal reveal delta, never by centring.
    * @param {string} path
    * @param {{ moveCamera?: boolean }} [options]
    */
   function focusItem(path, { moveCamera = true } = {}) {
-    if (moveCamera && !focusPath(path)) return false;
     const element = elementFor(path);
     if (!element) return false;
+    if (moveCamera) {
+      revealPathsMinimally([{ path, preferGroup: false }], {
+        animate: true,
+        duration: STRUCTURE_CAMERA_DURATION,
+      });
+    }
     setTabStop(path);
     element.focus({ preventScroll: true });
     return true;
   }
 
+  function edgePathData(edge) {
+    const control = (edge.x2 - edge.x1) * 0.5;
+    return `M ${edge.x1} ${edge.y1} C ${edge.x1 + control} ${edge.y1}, ${edge.x2 - control} ${edge.y2}, ${edge.x2} ${edge.y2}`;
+  }
+
+  function applyEdgeGeometry(pathElement, dot, edge) {
+    pathElement.setAttribute("d", edgePathData(edge));
+    dot.setAttribute("cx", String(edge.x1));
+    dot.setAttribute("cy", String(edge.y1));
+  }
+
   function render(tree, renderOptions = {}) {
-    const previousGroups = new Map(
-      layout.groups.map((group) => [group.path, group]),
+    cancelEdgeAnimations();
+    if (renderOptions.anchorPath || renderOptions.animate === true) {
+      cancelCamera();
+    }
+    const previousLayout = layout;
+    const computed = computeLayout(tree, renderOptions.editing ?? null);
+    const nextLayout = reconcileLayout(previousLayout, computed, {
+      anchorPath: renderOptions.anchorPath ?? null,
+    });
+    const previousPaths = new Set(
+      previousLayout.groups.map((group) => group.path),
     );
-    layout = computeLayout(tree, renderOptions.editing ?? null);
+    const addedGroupPaths = nextLayout.groups
+      .filter((group) => !previousPaths.has(group.path))
+      .map((group) => group.path);
+    layout = nextLayout;
     // A structural rerender replaces any inline editor; mark the old input so
     // its blur handler does not turn the rebuild into an accidental commit.
     for (const input of groupsLayer.querySelectorAll(".inline-editor")) {
@@ -757,22 +1016,27 @@ export function createGraphView(options) {
     edgeElements = [];
     for (const edge of layout.edges) {
       const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
-      const control = (edge.x2 - edge.x1) * 0.5;
-      path.setAttribute(
-        "d",
-        `M ${edge.x1} ${edge.y1} C ${edge.x1 + control} ${edge.y1}, ${edge.x2 - control} ${edge.y2}, ${edge.x2} ${edge.y2}`,
-      );
+      path.setAttribute("d", edgePathData(edge));
       path.setAttribute("class", "edge");
+      path.dataset.childPath = edge.childPath;
+      path.dataset.fromPath = edge.from;
 
       const dot = document.createElementNS("http://www.w3.org/2000/svg", "circle");
       dot.setAttribute("cx", String(edge.x1));
       dot.setAttribute("cy", String(edge.y1));
       dot.setAttribute("r", "2.2");
       dot.setAttribute("class", "edge-dot");
+      dot.dataset.childPath = edge.childPath;
 
       edgeFragment.appendChild(path);
       edgeFragment.appendChild(dot);
-      edgeElements.push({ path, dot, childPath: edge.childPath });
+      edgeElements.push({
+        path,
+        dot,
+        from: edge.from,
+        childPath: edge.childPath,
+        edge: { ...edge },
+      });
     }
     edgeLayer.replaceChildren(edgeFragment);
 
@@ -781,16 +1045,23 @@ export function createGraphView(options) {
     applyPlanHighlight();
     applyTabStop();
     applyTransform();
-    if (renderOptions.animate === true) animateGroups(previousGroups);
+    if (renderOptions.animate === true) {
+      animateGroups(previousLayout);
+      animateEdges(previousLayout);
+    }
+    return { addedGroupPaths };
   }
 
   /**
    * Reflow existing cards from their previous position and fade new cards in.
    * Only user-driven expand/collapse passes `animate: true`; initial loads,
    * watcher patches, fit, and search-chain loads stay instant.
-   * @param {Map<string, { x: number, y: number, height: number }>} previous
+   * @param {{ groups: any[] }} previousLayout
    */
-  function animateGroups(previous) {
+  function animateGroups(previousLayout) {
+    const previous = new Map(
+      (previousLayout?.groups ?? []).map((group) => [group.path, group]),
+    );
     if (previous.size === 0 || !animationsEnabled()) return;
     const duration = 180;
     const easing = "cubic-bezier(0.2, 0.65, 0.3, 1)";
@@ -824,6 +1095,101 @@ export function createGraphView(options) {
       }
       element.animate([from, to], { duration, easing, fill: "none" });
     }
+  }
+
+  /**
+   * Tween edge paths and their source dots between the previous and reconciled
+   * endpoints so they stay attached to cards during the FLIP reflow. New edges
+   * fade in with their cards; reduced motion leaves them at final coordinates.
+   * @param {{ edges?: any[] }} previousLayout
+   */
+  function animateEdges(previousLayout) {
+    if (!animationsEnabled()) return;
+    if ((previousLayout?.groups?.length ?? 0) === 0) return;
+    const previousEdges = new Map(
+      (previousLayout?.edges ?? []).map((edge) => [
+        `${edge.from}\u0000${edge.childPath}`,
+        edge,
+      ]),
+    );
+    const duration = 180;
+    const easing = cubicBezierEasing(0.2, 0.65, 0.3, 1);
+    for (const entry of edgeElements) {
+      const key = `${entry.from}\u0000${entry.childPath}`;
+      const old = previousEdges.get(key);
+      if (!old) {
+        entry.path.animate(
+          [{ opacity: 0 }, { opacity: 1 }],
+          { duration: 160, easing: "ease-out", fill: "none" },
+        );
+        entry.dot.animate(
+          [{ opacity: 0 }, { opacity: 1 }],
+          { duration: 160, easing: "ease-out", fill: "none" },
+        );
+        continue;
+      }
+      const target = entry.edge;
+      if (
+        Math.abs(old.x1 - target.x1) < 0.5 &&
+        Math.abs(old.y1 - target.y1) < 0.5 &&
+        Math.abs(old.x2 - target.x2) < 0.5 &&
+        Math.abs(old.y2 - target.y2) < 0.5
+      ) {
+        continue;
+      }
+      applyEdgeGeometry(entry.path, entry.dot, old);
+      const startTime = performance.now();
+      const tween = { frame: 0 };
+      const step = (now) => {
+        const t = Math.min(1, (now - startTime) / duration);
+        const eased = easing(t);
+        applyEdgeGeometry(entry.path, entry.dot, {
+          x1: old.x1 + (target.x1 - old.x1) * eased,
+          y1: old.y1 + (target.y1 - old.y1) * eased,
+          x2: old.x2 + (target.x2 - old.x2) * eased,
+          y2: old.y2 + (target.y2 - old.y2) * eased,
+        });
+        if (t < 1) {
+          tween.frame = requestAnimationFrame(step);
+        } else {
+          tween.frame = 0;
+          edgeTweens.delete(tween);
+        }
+      };
+      tween.frame = requestAnimationFrame(step);
+      edgeTweens.add(tween);
+    }
+  }
+
+  function cancelEdgeAnimations() {
+    for (const tween of edgeTweens) {
+      if (tween.frame) cancelAnimationFrame(tween.frame);
+    }
+    edgeTweens.clear();
+  }
+
+  function cubicBezierEasing(x1, y1, x2, y2) {
+    const factor = (a1, a2) => 1 - 3 * a2 + 3 * a1;
+    const split = (a1, a2) => 3 * a2 - 6 * a1;
+    const slopeBase = (a1) => 3 * a1;
+    const sample = (t, a1, a2) =>
+      ((factor(a1, a2) * t + split(a1, a2)) * t + slopeBase(a1)) * t;
+    const slope = (t, a1, a2) =>
+      3 * factor(a1, a2) * t * t + 2 * split(a1, a2) * t + slopeBase(a1);
+    return (t) => {
+      if (t <= 0) return 0;
+      if (t >= 1) return 1;
+      let u = t;
+      for (let index = 0; index < 6; index += 1) {
+        const offset = sample(u, x1, x2) - t;
+        if (Math.abs(offset) < 1e-5) break;
+        const derivative = slope(u, x1, x2);
+        if (Math.abs(derivative) < 1e-6) break;
+        u -= offset / derivative;
+      }
+      u = Math.min(1, Math.max(0, u));
+      return sample(u, y1, y2);
+    };
   }
 
   function animationsEnabled() {
@@ -1322,6 +1688,7 @@ export function createGraphView(options) {
 
   function clear() {
     cancelCamera();
+    cancelEdgeAnimations();
     layout = { width: 0, height: 0, groups: [], rows: [], edges: [] };
     rowElements.clear();
     groupElements.clear();
@@ -1348,8 +1715,7 @@ export function createGraphView(options) {
     zoomBy,
     focusPath,
     focusItem,
-    anchorPath,
-    ensurePathVisible,
+    revealPathsMinimally,
     viewportRectOf,
     setTabStop,
     getTabStop: () => tabStop,
@@ -1361,6 +1727,8 @@ export function createGraphView(options) {
     getBounds: () => ({ width: layout.width, height: layout.height }),
     hasPath: (path) => rowElements.has(path) || groupElements.has(path),
     destroy() {
+      cancelCamera();
+      cancelEdgeAnimations();
       viewport.removeEventListener("pointerdown", onPointerDown);
       viewport.removeEventListener("pointermove", onPointerMove);
       viewport.removeEventListener("pointerup", onPointerUp);

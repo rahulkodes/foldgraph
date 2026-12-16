@@ -20,9 +20,13 @@ import {
   cameraPanForItem,
   computeLayout,
   itemHeaderVisible,
+  minimalPanDelta,
+  minimalPanDeltaForWorldRect,
   noteFor,
+  reconcileLayout,
   showsMore,
   viewportRectForItem,
+  worldBoxToViewport,
 } from "../src/graph.js";
 import * as store from "../src/store.js";
 
@@ -348,6 +352,239 @@ test("visibility is judged on the header band, with an optional margin", () => {
     itemHeaderVisible(item, { x: 4 - item.x, y: 20 }, 1, viewportSize, 8),
     false,
   );
+});
+
+/* ------------------------------------------------ minimal pan + reconciliation */
+
+test("minimal pan delta is zero when the box already fits the margins", () => {
+  const viewportSize = { width: 1200, height: 800 };
+  assert.deepEqual(
+    minimalPanDelta({ x: 8, y: 8, width: 1184, height: 784 }, viewportSize),
+    { x: 0, y: 0 },
+  );
+  assert.deepEqual(
+    minimalPanDelta(
+      { x: 20, y: 30, width: 200, height: 100 },
+      viewportSize,
+      8,
+    ),
+    { x: 0, y: 0 },
+  );
+});
+
+test("minimal pan delta shifts only by the missing edge delta", () => {
+  const viewportSize = { width: 1200, height: 800 };
+  // Overflows the right and bottom edges by 58 and 288 at margin 8.
+  assert.deepEqual(
+    minimalPanDelta(
+      { x: 950, y: 780, width: 300, height: 300 },
+      viewportSize,
+      8,
+    ),
+    { x: -58, y: -288 },
+  );
+  // Overflows the left and top edges; the right/bottom stay untouched.
+  assert.deepEqual(
+    minimalPanDelta(
+      { x: -20, y: 4, width: 100, height: 50 },
+      viewportSize,
+      8,
+    ),
+    { x: 28, y: 4 },
+  );
+  // A custom margin is applied consistently.
+  assert.deepEqual(
+    minimalPanDelta(
+      { x: 1100, y: 10, width: 100, height: 100 },
+      viewportSize,
+      20,
+    ),
+    { x: -20, y: 10 },
+  );
+});
+
+test("minimal pan delta aligns the leading edge of an oversized box without oscillating", () => {
+  const viewportSize = { width: 1200, height: 800 };
+  const widerThanViewport = { x: -100, y: 100, width: 1500, height: 100 };
+  const first = minimalPanDelta(widerThanViewport, viewportSize, 8);
+  assert.deepEqual(first, { x: 108, y: 0 });
+  // Once the leading edge is inside the margin band it settles.
+  const settled = {
+    ...widerThanViewport,
+    x: widerThanViewport.x + first.x,
+    y: widerThanViewport.y + first.y,
+  };
+  assert.deepEqual(minimalPanDelta(settled, viewportSize, 8), {
+    x: 0,
+    y: 0,
+  });
+  // A box taller than the viewport only moves when its leading edge is out.
+  assert.deepEqual(
+    minimalPanDelta(
+      { x: 100, y: 1100, width: 200, height: 1600 },
+      viewportSize,
+      8,
+    ),
+    { x: 0, y: -308 },
+  );
+});
+
+test("minimal pan delta converts world boxes through the camera scale", () => {
+  const box = { x: 500, y: 300, width: 204, height: 100 };
+  const pan = { x: -50, y: -20 };
+  const scale = 2;
+  const viewport = worldBoxToViewport(box, pan, scale);
+  assert.deepEqual(viewport, { x: 950, y: 580, width: 408, height: 200 });
+  const expected = minimalPanDelta(viewport, { width: 1200, height: 800 });
+  assert.deepEqual(
+    minimalPanDeltaForWorldRect(
+      box,
+      pan,
+      scale,
+      { width: 1200, height: 800 },
+    ),
+    expected,
+  );
+  assert.deepEqual(expected, { x: -166, y: 0 });
+});
+
+function assertLayoutConsistent(layout) {
+  const groups = new Map(layout.groups.map((entry) => [entry.path, entry]));
+  for (const group of layout.groups) {
+    assert.ok(group.y >= 0, `${group.path} must stay at or below y=0`);
+  }
+  const columns = new Map();
+  for (const group of layout.groups) {
+    const column = columns.get(group.x) ?? [];
+    column.push(group);
+    columns.set(group.x, column);
+  }
+  for (const column of columns.values()) {
+    column.sort((left, right) => left.y - right.y);
+    for (let index = 1; index < column.length; index += 1) {
+      const previous = column[index - 1];
+      const current = column[index];
+      assert.ok(
+        current.y >= previous.y + previous.height - 0.001,
+        `${previous.path} and ${current.path} overlap after reconciliation`,
+      );
+    }
+  }
+  for (const entry of layout.rows) {
+    const parent = groups.get(entry.dir);
+    assert.ok(parent, `missing group for row ${entry.node.path}`);
+    assert.ok(
+      entry.y >= parent.y + HEADER_HEIGHT + GROUP_PADDING - 0.001,
+      `${entry.node.path} starts above its reconciled card body`,
+    );
+    assert.ok(
+      entry.y + entry.height <= parent.y + parent.height - GROUP_PADDING + 0.001,
+      `${entry.node.path} runs past its reconciled card body`,
+    );
+  }
+  for (const edge of layout.edges) {
+    const parent = groups.get(edge.from);
+    const child = groups.get(edge.childPath);
+    assert.ok(parent && child, `missing edge endpoints for ${edge.childPath}`);
+    close(edge.y2, child.y + HEADER_HEIGHT / 2, `${edge.childPath} edge y2`);
+    close(edge.x2, child.x, `${edge.childPath} edge x2`);
+    assert.ok(
+      edge.y1 >= parent.y && edge.y1 <= parent.y + parent.height,
+      `${edge.childPath} edge y1 outside parent`,
+    );
+  }
+  let maxBottom = 0;
+  let maxRight = 0;
+  for (const group of layout.groups) {
+    maxBottom = Math.max(maxBottom, group.y + group.height);
+    maxRight = Math.max(maxRight, group.x + group.width);
+  }
+  close(layout.height, maxBottom, "layout height bounds");
+  close(layout.width, maxRight, "layout width bounds");
+}
+
+test("reconcileLayout anchors the card and pushes overlapping cards down only", () => {
+  const previous = computeLayout(fixtureTree());
+  const previousGroups = groupsByPath(previous);
+  const nextTree = fixtureTree();
+  const expandedA = nextTree.children[0];
+  expandedA.rows.push(
+    ...Array.from({ length: 8 }, (_, index) =>
+      row(`/A/extra-${index}.txt`, "file"),
+    ),
+  );
+  const next = computeLayout(nextTree);
+  const reconciled = reconcileLayout(previous, next, {
+    anchorPath: "/root",
+  });
+  const groups = groupsByPath(reconciled);
+  assert.equal(groups.get("/root").y, previousGroups.get("/root").y);
+  assert.equal(groups.get("/A").y, previousGroups.get("/A").y);
+  assert.equal(groups.get("/root").height, groupsByPath(next).get("/root").height);
+  const aBottom = groups.get("/A").y + groups.get("/A").height;
+  assert.ok(
+    groups.get("/B").y >= aBottom - 0.001,
+    "/B must be pushed down to clear the grown /A",
+  );
+  assert.notEqual(
+    groups.get("/B").y,
+    previousGroups.get("/B").y,
+    "the test fixture must force /B to move",
+  );
+  assertLayoutConsistent(reconciled);
+});
+
+test("reconcileLayout never pulls cards up when content shrinks", () => {
+  const previous = computeLayout(fixtureTree());
+  const previousGroups = groupsByPath(previous);
+  const nextTree = fixtureTree();
+  nextTree.children[0].rows = [row("/A/readme.md", "file")];
+  const reconciled = reconcileLayout(previous, computeLayout(nextTree), {
+    anchorPath: "/root",
+  });
+  const groups = groupsByPath(reconciled);
+  assert.equal(groups.get("/root").y, previousGroups.get("/root").y);
+  assert.equal(groups.get("/A").y, previousGroups.get("/A").y);
+  assert.equal(groups.get("/B").y, previousGroups.get("/B").y);
+  assertLayoutConsistent(reconciled);
+});
+
+test("reconcileLayout pins the anchor when a new child card appears", () => {
+  const collapsedTree = fixtureTree();
+  collapsedTree.children = [];
+  collapsedTree.rows = [
+    row("/A", "folder", false),
+    row("/B", "folder", false),
+    row("/root.txt", "file"),
+  ];
+  const previous = computeLayout(collapsedTree);
+  const previousGroups = groupsByPath(previous);
+  const nextTree = fixtureTree();
+  // Force the fresh parent placement to differ from the previous root y.
+  previousGroups.get("/root").y = 64;
+  const next = computeLayout(nextTree);
+  const reconciled = reconcileLayout(previous, next, {
+    anchorPath: "/root",
+  });
+  const groups = groupsByPath(reconciled);
+  assert.equal(groups.get("/root").y, 64);
+  assert.equal(groups.get("/A").y, groupsByPath(next).get("/A").y);
+  assert.equal(groups.get("/B").y, groupsByPath(next).get("/B").y);
+  assertLayoutConsistent(reconciled);
+});
+
+test("reconcileLayout preserves previous card positions across unrelated renders", () => {
+  const previous = computeLayout(fixtureTree());
+  const next = computeLayout(fixtureTree());
+  const reconciled = reconcileLayout(previous, next, {});
+  for (const oldGroup of previous.groups) {
+    const newGroup = reconciled.groups.find(
+      (entry) => entry.path === oldGroup.path,
+    );
+    assert.equal(newGroup.y, oldGroup.y, `${oldGroup.path} y preserved`);
+    assert.equal(newGroup.height, oldGroup.height, `${oldGroup.path} height`);
+  }
+  assertLayoutConsistent(reconciled);
 });
 
 /* ------------------------------------------------------- store preview rules */
