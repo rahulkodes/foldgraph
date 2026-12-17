@@ -142,11 +142,13 @@ documentation:
 **M4 packaging and release readiness — delivered (T9).** Installers, release metadata, and the
 packaging runbook:
 
-- `APPLE_SIGNING_IDENTITY="-" cargo tauri build` produces an ad-hoc-signed `FoldGraph.app` and
-  `.dmg` on macOS (hardened runtime, macOS 14.0 minimum, DMG layout). A plain `cargo tauri build`
-  leaves the bundle unsigned; see [Build and package](#build-and-package). No signing identity or
-  notarization credentials are committed; the Developer ID path is documented in
-  `docs/packaging.md`.
+- `scripts/build-dmg.sh` builds the ad-hoc-signed `FoldGraph.app` (`cargo tauri build --bundles app`),
+  verifies its signature, creates a verified `.dmg` with `hdiutil`, and writes a `.sha256`
+  checksum. Tauri's `bundle_dmg.sh` DMG step is bypassed because it fails on this macOS
+  (deprecated `hdiutil` forms, `couldn't unmount ... Resource busy`). Pushing a `v*` tag
+  publishes the DMG + checksum to GitHub Releases via `.github/workflows/release.yml`; see
+  [Build and package](#build-and-package). No signing identity or notarization credentials are
+  committed; the Developer ID path is documented in `docs/packaging.md`.
 - Platform bundle files: macOS `app` + `dmg` (`tauri.macos.conf.json`), Windows NSIS with per-user
   install and the WebView2 download bootstrapper (`tauri.windows.conf.json`), Linux AppImage +
   `.deb` with the WebKitGTK/GTK/`gio` dependencies (`tauri.linux.conf.json`).
@@ -249,26 +251,55 @@ Stopping it with Ctrl+C closes the app.
 
 ## Build and package
 
-The build command differs on macOS: Tauri only signs the bundle when you pass an identity, so the
-ad-hoc `-` identity is required for a runnable, verifiable local build. Tauri merges the platform
-bundle file next to `tauri.conf.json`:
+### macOS: one-command DMG
+
+From the repository root:
 
 ```bash
-cd src-tauri
-APPLE_SIGNING_IDENTITY="-" cargo tauri build   # macOS: ad-hoc, hardened runtime
-cargo tauri build                              # Windows and Linux
+scripts/build-dmg.sh   # builds FoldGraph.app, verifies it, makes DMG + .sha256
 ```
 
-Without `APPLE_SIGNING_IDENTITY`, Tauri leaves the `.app` unsigned: only the executable keeps the
+The script defaults `APPLE_SIGNING_IDENTITY="-"` (ad-hoc), runs
+`cargo tauri build --bundles app` to build only the app bundle, verifies
+`codesign --verify --deep --strict` and `Identifier=com.foldgraph.app`, stages `FoldGraph.app`
+with an `/Applications` symlink, creates the DMG with
+`hdiutil create -volname FoldGraph -srcfolder … -ov -format UDZO`, runs `hdiutil verify`, and
+writes `FoldGraph_<version>_<arch>.dmg.sha256` next to the DMG. Pass `--no-build` to package an
+existing `src-tauri/target/release/bundle/macos/FoldGraph.app`. A Developer ID identity plus
+Apple notarization variables is passed through to Tauri (see `docs/packaging.md`).
+
+Tauri's own DMG step is bypassed because its `bundle_dmg.sh` uses deprecated `hdiutil` forms
+and fails on this macOS with `hdiutil: couldn't unmount "disk10" - Resource busy`, leaving a
+mounted volume behind. Building with `--bundles app` skips it; the script cleans up its
+staging directory and never detaches a volume it did not attach.
+
+Verify a downloaded/local checksum from the DMG folder:
+
+```bash
+cd src-tauri/target/release/bundle/dmg
+shasum -a 256 -c FoldGraph_0.1.0_aarch64.dmg.sha256
+# FoldGraph_0.1.0_aarch64.dmg: OK
+```
+
+### Other platforms and manual builds
+
+Tauri merges the platform bundle file next to `tauri.conf.json`. Without
+`APPLE_SIGNING_IDENTITY`, Tauri leaves the `.app` unsigned: only the executable keeps the
 compiler's linker signature, the code identifier falls back to `foldgraph` instead of
 `com.foldgraph.app`, the hardened-runtime flag is absent, and `codesign --verify --deep --strict`
 fails. `-` is an ad-hoc signature; substitute a Developer ID identity when one is available.
+
+```bash
+cd src-tauri
+APPLE_SIGNING_IDENTITY="-" cargo tauri build --bundles app   # macOS app only
+cargo tauri build                                           # Windows and Linux
+```
 
 Artifacts land under `src-tauri/target/release/bundle/`:
 
 | Platform | Targets | Artifact | Status |
 | --- | --- | --- | --- |
-| macOS 14+ | `app`, `dmg` | `macos/FoldGraph.app`, `dmg/FoldGraph_0.1.0_aarch64.dmg` | Built and launched here (ad-hoc signed) |
+| macOS 14+ | `app`, `dmg` | `macos/FoldGraph.app`, `dmg/FoldGraph_0.1.0_aarch64.dmg` (+ `.sha256` from the script) | Built and launched here (ad-hoc signed) |
 | Windows 10/11 | `nsis` | `nsis/FoldGraph_0.1.0_x64-setup.exe` | Config only; not built (no Windows host) |
 | Linux (Ubuntu 24.04) | `appimage`, `deb` | `appimage/FoldGraph_0.1.0_amd64.AppImage`, `deb/FoldGraph_0.1.0_amd64.deb` | Config only; not built (no Linux host) |
 
@@ -277,6 +308,17 @@ Macs. A Developer ID build needs an Apple Developer certificate and notarization
 owner must supply. The exact `APPLE_SIGNING_IDENTITY`, `APPLE_ID` / API-key, `notarytool`, stapling,
 Windows NSIS/WebView2, and Linux `gio`/FUSE commands are in [`docs/packaging.md`](docs/packaging.md).
 No certificates, credentials, or signing environment variables are committed.
+
+**Cut a release:** tag a commit that is on `main` and push the tag:
+
+```bash
+git tag v0.1.0 && git push origin v0.1.0
+```
+
+`.github/workflows/release.yml` runs the tests and `scripts/build-dmg.sh`, uploads the DMG and
+`.sha256` as workflow artifacts, and creates a GitHub Release with generated notes. A manual
+**Release** workflow dispatch builds artifacts only without a tag, or publishes an existing tag
+via its optional `tag` input; the workflow fails if the tag's commit is not on `main`.
 
 Tauri warns that the bundle identifier `com.foldgraph.app` ends in `.app` and is therefore not
 recommended; the identifier is a release requirement here and is kept intentionally.
@@ -291,7 +333,7 @@ cd src-tauri
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
-APPLE_SIGNING_IDENTITY="-" cargo tauri build   # macOS; omit the variable on Windows/Linux
+APPLE_SIGNING_IDENTITY="-" cargo tauri build --bundles app   # macOS app only; scripts/build-dmg.sh packages the DMG
 ```
 
 Run the pure layout regression test from the repository root (`npm run test:layout` is the
