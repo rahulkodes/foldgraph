@@ -1,0 +1,172 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing v* tag to publish (leave empty to build artifacts only)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: macOS DMG release
+    runs-on: macos-14
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Validate release tag
+        id: tag
+        shell: bash
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          tag=""
+          if [ -n "$INPUT_TAG" ]; then
+            tag="$INPUT_TAG"
+          elif [ "$REF_TYPE" = "tag" ]; then
+            tag="$REF_NAME"
+          fi
+          if [ -z "$tag" ]; then
+            echo "No release tag; building and uploading artifacts only."
+            echo "tag=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          case "$tag" in
+            v*) ;;
+            *)
+              echo "error: release tag must start with 'v': $tag" >&2
+              exit 1
+              ;;
+          esac
+          if ! git rev-parse -q --verify "refs/tags/$tag" >/dev/null 2>&1; then
+            if ! git fetch --force origin "refs/tags/$tag:refs/tags/$tag" >/dev/null 2>&1; then
+              echo "error: tag '$tag' was not found on origin" >&2
+              exit 1
+            fi
+          fi
+          git fetch --force origin main:refs/remotes/origin/main
+          TAG_COMMIT="$(git rev-parse "refs/tags/${tag}^{commit}")"
+          if ! git merge-base --is-ancestor "$TAG_COMMIT" refs/remotes/origin/main; then
+            echo "error: tag $tag ($TAG_COMMIT) is not an ancestor of origin/main" >&2
+            exit 1
+          fi
+          echo "Release tag $tag ($TAG_COMMIT) is on main."
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "commit=$TAG_COMMIT" >> "$GITHUB_OUTPUT"
+
+      - name: Check out requested tag
+        if: github.event_name == 'workflow_dispatch' && inputs.tag != ''
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          git checkout --detach "refs/tags/$TAG"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+
+      - name: Layout tests
+        run: npm run test:layout
+
+      - name: Rust format check
+        working-directory: src-tauri
+        run: cargo fmt --check
+
+      - name: Rust clippy
+        working-directory: src-tauri
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Rust tests
+        working-directory: src-tauri
+        run: cargo test
+
+      - name: Install Tauri CLI
+        run: cargo install tauri-cli --version "^2" --locked
+
+      - name: Build, verify, and package DMG
+        run: scripts/build-dmg.sh
+
+      - name: Resolve artifact paths
+        id: artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="$(sed -n 's/^[[:space:]]*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' src-tauri/tauri.conf.json | head -n 1)"
+          if [ -z "$VERSION" ]; then
+            echo "error: could not read version from src-tauri/tauri.conf.json" >&2
+            exit 1
+          fi
+          case "$(uname -m)" in
+            arm64) ARCH="aarch64" ;;
+            x86_64) ARCH="x64" ;;
+            *)
+              echo "error: unsupported architecture: $(uname -m)" >&2
+              exit 1
+              ;;
+          esac
+          DMG="src-tauri/target/release/bundle/dmg/FoldGraph_${VERSION}_${ARCH}.dmg"
+          test -f "$DMG"
+          test -f "$DMG.sha256"
+          echo "dmg=$DMG" >> "$GITHUB_OUTPUT"
+          echo "sha=$DMG.sha256" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Upload DMG artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: FoldGraph-${{ steps.artifacts.outputs.version }}-macos-dmg
+          path: |
+            ${{ steps.artifacts.outputs.dmg }}
+            ${{ steps.artifacts.outputs.sha }}
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Publish GitHub Release
+        if: steps.tag.outputs.tag != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ steps.tag.outputs.tag }}
+          DMG: ${{ steps.artifacts.outputs.dmg }}
+          SHA: ${{ steps.artifacts.outputs.sha }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$DMG" "$SHA" --clobber
+          else
+            gh release create "$TAG" "$DMG" "$SHA" \
+              --title "FoldGraph $TAG" \
+              --generate-notes \
+              --verify-tag
+          fi

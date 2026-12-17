@@ -20,6 +20,8 @@ What is committed:
 | `src-tauri/Info.plist` | macOS Files-and-Folders usage strings, merged into the bundle |
 | `src-tauri/icons/` | Generated icon set (`icon.icns`, `icon.ico`, PNG sizes) from `app-icon.svg` |
 | `LICENSE` | Proprietary, all rights reserved; copied into the bundle |
+| `scripts/build-dmg.sh` | One-command macOS build, signature verification, verified DMG, SHA-256 checksum |
+| `.github/workflows/release.yml` | Tag/dispatch release workflow: tests, DMG + checksum artifact, GitHub Release |
 
 Do not commit signing certificates, API keys, passwords, or `.env` files. Tauri reads
 signing material from the environment at build time.
@@ -37,35 +39,59 @@ signing material from the environment at build time.
 
 ### Local ad-hoc build (no Apple credentials)
 
+From the repository root, build the signed app bundle, verified DMG, and SHA-256 checksum in
+one command:
+
+```bash
+scripts/build-dmg.sh
+```
+
+The script:
+
+- reads the version from `src-tauri/tauri.conf.json` and maps `uname -m` to Tauri's artifact
+  naming (`arm64` → `aarch64`, `x86_64` → `x64`);
+- defaults `APPLE_SIGNING_IDENTITY="-"` (ad-hoc) when unset; a Developer ID identity plus
+  Apple notarization variables is passed through to Tauri untouched;
+- builds only the app bundle with `cargo tauri build --bundles app`, explicitly skipping
+  Tauri's `bundle_dmg.sh` DMG step;
+- verifies `codesign --verify --deep --strict` and requires `Identifier=com.foldgraph.app`;
+- stages `FoldGraph.app` and an `/Applications` symlink in a temporary directory, creates the
+  DMG with `hdiutil create -volname FoldGraph -srcfolder … -ov -format UDZO`, runs
+  `hdiutil verify`, and writes `<dmg>.sha256`;
+- cleans up its temporary staging directory (and detaches only a device it attached) on exit;
+- accepts `--no-build` to package an existing
+  `src-tauri/target/release/bundle/macos/FoldGraph.app` (useful in CI matrix jobs).
+
+**Why the Tauri DMG step is bypassed:** on this macOS Tauri's `bundle_dmg.sh` calls deprecated
+`hdiutil` forms and fails with `hdiutil: couldn't unmount "disk10" - Resource busy`, leaving a
+mounted volume behind. Building with `--bundles app` never runs that script; the DMG is made
+directly with `hdiutil create` over a staging folder containing `FoldGraph.app` and the
+`Applications` symlink. The resulting image is a plain UDZO DMG (no Finder-window layout and
+no EULA prompt).
+
+Build result on this machine (macOS 27.2.1, Apple silicon, 2026-12-17): `FoldGraph.app`,
+`FoldGraph_0.1.0_aarch64.dmg`, and `FoldGraph_0.1.0_aarch64.dmg.sha256` under
+`src-tauri/target/release/bundle/`. The ad-hoc app reports `Signature=adhoc` with the
+hardened-runtime flag.
+
+If you only need the raw app-only build without packaging:
+
 ```bash
 cd src-tauri
-APPLE_SIGNING_IDENTITY="-" cargo tauri build
+APPLE_SIGNING_IDENTITY="-" cargo tauri build --bundles app
 ```
 
 `-` is an ad-hoc signature. It makes the binary runnable on the build machine but is
 not a Developer ID signature: Gatekeeper rejects the DMG on other Macs, and the app
 cannot be notarized. This is the intended build when no Developer ID is available.
 
-Build result on this machine (macOS 27.2.1, Apple silicon, 2026-12-12):
-
-- `target/release/bundle/macos/FoldGraph.app` — 11.36 MiB, `Signature=adhoc` with the
-  hardened-runtime flag.
-- `target/release/bundle/dmg/FoldGraph_0.1.0_aarch64.dmg` — 3.23 MiB, `hdiutil verify`
-  reports a valid checksum.
-
-The DMG uses `LICENSE` as its EULA because `licenseFile` is set. `hdiutil attach` in a
-non-interactive shell needs the agreement piped, or use Finder:
-
-```bash
-yes | hdiutil attach -nobrowse -readonly target/release/bundle/dmg/FoldGraph_0.1.0_aarch64.dmg
-```
-
 Artifacts (Apple silicon; Intel uses `x64`, a universal build uses `universal`):
 
 - `src-tauri/target/release/bundle/macos/FoldGraph.app`
 - `src-tauri/target/release/bundle/dmg/FoldGraph_0.1.0_aarch64.dmg`
+- `src-tauri/target/release/bundle/dmg/FoldGraph_0.1.0_aarch64.dmg.sha256`
 
-Verify the app and DMG:
+Verify the app, DMG, and checksum:
 
 ```bash
 cd src-tauri
@@ -79,10 +105,16 @@ ls target/release/bundle/macos/FoldGraph.app/Contents/Resources
 # expect README.md and LICENSE (plus the icon)
 
 hdiutil verify target/release/bundle/dmg/FoldGraph_0.1.0_aarch64.dmg
-yes | hdiutil attach -nobrowse -readonly target/release/bundle/dmg/FoldGraph_0.1.0_aarch64.dmg
+(cd target/release/bundle/dmg && shasum -a 256 -c FoldGraph_0.1.0_aarch64.dmg.sha256)
+# expect: FoldGraph_0.1.0_aarch64.dmg: OK
+
+hdiutil attach -nobrowse -readonly target/release/bundle/dmg/FoldGraph_0.1.0_aarch64.dmg
 # drag FoldGraph.app to Applications, then:
 hdiutil detach "/Volumes/FoldGraph"
 ```
+
+The checksum file records the DMG basename, so `shasum -a 256 -c
+FoldGraph_0.1.0_aarch64.dmg.sha256` must run from the `dmg/` folder.
 
 On a clean machine the ad-hoc bundle must be unquarantined manually
 (`xattr -dr com.apple.quarantine /Applications/FoldGraph.app`) or launched with
@@ -124,6 +156,10 @@ export APPLE_API_ISSUER="<issuer-uuid>"
 export APPLE_API_KEY_PATH="/absolute/path/AuthKey_<key-id>.p8"
 cargo tauri build
 ```
+
+To skip Tauri's DMG bundler step, export the same variables and run `scripts/build-dmg.sh`
+instead of `cargo tauri build`: Tauri still signs and notarizes the `.app` bundle, and the
+script then packages the app into the DMG and writes its checksum.
 
 Tauri signs the `.app` with the hardened runtime (enabled by
 `tauri.macos.conf.json`), notarizes it, and staples the ticket. With the CLI version
@@ -170,7 +206,38 @@ Notes:
   too if it is distributed outside the DMG.
 - `hdiutil` is the fallback when Tauri's Finder-driven DMG styling fails with an
   Apple Events error (`-1743`): create a plain DMG from the built `.app` with
-  `hdiutil create -volname FoldGraph -srcfolder target/release/bundle/macos -ov -format UDZO <path>.dmg`.
+  `hdiutil create -volname FoldGraph -srcfolder <stage> -ov -format UDZO <path>.dmg`.
+  `scripts/build-dmg.sh` automates that path because `bundle_dmg.sh` also calls deprecated
+  `hdiutil` forms on this macOS and fails with `hdiutil: couldn't unmount "disk10" - Resource busy`,
+  sometimes leaving a mounted volume behind. Building with `--bundles app` skips
+  `bundle_dmg.sh` entirely.
+
+## Cutting a release
+
+The release workflow is `.github/workflows/release.yml` (macOS `macos-14` runner).
+
+1. Make sure the release commit is on `main`; the workflow rejects a tag that is not an
+   ancestor of `origin/main`.
+2. Tag and push:
+
+   ```bash
+   git tag v0.1.0
+   git push origin v0.1.0
+   ```
+
+3. The workflow runs `npm run test:layout`, `cargo fmt --check`,
+   `cargo clippy --all-targets -- -D warnings`, `cargo test`, and `scripts/build-dmg.sh`.
+   It uploads the `.dmg` and `.dmg.sha256` as workflow artifacts and creates a GitHub
+   Release titled `FoldGraph v0.1.0` with the DMG, checksum, and generated notes.
+   Re-running uploads with `--clobber` replaces existing release assets.
+4. A manual **Release** workflow dispatch builds and uploads artifacts when no tag is
+   supplied, or publishes the tag given in its optional `tag` input (which must start with
+   `v` and point at a commit on `main`).
+
+The workflow uses an ad-hoc signature (the script default `APPLE_SIGNING_IDENTITY="-"`):
+no Apple signing or notarization credentials are stored in the repository. Until secrets
+and the Developer ID/notarization steps above are wired in, GitHub release artifacts carry
+the same Gatekeeper caveat as local ad-hoc builds.
 
 ## Windows
 
@@ -276,14 +343,17 @@ together, then refresh `Cargo.lock` with `cargo check`.
 1. `cd src-tauri && cargo fmt --check`
 2. `cargo clippy --all-targets -- -D warnings`
 3. `cargo test`
-4. Build the macOS bundle with the ad-hoc signature (or your Developer ID
-   environment): `APPLE_SIGNING_IDENTITY="-" cargo tauri build`. On Windows and
+4. Build the macOS DMG with the script (ad-hoc by default, or with your Developer ID and
+   notarization environment set): `scripts/build-dmg.sh`. Check the checksum from the
+   `dmg/` folder: `shasum -a 256 -c FoldGraph_0.1.0_aarch64.dmg.sha256`. On Windows and
    Linux, use plain `cargo tauri build`.
 5. Verify the platform artifact, signature, and (macOS Developer ID builds) the
    notarization ticket; inspect `Contents/Info.plist` and `Contents/Resources`.
 6. Install from the artifact and run the packaged-app QA in `README.md`.
 7. Confirm `git grep -nE "BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY|APPLE_PASSWORD|APPLE_API_KEY"` finds
    only documentation placeholders, and `git status` is clean.
+8. Publish the release by pushing a `v*` tag whose commit is on `main`:
+   `git tag v0.1.0 && git push origin v0.1.0` (see [Cutting a release](#cutting-a-release)).
 
 ## Unverified from this machine
 
