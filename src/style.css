@@ -60,6 +60,17 @@
   --grid-dot: rgba(142, 142, 147, 0.16);
   --grid-size: 20px;
 
+  /* Canvas layout tokens — mirrored from src/graph.js RKS-150 contract. */
+  --column-width: 204px;
+  --column-gap: 64px;
+  --column-pitch: 268px;
+  --min-card-clearance: 16px;
+  --sibling-gap: 16px;
+  --card-padding: 8px;
+  --row-inset: 8px;
+  --card-header-height: 28px;
+  --card-row-height: 28px;
+
   /* Elevation — light (finder-shadow / mac-pill / mac-sidebar-shadow) */
   --shadow-card:
     0 0 0 0.5px rgba(0, 0, 0, 0.06),
@@ -741,8 +752,8 @@ html[data-platform="macos"] .toolbar {
   align-items: center;
   justify-content: space-between;
   gap: 6px;
-  height: 28px;
-  padding: 0 8px;
+  height: var(--card-header-height);
+  padding: 0 var(--card-padding);
   background: var(--group-header-background);
   border-bottom: 1px solid var(--group-divider);
   cursor: pointer;
@@ -792,7 +803,7 @@ html[data-platform="macos"] .toolbar {
 }
 
 .dir-group__body {
-  padding: 4px;
+  padding: var(--card-padding);
 }
 
 .dir-group.is-folded .dir-group__body {
@@ -806,8 +817,8 @@ html[data-platform="macos"] .toolbar {
   align-items: center;
   justify-content: space-between;
   gap: 4px;
-  height: 28px;
-  padding: 0 8px;
+  height: var(--card-row-height);
+  padding: 0 var(--card-padding);
   border-radius: var(--radius-sm);
   color: var(--on-surface);
   font-size: 12px;
@@ -1709,9 +1720,9 @@ html[data-platform="macos"] .toolbar {
   display: flex;
   align-items: center;
   gap: 8px;
-  width: 196px;
-  height: 28px;
-  padding: 0 8px;
+  width: calc(var(--column-width) - 2 * var(--card-padding));
+  height: var(--card-row-height);
+  padding: 0 var(--card-padding);
   border: 1px solid var(--macos-blue);
   border-radius: var(--radius-sm);
   background: color-mix(in srgb, var(--surface-container-lowest) 88%, transparent);

@@ -1903,7 +1903,11 @@ function finishCollapse(
   const primaryBefore = state.selected;
   const selectionMoved = store.remapSelectionAfterCollapse(path);
   mutate();
-  renderStructure({ animate, anchorPath });
+  renderStructure({
+    animate,
+    anchorPath,
+    revealPaths: [{ path, preferGroup: true }],
+  });
   // remapSelectionAfterCollapse already reset the details when the primary
   // moved, so this request owns the newest details token.
   if (state.selected && state.selected !== primaryBefore) {

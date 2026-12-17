@@ -10,16 +10,30 @@
 import { fallbackIconUrl, iconSvg } from "./icons.js";
 import { formatBytes, friendlyError, isPermissionError } from "./format.js";
 
+/* ---------------------------------------------------------- layout tokens */
+
 export const COLUMN_WIDTH = 204;
-export const COLUMN_PITCH = 290;
+export const COLUMN_GAP = 64;
+export const COLUMN_PITCH = COLUMN_WIDTH + COLUMN_GAP;
 export const HEADER_HEIGHT = 28;
 export const ROW_HEIGHT = 28;
-export const GROUP_PADDING = 4;
-export const SIBLING_GAP = 12;
+export const GROUP_PADDING = 8;
+export const SIBLING_GAP = 16;
+export const ROW_INSET = 8;
+export const MIN_CARD_CLEARANCE = 16;
+
+/* --------------------------------------------------------- camera tokens */
+
 export const MIN_ZOOM = 0.25;
 export const MAX_ZOOM = 2;
 export const OVERVIEW_ZOOM = 0.5;
-export const ROW_INSET = 4;
+export const SAFE_FRAME = 24;
+export const FIT_PADDING = 32;
+export const FIT_MIN_ZOOM = 0.5;
+export const FIT_MAX_ZOOM = 1.5;
+export const REVEAL_MIN_ZOOM = 0.5;
+export const PAN_MIN_VISIBLE = 160;
+export const PAN_MIN_VISIBLE_RATIO = 0.2;
 
 const ICON_CONCURRENCY = 8;
 
@@ -156,6 +170,220 @@ export function minimalPanDeltaForWorldRect(
 }
 
 /**
+ * Pure screen-space safe-frame camera plan for a world-space target box.
+ *
+ * The safe frame is a screen-pixel inset from every viewport edge, so it
+ * scales naturally with zoom. A target that already fits inside the frame
+ * returns the current camera unchanged. A target that fits the safe area but
+ * sits partly outside translates by only the missing edge delta (never
+ * centred). A target larger than the safe area zooms out just enough to fit
+ * it, never zooming in and never going below `REVEAL_MIN_ZOOM`, and centres
+ * only axes that still overflow at that floor. The full target bounds are
+ * used; callers pass cards or rows.
+ *
+ * @param {{ x: number, y: number, width: number, height: number }} box
+ * @param {{ x: number, y: number }} pan
+ * @param {number} scale
+ * @param {{ width: number, height: number }} viewportSize
+ * @param {number} [safeFrame]
+ * @returns {{ pan: { x: number, y: number }, scale: number, moved: boolean, delta: { x: number, y: number } }}
+ */
+export function planSafeFrameCamera(
+  box,
+  pan,
+  scale,
+  viewportSize,
+  safeFrame = SAFE_FRAME,
+) {
+  const safeWidth = Math.max(0, viewportSize.width - safeFrame * 2);
+  const safeHeight = Math.max(0, viewportSize.height - safeFrame * 2);
+  const current = worldBoxToViewport(box, pan, scale);
+  const fitsSafe =
+    current.width <= safeWidth + 0.001 &&
+    current.height <= safeHeight + 0.001;
+
+  if (fitsSafe) {
+    // Pan directly against the safe-frame bounds on both axes. This shares the
+    // fitted-axis logic with the zoom-out path, so a target that fits only
+    // within float epsilon (size slightly above the safe area) still lands
+    // fully inside the frame instead of hitting the oversized edge path.
+    const nextPan = {
+      x: axisSafeFramePan(
+        box.x,
+        box.width,
+        pan.x,
+        scale,
+        viewportSize.width,
+        safeFrame,
+      ),
+      y: axisSafeFramePan(
+        box.y,
+        box.height,
+        pan.y,
+        scale,
+        viewportSize.height,
+        safeFrame,
+      ),
+    };
+    const delta = { x: nextPan.x - pan.x, y: nextPan.y - pan.y };
+    const moved =
+      Math.abs(delta.x) >= 0.5 || Math.abs(delta.y) >= 0.5;
+    if (!moved) {
+      return { pan: { ...pan }, scale, moved: false, delta: { x: 0, y: 0 } };
+    }
+    return {
+      pan: nextPan,
+      scale,
+      moved: true,
+      delta,
+    };
+  }
+
+  // The target is larger than the safe area at this zoom: zoom out to fit it,
+  // but never below the reveal floor (0.5×) and never zoom in when the user
+  // is already below that floor.
+  const fitScale = Math.min(
+    scale,
+    safeWidth / Math.max(box.width, 1e-6),
+    safeHeight / Math.max(box.height, 1e-6),
+  );
+  const nextScale = Math.min(scale, Math.max(REVEAL_MIN_ZOOM, fitScale));
+  const nextPan = {
+    x: axisSafeFramePan(
+      box.x,
+      box.width,
+      pan.x,
+      nextScale,
+      viewportSize.width,
+      safeFrame,
+    ),
+    y: axisSafeFramePan(
+      box.y,
+      box.height,
+      pan.y,
+      nextScale,
+      viewportSize.height,
+      safeFrame,
+    ),
+  };
+  const moved =
+    Math.abs(nextPan.x - pan.x) >= 0.5 ||
+    Math.abs(nextPan.y - pan.y) >= 0.5 ||
+    Math.abs(nextScale - scale) >= 0.0005;
+  if (!moved) {
+    return { pan: { ...pan }, scale, moved: false, delta: { x: 0, y: 0 } };
+  }
+  return {
+    pan: nextPan,
+    scale: nextScale,
+    moved: true,
+    delta: { x: nextPan.x - pan.x, y: nextPan.y - pan.y },
+  };
+}
+
+function axisSafeFramePan(
+  worldStart,
+  worldExtent,
+  currentPan,
+  scale,
+  viewportExtent,
+  safeFrame,
+) {
+  const size = worldExtent * scale;
+  const available = Math.max(0, viewportExtent - safeFrame * 2);
+  if (size > available + 0.001) {
+    // Still larger than the safe area at the reveal zoom floor: centre only
+    // this overflowing axis rather than pinning the content past an edge.
+    return viewportExtent / 2 - (worldStart + worldExtent / 2) * scale;
+  }
+  // The target fits at this scale (possibly within float epsilon). Pan only by
+  // the missing edge delta directly against the safe-frame bounds, so a fitted
+  // axis can never fall into the oversized leading-edge path.
+  const start = currentPan + worldStart * scale;
+  const end = start + size;
+  const minStart = safeFrame;
+  const maxEnd = viewportExtent - safeFrame;
+  if (start < minStart) return currentPan + (minStart - start);
+  if (end > maxEnd) return currentPan + (maxEnd - end);
+  return currentPan;
+}
+
+/**
+ * Pure Fit-to-content camera plan: pad content by `FIT_PADDING`, centre it in
+ * the viewport, and clamp zoom to `FIT_MIN_ZOOM`–`FIT_MAX_ZOOM`.
+ *
+ * @param {{ x?: number, y?: number, width: number, height: number }} bounds
+ * @param {{ width: number, height: number }} viewportSize
+ * @param {{ padding?: number, minZoom?: number, maxZoom?: number }} [options]
+ * @returns {{ pan: { x: number, y: number }, scale: number }}
+ */
+export function planFitCamera(
+  bounds,
+  viewportSize,
+  {
+    padding = FIT_PADDING,
+    minZoom = FIT_MIN_ZOOM,
+    maxZoom = FIT_MAX_ZOOM,
+  } = {},
+) {
+  const width = Math.max(bounds.width, 1);
+  const height = Math.max(bounds.height, 1);
+  const availableWidth = Math.max(1, viewportSize.width - padding * 2);
+  const availableHeight = Math.max(1, viewportSize.height - padding * 2);
+  const rawScale = Math.min(availableWidth / width, availableHeight / height);
+  const scale = Math.min(maxZoom, Math.max(minZoom, rawScale));
+  const pan = {
+    x: (viewportSize.width - width * scale) / 2 - (bounds.x ?? 0) * scale,
+    y: (viewportSize.height - height * scale) / 2 - (bounds.y ?? 0) * scale,
+  };
+  return { pan, scale };
+}
+
+/**
+ * Clamp a manual pan so the graph can never be lost off-screen. On each axis
+ * at least `min(contentExtent, max(160 px, 20% of contentExtent))` screen
+ * pixels of the content bounding box remain visible inside the viewport.
+ *
+ * @param {{ x: number, y: number }} pan
+ * @param {number} scale
+ * @param {{ x?: number, y?: number, width: number, height: number }} bounds
+ * @param {{ width: number, height: number }} viewportSize
+ * @returns {{ x: number, y: number }}
+ */
+export function clampPan(pan, scale, bounds, viewportSize) {
+  return {
+    x: clampPanAxis(
+      pan.x,
+      bounds.x ?? 0,
+      bounds.width ?? 0,
+      scale,
+      viewportSize.width,
+    ),
+    y: clampPanAxis(
+      pan.y,
+      bounds.y ?? 0,
+      bounds.height ?? 0,
+      scale,
+      viewportSize.height,
+    ),
+  };
+}
+
+function clampPanAxis(value, worldStart, worldExtent, scale, viewportExtent) {
+  const contentExtent = Math.max(0, worldExtent) * scale;
+  if (contentExtent <= 0) return value;
+  const wanted = Math.min(
+    contentExtent,
+    Math.max(PAN_MIN_VISIBLE, PAN_MIN_VISIBLE_RATIO * contentExtent),
+  );
+  const required = Math.min(wanted, viewportExtent);
+  const minPan = required - (worldStart + worldExtent) * scale;
+  const maxPan = viewportExtent - required - worldStart * scale;
+  if (minPan > maxPan) return (minPan + maxPan) / 2;
+  return Math.min(maxPan, Math.max(minPan, value));
+}
+
+/**
  * The visible tree node shape produced by `store.buildTree`.
  * @typedef {object} GroupModel
  * @property {string} path
@@ -199,6 +427,49 @@ export function computeLayout(tree, editing = null) {
 }
 
 /**
+ * Pure clearance invariant for a layout: every pair of cards must have at
+ * least `MIN_CARD_CLEARANCE` world pixels of separation on at least one axis.
+ * Returns each offending pair with its signed axis gaps (negative gaps overlap);
+ * an empty array means the layout is clean.
+ *
+ * @param {{ groups?: any[] } | null} layout
+ * @returns {{ a: string, b: string, xGap: number, yGap: number, overlap: boolean }[]}
+ */
+export function layoutViolations(layout) {
+  const cards = layout?.groups ?? [];
+  const violations = [];
+  for (let left = 0; left < cards.length; left += 1) {
+    const a = cards[left];
+    const widthA = a.width ?? COLUMN_WIDTH;
+    for (let right = left + 1; right < cards.length; right += 1) {
+      const b = cards[right];
+      const widthB = b.width ?? COLUMN_WIDTH;
+      const xGap = Math.max(
+        a.x - (b.x + widthB),
+        b.x - (a.x + widthA),
+      );
+      const yGap = Math.max(
+        a.y - (b.y + b.height),
+        b.y - (a.y + a.height),
+      );
+      if (
+        xGap < MIN_CARD_CLEARANCE - 0.001 &&
+        yGap < MIN_CARD_CLEARANCE - 0.001
+      ) {
+        violations.push({
+          a: a.path,
+          b: b.path,
+          xGap,
+          yGap,
+          overlap: xGap < -0.001 && yGap < -0.001,
+        });
+      }
+    }
+  }
+  return violations;
+}
+
+/**
  * Stabilize a freshly computed layout against the previous one.
  *
  * Existing cards keep their previous world y unless another card in the same
@@ -223,6 +494,7 @@ export function reconcileLayout(previous, next, { anchorPath = null } = {}) {
     return { width: 0, height: 0, groups: [], rows: [], edges: [] };
   }
   const EPSILON = 0.001;
+  const GAP = MIN_CARD_CLEARANCE;
   const previousGroups = new Map(
     (previous?.groups ?? []).map((group) => [group.path, group]),
   );
@@ -300,7 +572,7 @@ export function reconcileLayout(previous, next, { anchorPath = null } = {}) {
       for (const group of existing) {
         const y = Math.max(desiredOldY(group), floor);
         settled.push({ group, y });
-        floor = y + group.height;
+        floor = y + group.height + GAP;
       }
     } else {
       const anchor = existing[anchorIndex];
@@ -311,7 +583,7 @@ export function reconcileLayout(previous, next, { anchorPath = null } = {}) {
         const group = existing[index];
         const y = Math.max(desiredOldY(group), floor);
         before.push({ group, y });
-        floor = y + group.height;
+        floor = y + group.height + GAP;
       }
       // Cards before the anchor in the same column never push the anchor down:
       // if growth makes them collide, pack them back upward out of its way.
@@ -323,13 +595,13 @@ export function reconcileLayout(previous, next, { anchorPath = null } = {}) {
             desiredOldY(entry.group),
             limit - entry.group.height,
           );
-          limit = entry.y;
+          limit = entry.y - GAP;
         }
         if (before[0].y < 0) {
           let cursor = 0;
           for (const entry of before) {
             entry.y = Math.max(desiredOldY(entry.group), cursor);
-            cursor = entry.y + entry.group.height;
+            cursor = entry.y + entry.group.height + GAP;
           }
         }
       }
@@ -338,16 +610,17 @@ export function reconcileLayout(previous, next, { anchorPath = null } = {}) {
         anchorY,
         before.length > 0
           ? before[before.length - 1].y +
-              before[before.length - 1].group.height
+              before[before.length - 1].group.height +
+              GAP
           : anchorY,
       );
       settled.push({ group: anchor, y: placedAnchorY });
-      let cursor = placedAnchorY + anchor.height;
+      let cursor = placedAnchorY + anchor.height + GAP;
       for (let index = anchorIndex + 1; index < existing.length; index += 1) {
         const group = existing[index];
         const y = Math.max(desiredOldY(group), cursor);
         settled.push({ group, y });
-        cursor = y + group.height;
+        cursor = y + group.height + GAP;
       }
     }
 
@@ -374,12 +647,17 @@ export function reconcileLayout(previous, next, { anchorPath = null } = {}) {
       }
       compacted.push({ group, y });
       placedY.set(group.path, y);
-      topLimit = y + group.height;
+      topLimit = y + group.height + GAP;
     }
 
+    // Intervals are inflated by the clearance gap so a packed card lands a
+    // full MIN_CARD_CLEARANCE below the card above it.
     /** @type {{ start: number, end: number }[]} */
     const occupied = compacted
-      .map(({ group, y }) => ({ start: y, end: y + group.height }))
+      .map(({ group, y }) => ({
+        start: y - GAP,
+        end: y + group.height + GAP,
+      }))
       .sort((left, right) => left.start - right.start || left.end - right.end);
 
     const addedEntries = added
@@ -408,7 +686,7 @@ export function reconcileLayout(previous, next, { anchorPath = null } = {}) {
         y = blockerEnd;
       }
       placedY.set(group.path, y);
-      occupied.push({ start: y, end: y + group.height });
+      occupied.push({ start: y - GAP, end: y + group.height + GAP });
       occupied.sort(
         (left, right) => left.start - right.start || left.end - right.end,
       );
@@ -752,10 +1030,10 @@ export function createGraphView(options) {
 
   function onPointerMove(event) {
     if (!isPanning) return;
-    const nextX = event.clientX - panStart.x;
-    const nextY = event.clientY - panStart.y;
-    if (Math.abs(nextX - pan.x) > 2 || Math.abs(nextY - pan.y) > 2) moved = true;
-    pan = { x: nextX, y: nextY };
+    const rawX = event.clientX - panStart.x;
+    const rawY = event.clientY - panStart.y;
+    if (Math.abs(rawX - pan.x) > 2 || Math.abs(rawY - pan.y) > 2) moved = true;
+    pan = clampManualPan({ x: rawX, y: rawY });
     applyTransform();
   }
 
@@ -780,7 +1058,10 @@ export function createGraphView(options) {
       return;
     }
     event.preventDefault();
-    pan = { x: pan.x - event.deltaX, y: pan.y - event.deltaY };
+    pan = clampManualPan({
+      x: pan.x - event.deltaX,
+      y: pan.y - event.deltaY,
+    });
     applyTransform();
   }
 
@@ -802,6 +1083,17 @@ export function createGraphView(options) {
     return Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, value));
   }
 
+  /** Keep manual pans/scrolls anchored to the rendered graph's bounding box. */
+  function clampManualPan(nextPan) {
+    const rect = viewport.getBoundingClientRect();
+    return clampPan(
+      nextPan,
+      scale,
+      { x: 0, y: 0, width: layout.width, height: layout.height },
+      { width: rect.width, height: rect.height },
+    );
+  }
+
   function applyTransform() {
     world.style.transform = `translate(${pan.x}px, ${pan.y}px) scale(${scale})`;
     world.classList.toggle("is-overview", scale < OVERVIEW_ZOOM);
@@ -809,29 +1101,25 @@ export function createGraphView(options) {
   }
 
   /**
-   * Fit the viewport. Pass `maxDepth` to frame only group cards at or above
-   * that layout depth (0 is the root); the Fit button and Cmd/Ctrl+0 fit the
-   * whole loaded tree.
-   * @param {{ maxDepth?: number | null }} [options]
+   * Fit the viewport: pad content by `FIT_PADDING`, centre it, and clamp zoom
+   * to `FIT_MIN_ZOOM`–`FIT_MAX_ZOOM`. Pass `maxDepth` to frame only group
+   * cards at or above that layout depth (0 is the root); the Fit button and
+   * Cmd/Ctrl+0 fit the whole loaded tree. The move tweens like every other
+   * programmatic camera change (and jumps when motion is disabled).
+   * @param {{ maxDepth?: number | null, animate?: boolean, duration?: number }} [options]
    */
-  function fit({ maxDepth = null } = {}) {
-    cancelCamera();
+  function fit(
+    { maxDepth = null, animate = true, duration = STRUCTURE_CAMERA_DURATION } = {},
+  ) {
     const rect = viewport.getBoundingClientRect();
-    const bounds = fitBounds(maxDepth);
-    const width = Math.max(bounds.width, 1);
-    const height = Math.max(bounds.height, 1);
-    const padding = 56;
-    const fitScale = Math.min(
-      1,
-      (rect.width - padding * 2) / width,
-      (rect.height - padding * 2) / height,
+    const plan = planFitCamera(fitBounds(maxDepth), {
+      width: rect.width,
+      height: rect.height,
+    });
+    moveCameraTo(
+      { x: plan.pan.x, y: plan.pan.y, scale: plan.scale },
+      { animate, duration },
     );
-    scale = clampScale(fitScale);
-    pan = {
-      x: (rect.width - width * scale) / 2 - bounds.x * scale,
-      y: (rect.height - height * scale) / 2 - bounds.y * scale,
-    };
-    applyTransform();
   }
 
   /** Bounding box of all cards, or just the shallow ones for a focus fit. */
@@ -863,24 +1151,60 @@ export function createGraphView(options) {
   }
 
   /**
-   * Center a node. `animate` runs a ~350 ms ease-in-out camera move instead of
-   * the `.world` CSS transition; the rAF path disables that transition first.
-   * Search reveals keep this row-first, centred behaviour.
+   * Reveal a node (row-first, matching the original search target shape) with
+   * the minimum safe-frame camera move; never unconditionally centres. Returns
+   * true when the path is rendered, whether or not the camera needed to move.
    * @param {string} path
-   * @param {{ animate?: boolean, duration?: number }} [options]
+   * @param {{ animate?: boolean, duration?: number, safeFrame?: number }} [options]
    */
-  function focusPath(path, { animate = false, duration = 350 } = {}) {
+  function focusPath(
+    path,
+    { animate = true, duration = 350, safeFrame = SAFE_FRAME } = {},
+  ) {
     const item = layoutItem(path);
     if (!item) return false;
+    revealBox(
+      { x: item.x, y: item.y, width: item.width, height: item.height },
+      { animate, duration, safeFrame },
+    );
+    return true;
+  }
+
+  /**
+   * Reveal any world-space box through the safe-frame camera contract. This
+   * is the shared entry point for future navigation surfaces (minimap jumps,
+   * fit-to-selection) as well as card/row reveals.
+   * @param {{ x: number, y: number, width: number, height: number }} box
+   * @param {{ animate?: boolean, duration?: number, safeFrame?: number }} [options]
+   */
+  function revealBox(
+    box,
+    {
+      animate = true,
+      duration = STRUCTURE_CAMERA_DURATION,
+      safeFrame = SAFE_FRAME,
+    } = {},
+  ) {
     const rect = viewport.getBoundingClientRect();
-    moveCameraTo(cameraPanForItem(item, rect, scale), { animate, duration });
+    const plan = planSafeFrameCamera(
+      box,
+      pan,
+      scale,
+      { width: rect.width, height: rect.height },
+      safeFrame,
+    );
+    if (!plan.moved) return false;
+    moveCameraTo(
+      { x: plan.pan.x, y: plan.pan.y, scale: plan.scale },
+      { animate, duration },
+    );
     return true;
   }
 
   /**
    * The layout entry for a path. `preferGroup` picks the expanded card over the
    * folder's row in its parent, which is what expand/collapse tracking wants;
-   * the default matches `focusPath` (row first) so search stays unchanged.
+   * the default is row-first, matching the search reveal target shape.
    * @param {string} path
    * @param {{ preferGroup?: boolean }} [options]
    */
@@ -917,44 +1241,72 @@ export function createGraphView(options) {
   }
 
   /**
-   * One camera path for every move. `animate` runs the single ease-in-out rAF
-   * tween; otherwise the final position applies immediately. Every caller goes
-   * through `cancelCamera()` first, so Fit, zoom, and pan always win.
-   * @param {{ x: number, y: number }} target
+   * One camera path for every move, tweening pan and zoom together with a
+   * single ease-in-out rAF move. `animate` defaults to false for callers that
+   * want an immediate transform; programmatic reveals/fit pass true. When the
+   * animations setting is off or reduced motion is requested, the final
+   * transform applies immediately. Every caller cancels any prior move first,
+   * so Fit, zoom, and manual pan always win.
+   * @param {{ x?: number, y?: number, scale?: number, pan?: { x: number, y: number } }} target
    * @param {{ animate?: boolean, duration?: number }} [options]
    */
-  function moveCameraTo(target, { animate = false, duration = 350 } = {}) {
+  function moveCameraTo(
+    target,
+    { animate = false, duration = STRUCTURE_CAMERA_DURATION } = {},
+  ) {
     cancelCamera();
+    const targetPan = {
+      x: target.pan?.x ?? target.x ?? pan.x,
+      y: target.pan?.y ?? target.y ?? pan.y,
+    };
+    const targetScale = target.scale ?? scale;
     // A camera move to where the camera already sits is not a move: collapsing
     // the root card, or expanding a visible row, must leave the transform alone.
-    if (Math.abs(target.x - pan.x) < 0.5 && Math.abs(target.y - pan.y) < 0.5) {
+    if (
+      Math.abs(targetPan.x - pan.x) < 0.5 &&
+      Math.abs(targetPan.y - pan.y) < 0.5 &&
+      Math.abs(targetScale - scale) < 0.0005
+    ) {
       return;
     }
     if (!animate || !animationsEnabled()) {
-      pan = target;
+      pan = { ...targetPan };
+      scale = targetScale;
       applyTransform();
       return;
     }
 
-    const start = { ...pan };
+    const start = { x: pan.x, y: pan.y, scale };
     const startTime = performance.now();
-    const durationMs = Math.max(1, Number(duration) || 350);
+    const durationMs = Math.max(
+      1,
+      Number(duration) || STRUCTURE_CAMERA_DURATION,
+    );
     world.classList.add("is-camera-animating");
     const step = (now) => {
       const t = Math.min(1, (now - startTime) / durationMs);
       // ease-in-out cubic.
       const eased = t < 0.5 ? 4 * t * t * t : 1 - (-2 * t + 2) ** 3 / 2;
-      pan = {
-        x: start.x + (target.x - start.x) * eased,
-        y: start.y + (target.y - start.y) * eased,
-      };
-      applyTransform();
-      if (t < 1) {
-        cameraFrame = requestAnimationFrame(step);
-      } else {
-        cameraFrame = 0;
-        world.classList.remove("is-camera-animating");
+      if (t >= 1) {
+        pan = { ...targetPan };
+        scale = targetScale;
+        applyTransform();
+        // Drop the animation class one frame after the final transform so the
+        // stylesheet's manual 100 ms transform transition never re-fires from
+        // the last tween frame and extends a 300 ms move to ~400 ms.
+        cameraFrame = requestAnimationFrame(() => {
+          cameraFrame = 0;
+          world.classList.remove("is-camera-animating");
+        });
+        return;
       }
+      pan = {
+        x: start.x + (targetPan.x - start.x) * eased,
+        y: start.y + (targetPan.y - start.y) * eased,
+      };
+      scale = start.scale + (targetScale - start.scale) * eased;
+      applyTransform();
+      cameraFrame = requestAnimationFrame(step);
     };
     cameraFrame = requestAnimationFrame(step);
   }
@@ -983,18 +1335,23 @@ export function createGraphView(options) {
   }
 
   /**
-   * Bring one or more rows/cards into view by only the missing delta. Resolves
-   * each target row-first unless `preferGroup` is set (for card reveals), then
-   * computes the union viewport box and pans minimally. No target changes when
-   * everything already fits; no centred fallback or Fit is ever used.
+   * Bring one or more rows/cards into view by the safe-frame minimum. Resolves
+   * each target row-first unless `preferGroup` is set (for card reveals), takes
+   * their union in world space, and asks `planSafeFrameCamera` for the smallest
+   * move that puts every full bound inside the 24 px screen-space frame. No
+   * target changes when everything already fits; no centred fallback unless a
+   * target is larger than the safe area (then it zooms out down to 0.5×).
    * @param {(string | { path: string, preferGroup?: boolean })[] | string | { path: string, preferGroup?: boolean }} targets
-   * @param {{ animate?: boolean, duration?: number, margin?: number }} [options]
+   * @param {{ animate?: boolean, duration?: number, safeFrame?: number }} [options]
    */
   function revealPathsMinimally(
     targets,
-    { animate = true, duration = STRUCTURE_CAMERA_DURATION, margin = 8 } = {},
+    {
+      animate = true,
+      duration = STRUCTURE_CAMERA_DURATION,
+      safeFrame = SAFE_FRAME,
+    } = {},
   ) {
-    cancelCamera();
     const list = Array.isArray(targets) ? targets : targets ? [targets] : [];
     let minX = Infinity;
     let minY = Infinity;
@@ -1008,26 +1365,17 @@ export function createGraphView(options) {
         preferGroup: descriptor.preferGroup === true,
       });
       if (!item) continue;
-      const box = viewportRectForItem(item, pan, scale);
-      minX = Math.min(minX, box.x);
-      minY = Math.min(minY, box.y);
-      maxX = Math.max(maxX, box.x + box.width);
-      maxY = Math.max(maxY, box.y + box.height);
+      minX = Math.min(minX, item.x);
+      minY = Math.min(minY, item.y);
+      maxX = Math.max(maxX, item.x + item.width);
+      maxY = Math.max(maxY, item.y + item.height);
       found += 1;
     }
     if (found === 0) return false;
-    const rect = viewport.getBoundingClientRect();
-    const delta = minimalPanDelta(
+    return revealBox(
       { x: minX, y: minY, width: maxX - minX, height: maxY - minY },
-      { width: rect.width, height: rect.height },
-      margin,
+      { animate, duration, safeFrame },
     );
-    if (Math.abs(delta.x) < 0.5 && Math.abs(delta.y) < 0.5) return false;
-    moveCameraTo(
-      { x: pan.x + delta.x, y: pan.y + delta.y },
-      { animate, duration },
-    );
-    return true;
   }
 
   function cancelCamera() {
@@ -1830,6 +2178,7 @@ export function createGraphView(options) {
     zoomBy,
     focusPath,
     focusItem,
+    revealBox,
     revealPathsMinimally,
     viewportRectOf,
     setTabStop,
@@ -1839,6 +2188,7 @@ export function createGraphView(options) {
     setPlanHighlight,
     requestIcon,
     getZoom: () => scale,
+    getCamera: () => ({ pan: { ...pan }, scale }),
     getBounds: () => ({ width: layout.width, height: layout.height }),
     hasPath: (path) => rowElements.has(path) || groupElements.has(path),
     destroy() {
