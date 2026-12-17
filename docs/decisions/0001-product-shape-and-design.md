@@ -20,6 +20,13 @@ where the two disagree on presentation; the brief wins on behavior, security, an
 
 ### D1. Directory groups, not per-item cards
 
+> **Superseded by [0003](0003-viewport-first-layout.md) (layout section only).** The card geometry
+> (204 px wide, 28 px header and rows, 16 px clearance, grouped directory cards) still applies,
+> but the one-column-per-depth band arrangement, the 290 px design column pitch (now 268 px /
+> 64 px gap), and "parent centred on its children span" are replaced by Map v2: a focus-centred,
+> two-sided flank layout with viewport-shaped wrapped columns. The original decision is kept below
+> for history.
+
 Each directory is one React Flow custom node ("branch group") containing:
 
 - a 28 px header with folder icon, directory name, item count, and a fold button;
@@ -55,7 +62,7 @@ child's previous fold/expansion state; unfolding the parent restores the previou
 | Inspector width | 260 px | 280 px | 260 px |
 | Group width | 204 px | 220 px card | 204 px |
 | Row height | 28 px | 48 px card | 28 px |
-| Column pitch | 290 px | 260 px | 290 px |
+| Column pitch | 290 px | 260 px | 290 px (superseded by 0003: 268 px = 204 + 64 gap) |
 | Dot grid | 20 px | 24 px | 20 px |
 | Status bar | absent | 24 px | folded into sidebar footer + breadcrumb |
 

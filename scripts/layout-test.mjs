@@ -16,9 +16,13 @@ import {
   COLUMN_GAP,
   COLUMN_PITCH,
   COLUMN_WIDTH,
+  DEFAULT_VIEWPORT,
   FIT_MAX_ZOOM,
   FIT_MIN_ZOOM,
   FIT_PADDING,
+  FLANK_BUDGET_MAX,
+  FLANK_BUDGET_MIN,
+  FOCUS_CAMERA_DURATION,
   GROUP_PADDING,
   HEADER_HEIGHT,
   MIN_CARD_CLEARANCE,
@@ -31,12 +35,15 @@ import {
   cameraPanForItem,
   clampPan,
   computeLayout,
+  flankHeightBudget,
   itemHeaderVisible,
   layoutViolations,
   minimalPanDelta,
   minimalPanDeltaForWorldRect,
   noteFor,
   planFitCamera,
+  planFocusCentreCamera,
+  planFocusFitCamera,
   planSafeFrameCamera,
   reconcileLayout,
   showsMore,
@@ -128,6 +135,64 @@ function fixtureTree() {
   );
 }
 
+const TEST_VIEWPORT = { width: 1280, height: 800 };
+
+function findTreeGroup(tree, path) {
+  if (!tree) return null;
+  if (tree.path === path) return tree;
+  for (const child of tree.children ?? []) {
+    const found = findTreeGroup(child, path);
+    if (found) return found;
+  }
+  return null;
+}
+
+/** Documents fixture mirroring the owner's real folder repro. */
+function documentsTree() {
+  const expanded = ["Adobe", "ChatGPT", "Codex", "Obsidian Vault", "TeamsFinalShots"];
+  const children = expanded.map((name) => {
+    const dir = `/Documents/${name}`;
+    const library = `${dir}/Library`;
+    return group(
+      dir,
+      1,
+      [
+        row(library, "folder", true),
+        ...Array.from({ length: 4 }, (_, index) =>
+          row(`${dir}/photo-${index + 1}.jpg`, "file"),
+        ),
+      ],
+      [
+        group(library, 2, [
+          row(`${library}/asset-1.png`, "file"),
+          row(`${library}/asset-2.png`, "file"),
+        ]),
+      ],
+    );
+  });
+  const rootRows = expanded.map((name) =>
+    row(`/Documents/${name}`, "folder", true),
+  );
+  return group("/Documents", 0, rootRows, children);
+}
+
+/** A 54-child folder used for wrap and aspect-ratio bounds. */
+function bigFolderTree() {
+  const children = Array.from({ length: 54 }, (_, index) => {
+    const name = `Folder-${String(index + 1).padStart(2, "0")}`;
+    const dir = `/Big/${name}`;
+    return group(dir, 1, [row(`${dir}/note.txt`, "file")]);
+  });
+  const allRows = children.map((child) =>
+    row(child.path, "folder", true),
+  );
+  const root = group("/Big", 0, allRows.slice(0, 5), children);
+  root.rowCount = 54;
+  root.moreCount = 49;
+  root.total = 54;
+  return root;
+}
+
 function groupsByPath(layout) {
   return new Map(layout.groups.map((entry) => [entry.path, entry]));
 }
@@ -152,24 +217,111 @@ function close(actual, expected, message, epsilon = 0.001) {
   );
 }
 
-test("parents are centred on their direct children's card span", () => {
-  const layout = computeLayout(fixtureTree());
+/** Direct child group cards of a parent in a computed layout, grouped by side. */
+function layoutFlanks(layout, tree, parentPath) {
   const groups = groupsByPath(layout);
+  const parent = groups.get(parentPath);
+  const treeParent = findTreeGroup(tree, parentPath);
+  const children = (treeParent?.children ?? [])
+    .map((child) => groups.get(child.path))
+    .filter(Boolean);
+  const left = children.filter((child) => child.x < parent.x);
+  const right = children.filter((child) => child.x > parent.x);
+  return { parent, left, right, children };
+}
 
-  for (const parent of layout.groups) {
-    const children = directChildren(parent.path)
-      .map((path) => groups.get(path))
-      .filter(Boolean);
-    if (children.length === 0) continue;
+/** Vertical bounding extent of a card subtree from the computed layout. */
+function subtreeHeight(layout, path) {
+  const groups = groupsByPath(layout);
+  const childMap = new Map();
+  for (const edge of layout.edges) {
+    const list = childMap.get(edge.from) ?? [];
+    list.push(edge.childPath);
+    childMap.set(edge.from, list);
+  }
+  let minY = Infinity;
+  let maxY = -Infinity;
+  const visit = (current) => {
+    const group = groups.get(current);
+    if (!group) return;
+    minY = Math.min(minY, group.y);
+    maxY = Math.max(maxY, group.y + group.height);
+    for (const child of childMap.get(current) ?? []) visit(child);
+  };
+  visit(path);
+  return maxY - minY;
+}
 
-    const ordered = [...children].sort((left, right) => left.y - right.y);
-    const spanTop = ordered[0].y;
-    const spanBottom = ordered[ordered.length - 1].y + ordered[ordered.length - 1].height;
-    close(
-      parent.y + HEADER_HEIGHT / 2,
-      (spanTop + spanBottom) / 2,
-      `${parent.path} header centre`,
-    );
+test("each parent flank is vertically centred on the parent card midpoint", () => {
+  const trees = [fixtureTree(), documentsTree(), bigFolderTree()];
+  for (const tree of trees) {
+    const layout = computeLayout(tree, null, { viewport: TEST_VIEWPORT });
+    for (const parent of layout.groups) {
+      const { left, right } = layoutFlanks(layout, tree, parent.path);
+      for (const flank of [left, right]) {
+        if (flank.length === 0) continue;
+        const top = Math.min(...flank.map((child) => child.y));
+        const bottom = Math.max(
+          ...flank.map((child) => child.y + child.height),
+        );
+        const parentMidpoint = parent.y + parent.height / 2;
+        close(
+          (top + bottom) / 2,
+          parentMidpoint,
+          `${parent.path} flank centre`,
+          8,
+        );
+      }
+    }
+  }
+});
+
+test("root flanks balance by subtree height and descendants grow outward", () => {
+  const trees = [fixtureTree(), documentsTree(), bigFolderTree()];
+  for (const tree of trees) {
+    const layout = computeLayout(tree, null, { viewport: TEST_VIEWPORT });
+    const root = layout.groups.find((group) => group.depth === 0);
+    const { left, right } = layoutFlanks(layout, tree, root.path);
+    if (left.length || right.length) {
+      const leftHeight = left.reduce(
+        (sum, child) => sum + subtreeHeight(layout, child.path),
+        0,
+      );
+      const rightHeight = right.reduce(
+        (sum, child) => sum + subtreeHeight(layout, child.path),
+        0,
+      );
+      const tallest = Math.max(
+        0,
+        ...[...left, ...right].map((child) =>
+          subtreeHeight(layout, child.path),
+        ),
+      );
+      assert.ok(
+        Math.abs(rightHeight - leftHeight) <= tallest + 0.001,
+        `${root.path} flanks balanced: right ${rightHeight}, left ${leftHeight}, tallest ${tallest}`,
+      );
+    }
+    // Every non-root card shares its side of the tree with its parent: a
+    // right-flank subtree never crosses back left of its parent and vice versa.
+    for (const edge of layout.edges) {
+      const parent = layout.groups.find((group) => group.path === edge.from);
+      const child = layout.groups.find(
+        (group) => group.path === edge.childPath,
+      );
+      if (!parent || !child || parent.depth === 0) continue;
+      if (edge.side === "right") {
+        assert.ok(
+          child.x > parent.x,
+          `${child.path} continues right of ${parent.path}`,
+        );
+      } else {
+        assert.ok(
+          child.x < parent.x,
+          `${child.path} continues left of ${parent.path}`,
+        );
+      }
+    }
   }
 });
 
@@ -183,22 +335,32 @@ test("nested parents and shallow leaves all stay inside positive coordinates", (
   assert.ok(layout.width > COLUMN_WIDTH);
 });
 
-test("sibling cards do not overlap", () => {
-  const layout = computeLayout(fixtureTree());
-  const groups = groupsByPath(layout);
-
-  for (const parent of layout.groups) {
-    const children = directChildren(parent.path)
-      .map((path) => groups.get(path))
-      .filter(Boolean)
-      .sort((left, right) => left.y - right.y);
-    for (let index = 1; index < children.length; index += 1) {
-      const previous = children[index - 1];
-      const current = children[index];
-      assert.ok(
-        current.y >= previous.y + previous.height - 0.001,
-        `${previous.path} and ${current.path} overlap`,
-      );
+test("sibling cards do not overlap and keep full clearance", () => {
+  for (const tree of [fixtureTree(), documentsTree(), bigFolderTree()]) {
+    const layout = computeLayout(tree, null, { viewport: TEST_VIEWPORT });
+    assert.deepEqual(layoutViolations(layout), []);
+    const groups = groupsByPath(layout);
+    for (const parent of layout.groups) {
+      const children = layout.edges
+        .filter((edge) => edge.from === parent.path)
+        .map((edge) => groups.get(edge.childPath))
+        .filter(Boolean);
+      for (const side of ["left", "right"]) {
+        const flank = children
+          .filter((child) =>
+            side === "left" ? child.x < parent.x : child.x > parent.x,
+          )
+          .sort((left, right) => left.x - right.x || left.y - right.y);
+        for (let index = 1; index < flank.length; index += 1) {
+          const previous = flank[index - 1];
+          const current = flank[index];
+          if (Math.abs(current.x - previous.x) > 0.001) continue;
+          assert.ok(
+            current.y >= previous.y + previous.height + MIN_CARD_CLEARANCE - 0.001,
+            `${previous.path} and ${current.path} overlap`,
+          );
+        }
+      }
     }
   }
 });
@@ -244,18 +406,34 @@ test("every row sits inside its own card", () => {
   }
 });
 
-test("edges run from a parent row to the child header centre", () => {
-  const layout = computeLayout(fixtureTree());
-  const groups = groupsByPath(layout);
-
-  for (const edge of layout.edges) {
-    const parent = groups.get(edge.from);
-    const child = groups.get(edge.childPath);
-    assert.ok(parent, `missing parent group for ${edge.from}`);
-    assert.ok(child, `missing child group for ${edge.childPath}`);
-    close(edge.y2, child.y + HEADER_HEIGHT / 2, `${edge.childPath} header centre`);
-    close(edge.x2, child.x, `${edge.childPath} column`);
-    assert.ok(edge.y1 >= parent.y && edge.y1 <= parent.y + parent.height);
+test("edges attach to the flank side of the parent row and the child's near header", () => {
+  for (const tree of [fixtureTree(), documentsTree(), bigFolderTree()]) {
+    const layout = computeLayout(tree, null, { viewport: TEST_VIEWPORT });
+    const groups = groupsByPath(layout);
+    for (const edge of layout.edges) {
+      const parent = groups.get(edge.from);
+      const child = groups.get(edge.childPath);
+      assert.ok(parent, `missing parent group for ${edge.from}`);
+      assert.ok(child, `missing child group for ${edge.childPath}`);
+      const left = child.x < parent.x;
+      assert.equal(edge.side, left ? "left" : "right");
+      close(
+        edge.y2,
+        child.y + HEADER_HEIGHT / 2,
+        `${edge.childPath} header centre`,
+      );
+      close(
+        edge.x2,
+        left ? child.x + COLUMN_WIDTH : child.x,
+        `${edge.childPath} near edge`,
+      );
+      close(
+        edge.x1,
+        parent.x + (left ? ROW_INSET : COLUMN_WIDTH - ROW_INSET),
+        `${edge.childPath} parent flank edge`,
+      );
+      assert.ok(edge.y1 >= parent.y && edge.y1 <= parent.y + parent.height);
+    }
   }
 });
 
@@ -274,6 +452,8 @@ test("an empty tree is a zero-size layout", () => {
   assert.deepEqual(computeLayout(null), {
     width: 0,
     height: 0,
+    minX: 0,
+    minY: 0,
     groups: [],
     rows: [],
     edges: [],
@@ -545,21 +725,8 @@ test("RKS-150 layoutViolations flags overlaps and sub-16 px clearance", () => {
 });
 
 test("RKS-150 RKS-144 packed new cards keep full 16 px vertical clearance", () => {
-  const rootRows = (expanded) => [
-    row("/A", "folder", expanded.includes("/A")),
-    row("/B", "folder", expanded.includes("/B")),
-    row("/C", "folder", expanded.includes("/C")),
-  ];
-  const initial = reconcileLayout(
-    null,
-    computeLayout(group("/root", 0, rootRows([]), [])),
-    {},
-  );
-  const packedTree = group("/root", 0, rootRows(["/A", "/B", "/C"]), [
-    singleRowCard("/A"),
-    singleRowCard("/B"),
-    singleRowCard("/C"),
-  ]);
+  const initial = computeLayout(pTree({ expanded: [] }));
+  const packedTree = pTree({ expanded: ["/A", "/B", "/C"] });
   const packed = reconcileLayout(initial, computeLayout(packedTree), {
     anchorPath: "/root",
   });
@@ -567,6 +734,7 @@ test("RKS-150 RKS-144 packed new cards keep full 16 px vertical clearance", () =
   const cards = groupsByPath(packed);
   const ordered = ["/A", "/B", "/C"].map((path) => cards.get(path));
   for (let index = 1; index < ordered.length; index += 1) {
+    assert.equal(ordered[index].x, ordered[0].x, "siblings share the flank column");
     assert.ok(
       ordered[index].y >=
         ordered[index - 1].y +
@@ -575,6 +743,280 @@ test("RKS-150 RKS-144 packed new cards keep full 16 px vertical clearance", () =
           0.001,
     );
   }
+});
+
+test("RKS-157 flank budget follows the viewport with documented clamps", () => {
+  assert.equal(FLANK_BUDGET_MIN, 560);
+  assert.equal(FLANK_BUDGET_MAX, 1040);
+  assert.equal(FOCUS_CAMERA_DURATION, 350);
+  assert.equal(flankHeightBudget({ height: 400 }, 1), 560);
+  assert.equal(flankHeightBudget({ height: 800 }, 1), 800);
+  assert.equal(flankHeightBudget({ height: 800 }, 0.5), 1040);
+  assert.equal(flankHeightBudget({ height: 1200 }, 1), 1040);
+  assert.equal(DEFAULT_VIEWPORT.width / DEFAULT_VIEWPORT.height, 1.6);
+});
+
+/* ------------------------------------------- RKS-157 Map v2 layout contract */
+
+function focusCameraPlan(layout, focusPath, options = {}) {
+  const focus = layout.groups.find((group) => group.path === focusPath);
+  assert.ok(focus, `missing focus card ${focusPath}`);
+  const box = {
+    x: focus.x,
+    y: focus.y,
+    width: COLUMN_WIDTH,
+    height: focus.height,
+  };
+  return options.fit
+    ? planFocusFitCamera(box, boundsOf(layout), TEST_VIEWPORT)
+    : planFocusCentreCamera(box, TEST_VIEWPORT, options.scale ?? 1);
+}
+
+function boundsOf(layout) {
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const group of layout.groups) {
+    minX = Math.min(minX, group.x);
+    minY = Math.min(minY, group.y);
+    maxX = Math.max(maxX, group.x + group.width);
+    maxY = Math.max(maxY, group.y + group.height);
+  }
+  return { x: minX, y: minY, width: maxX - minX, height: maxY - minY };
+}
+
+function focusCentreInViewport(layout, focusPath, plan) {
+  const focus = layout.groups.find((group) => group.path === focusPath);
+  const centreX = focus.x + COLUMN_WIDTH / 2;
+  const centreY = focus.y + focus.height / 2;
+  return {
+    x: plan.pan.x + centreX * plan.scale,
+    y: plan.pan.y + centreY * plan.scale,
+  };
+}
+
+test("RKS-157 focus camera keeps the focus card centre at the viewport visual centre", () => {
+  const viewport = TEST_VIEWPORT;
+  for (const [tree, focusPath] of [
+    [documentsTree(), "/Documents"],
+    [bigFolderTree(), "/Big"],
+    [fixtureTree(), "/root"],
+  ]) {
+    const layout = computeLayout(tree, null, { viewport });
+    const centred = focusCameraPlan(layout, focusPath);
+    const point = focusCentreInViewport(layout, focusPath, centred);
+    assert.ok(
+      Math.abs(point.x - viewport.width / 2) <= 8,
+      `${focusPath} centred x (${point.x})`,
+    );
+    assert.ok(
+      Math.abs(point.y - viewport.height / 2) <= 8,
+      `${focusPath} centred y (${point.y})`,
+    );
+    const fitted = focusCameraPlan(layout, focusPath, { fit: true });
+    const fitPoint = focusCentreInViewport(layout, focusPath, fitted);
+    assert.ok(
+      Math.abs(fitPoint.x - viewport.width / 2) <= 8,
+      `${focusPath} fit-centred x (${fitPoint.x})`,
+    );
+    assert.ok(
+      Math.abs(fitPoint.y - viewport.height / 2) <= 8,
+      `${focusPath} fit-centred y (${fitPoint.y})`,
+    );
+    assert.ok(fitted.scale >= FIT_MIN_ZOOM - 0.001);
+    assert.ok(fitted.scale <= FIT_MAX_ZOOM + 0.001);
+  }
+});
+
+test("RKS-157 Documents and 54-child layouts stay landscape and readable at 16:10", () => {
+  const viewport = TEST_VIEWPORT;
+  const viewportAspect = viewport.width / viewport.height;
+  for (const [name, tree] of [
+    ["Documents", documentsTree()],
+    ["54-child", bigFolderTree()],
+  ]) {
+    const layout = computeLayout(tree, null, { viewport });
+    const bounds = boundsOf(layout);
+    const aspect = bounds.width / bounds.height;
+    assert.ok(
+      aspect >= 0.7 * viewportAspect && aspect <= 1.8 * viewportAspect,
+      `${name} aspect ${aspect.toFixed(3)} should sit within 0.7–1.8× of ${viewportAspect}`,
+    );
+    const fit = planFitCamera(bounds, viewport);
+    assert.ok(
+      fit.scale >= 0.6,
+      `${name} should fit 16:10 at >= 0.6× (got ${fit.scale.toFixed(3)})`,
+    );
+    assert.ok(
+      bounds.height < 2000,
+      `${name} must not need a 3,000 px-tall canvas (height ${bounds.height})`,
+    );
+  }
+});
+
+test("RKS-157 children stay within one viewport of their parent when space exists", () => {
+  const viewport = TEST_VIEWPORT;
+  for (const [name, tree] of [
+    ["Documents", documentsTree()],
+    ["54-child", bigFolderTree()],
+  ]) {
+    const layout = computeLayout(tree, null, { viewport });
+    const groups = groupsByPath(layout);
+    const failures = [];
+    const visit = (node) => {
+      const parent = groups.get(node.path);
+      for (const childNode of node.children ?? []) {
+        const child = groups.get(childNode.path);
+        if (parent && child) {
+          const dx = Math.abs(
+            child.x + COLUMN_WIDTH / 2 - (parent.x + COLUMN_WIDTH / 2),
+          );
+          const dy = Math.abs(
+            child.y + child.height / 2 - (parent.y + parent.height / 2),
+          );
+          if (dx > viewport.width || dy > viewport.height) {
+            failures.push({
+              name,
+              parent: parent.path,
+              child: child.path,
+              dx,
+              dy,
+            });
+          }
+        }
+        visit(childNode);
+      }
+    };
+    visit(tree);
+    assert.deepEqual(failures, []);
+  }
+});
+
+test("RKS-157 wrapping preserves sibling order and only adds columns when a flank is full", () => {
+  const viewport = TEST_VIEWPORT;
+  const budget = flankHeightBudget(viewport, 1);
+  const tree = bigFolderTree();
+  const layout = computeLayout(tree, null, { viewport });
+  const root = layout.groups.find((group) => group.path === "/Big");
+  const groups = groupsByPath(layout);
+  const siblings = root.children.map((child) => child.path);
+  for (const side of ["left", "right"]) {
+    const cards = siblings
+      .map((path) => groups.get(path))
+      .filter((card) => (side === "left" ? card.x < root.x : card.x > root.x));
+    assert.ok(cards.length > 0, `${side} flank has cards`);
+    const columnOrder = [...new Set(cards.map((card) => card.x))].sort(
+      (left, right) =>
+        side === "left" ? right - left : left - right,
+    );
+    assert.ok(
+      columnOrder.length > 1,
+      `${side} flank wraps into multiple columns for 54 children`,
+    );
+    const ordered = [];
+    for (const x of columnOrder) {
+      const column = cards
+        .filter((card) => card.x === x)
+        .sort((left, right) => left.y - right.y);
+      ordered.push(...column.map((card) => card.path));
+      const used =
+        column.reduce((sum, card) => sum + card.height, 0) +
+        (column.length - 1) * SIBLING_GAP;
+      assert.ok(
+        used <= budget + 0.001,
+        `${side} column at x=${x} stays within the ${budget}px budget (${used})`,
+      );
+    }
+    const expected = siblings.filter((path) => {
+      const card = groups.get(path);
+      return side === "left" ? card.x < root.x : card.x > root.x;
+    });
+    assert.deepEqual(
+      ordered,
+      expected,
+      `${side} flank preserves sibling order across wrapped columns`,
+    );
+  }
+  // A flank only wraps when the next sibling would exceed the budget.
+  const rightCards = siblings
+    .map((path) => groups.get(path))
+    .filter((card) => card.x > root.x);
+  const columns = [...new Set(rightCards.map((card) => card.x))].sort(
+    (left, right) => left - right,
+  );
+  const firstColumn = rightCards
+    .filter((card) => card.x === columns[0])
+    .sort((left, right) => left.y - right.y);
+  assert.ok(firstColumn.length > 0);
+  const nextCard = rightCards
+    .filter((card) => card.x === columns[1])
+    .sort((left, right) => left.y - right.y)[0];
+  const nextHeight =
+    firstColumn.reduce((sum, card) => sum + card.height, 0) +
+    firstColumn.length * SIBLING_GAP +
+    nextCard.height;
+  assert.ok(
+    nextHeight > budget,
+    "the wrapped card could not fit in the first column",
+  );
+});
+
+test("RKS-157 layout is deterministic and keeps clearance across shapes", () => {
+  const viewport = TEST_VIEWPORT;
+  for (const tree of [
+    fixtureTree(),
+    documentsTree(),
+    bigFolderTree(),
+  ]) {
+    const first = computeLayout(tree, null, { viewport });
+    const second = computeLayout(tree, null, { viewport });
+    assert.deepEqual(second, first, "pure layout output is deterministic");
+    assert.deepEqual(layoutViolations(first), []);
+  }
+  const withNotes = documentsTree();
+  withNotes.children[0].heavyGuard = true;
+  withNotes.children[0].total = 900;
+  assert.deepEqual(
+    layoutViolations(computeLayout(withNotes, null, { viewport })),
+    [],
+  );
+  const editing = computeLayout(documentsTree(), { kind: "new", dir: "/Documents/Adobe" }, { viewport });
+  assert.deepEqual(layoutViolations(editing), []);
+});
+
+test("RKS-157 computeLayout stays under 16 ms for 5,000 cards", () => {
+  const rootChildren = [];
+  const rootRows = [];
+  for (let index = 0; index < 50; index += 1) {
+    const childPath = `/perf/c${index}`;
+    const leafCount = index < 49 ? 100 : 49;
+    const leafGroups = [];
+    const leafRows = [];
+    for (let leaf = 0; leaf < leafCount; leaf += 1) {
+      const leafPath = `${childPath}/l${leaf}`;
+      leafGroups.push(
+        group(leafPath, 2, [row(`${leafPath}/note.txt`, "file")]),
+      );
+      leafRows.push(row(leafPath, "folder", true));
+    }
+    rootChildren.push(group(childPath, 1, leafRows, leafGroups));
+    rootRows.push(row(childPath, "folder", true));
+  }
+  const perfTree = group("/perf", 0, rootRows, rootChildren);
+  // Warm up the JIT once before measuring the 5,000-card layout.
+  computeLayout(perfTree, null, { viewport: TEST_VIEWPORT });
+  // Shared CI/dev machines can be busy; take the best of 20 steady-state
+  // attempts so the assertion measures layout CPU rather than external load.
+  let best = Infinity;
+  let layout;
+  for (let attempt = 0; attempt < 20; attempt += 1) {
+    const start = performance.now();
+    layout = computeLayout(perfTree, null, { viewport: TEST_VIEWPORT });
+    best = Math.min(best, performance.now() - start);
+  }
+  assert.equal(layout.groups.length, 5000);
+  assert.ok(best < 16, `layout of 5,000 cards took ${best.toFixed(2)} ms`);
 });
 
 test("RKS-150 safe frame returns no move when the target already fits", () => {
@@ -759,9 +1201,6 @@ test("RKS-150 fit pads 32 px, centres content, and clamps 0.5×–1.5×", () => 
 
 function assertLayoutConsistent(layout) {
   const groups = new Map(layout.groups.map((entry) => [entry.path, entry]));
-  for (const group of layout.groups) {
-    assert.ok(group.y >= 0, `${group.path} must stay at or below y=0`);
-  }
   assert.deepEqual(
     layoutViolations(layout),
     [],
@@ -801,40 +1240,86 @@ function assertLayoutConsistent(layout) {
     const parent = groups.get(edge.from);
     const child = groups.get(edge.childPath);
     assert.ok(parent && child, `missing edge endpoints for ${edge.childPath}`);
+    const left = child.x < parent.x;
+    assert.equal(edge.side, left ? "left" : "right");
     close(edge.y2, child.y + HEADER_HEIGHT / 2, `${edge.childPath} edge y2`);
-    close(edge.x2, child.x, `${edge.childPath} edge x2`);
+    close(
+      edge.x2,
+      left ? child.x + COLUMN_WIDTH : child.x,
+      `${edge.childPath} edge x2`,
+    );
     assert.ok(
       edge.y1 >= parent.y && edge.y1 <= parent.y + parent.height,
       `${edge.childPath} edge y1 outside parent`,
     );
   }
-  let maxBottom = 0;
-  let maxRight = 0;
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
   for (const group of layout.groups) {
-    maxBottom = Math.max(maxBottom, group.y + group.height);
-    maxRight = Math.max(maxRight, group.x + group.width);
+    minX = Math.min(minX, group.x);
+    minY = Math.min(minY, group.y);
+    maxX = Math.max(maxX, group.x + group.width);
+    maxY = Math.max(maxY, group.y + group.height);
   }
-  close(layout.height, maxBottom, "layout height bounds");
-  close(layout.width, maxRight, "layout width bounds");
+  close(layout.height, maxY - minY, "layout height bounds");
+  close(layout.width, maxX - minX, "layout width bounds");
+  close(layout.minX ?? 0, minX, "layout minX bounds");
+  close(layout.minY ?? 0, minY, "layout minY bounds");
+}
+
+function singleRowCard(path, depth = 1) {
+  return group(path, depth, [row(`${path}/item.txt`, "file")]);
+}
+
+/**
+ * Focus fixture with one directional branch: /root → /P → A, B, C all on the
+ * same rightward flank column so reconcile growth, compaction, and packing are
+ * exercised in one column.
+ */
+function pTree({
+  aRows = 1,
+  expanded = ["/A", "/B", "/C"],
+} = {}) {
+  const cards = [];
+  if (expanded.includes("/A")) {
+    cards.push(
+      group(
+        "/A",
+        2,
+        Array.from({ length: aRows }, (_, index) =>
+          row(`/A/file-${index}.txt`, "file"),
+        ),
+      ),
+    );
+  }
+  if (expanded.includes("/B")) cards.push(singleRowCard("/B", 2));
+  if (expanded.includes("/C")) cards.push(singleRowCard("/C", 2));
+  const pRows = ["/A", "/B", "/C"].map((path) =>
+    row(path, "folder", expanded.includes(path)),
+  );
+  return group(
+    "/root",
+    0,
+    [row("/P", "folder", true)],
+    [group("/P", 1, pRows, cards)],
+  );
 }
 
 test("reconcileLayout anchors the card and pushes overlapping cards down only", () => {
-  const previous = computeLayout(fixtureTree());
+  const previous = computeLayout(pTree({ aRows: 1, expanded: ["/A", "/B"] }));
   const previousGroups = groupsByPath(previous);
-  const nextTree = fixtureTree();
-  const expandedA = nextTree.children[0];
-  expandedA.rows.push(
-    ...Array.from({ length: 8 }, (_, index) =>
-      row(`/A/extra-${index}.txt`, "file"),
-    ),
-  );
+  const nextTree = pTree({ aRows: 9, expanded: ["/A", "/B"] });
   const next = computeLayout(nextTree);
   const reconciled = reconcileLayout(previous, next, {
     anchorPath: "/root",
   });
   const groups = groupsByPath(reconciled);
   assert.equal(groups.get("/root").y, previousGroups.get("/root").y);
+  assert.equal(groups.get("/root").x, previousGroups.get("/root").x);
   assert.equal(groups.get("/A").y, previousGroups.get("/A").y);
+  assert.equal(groups.get("/A").x, previousGroups.get("/A").x);
   assert.equal(groups.get("/root").height, groupsByPath(next).get("/root").height);
   const aBottom = groups.get("/A").y + groups.get("/A").height;
   assert.ok(
@@ -849,11 +1334,10 @@ test("reconcileLayout anchors the card and pushes overlapping cards down only", 
   assertLayoutConsistent(reconciled);
 });
 
-test("reconcileLayout never pulls cards up when content shrinks", () => {
-  const previous = computeLayout(fixtureTree());
+test("reconcileLayout never pulls cards up when content shrinks without removals", () => {
+  const previous = computeLayout(pTree({ aRows: 9, expanded: ["/A", "/B"] }));
   const previousGroups = groupsByPath(previous);
-  const nextTree = fixtureTree();
-  nextTree.children[0].rows = [row("/A/readme.md", "file")];
+  const nextTree = pTree({ aRows: 1, expanded: ["/A", "/B"] });
   const reconciled = reconcileLayout(previous, computeLayout(nextTree), {
     anchorPath: "/root",
   });
@@ -864,32 +1348,22 @@ test("reconcileLayout never pulls cards up when content shrinks", () => {
   assertLayoutConsistent(reconciled);
 });
 
-test("reconcileLayout pins the anchor when a new child card appears", () => {
-  const collapsedTree = fixtureTree();
-  collapsedTree.children = [];
-  collapsedTree.rows = [
-    row("/A", "folder", false),
-    row("/B", "folder", false),
-    row("/root.txt", "file"),
-  ];
+test("reconcileLayout pins the anchor midpoint when a new child card appears", () => {
+  const collapsedTree = pTree({ expanded: [] });
   const previous = computeLayout(collapsedTree);
   const previousGroups = groupsByPath(previous);
-  const nextTree = fixtureTree();
-  // Force the fresh parent placement to differ from the previous root y.
-  previousGroups.get("/root").y = 64;
+  const rootPrevious = previousGroups.get("/root");
+  rootPrevious.x = 144;
+  rootPrevious.y = 64;
+  const nextTree = pTree({ expanded: ["/A", "/B"] });
   const next = computeLayout(nextTree);
   const reconciled = reconcileLayout(previous, next, {
     anchorPath: "/root",
   });
   const groups = groupsByPath(reconciled);
   assert.equal(groups.get("/root").y, 64);
-  // New child cards align with their parent rows in the reconciled root card.
-  const rowA = 64 + HEADER_HEIGHT + GROUP_PADDING;
-  assert.equal(groups.get("/A").y, rowA);
-  assert.equal(
-    groups.get("/B").y,
-    rowA + groups.get("/A").height + MIN_CARD_CLEARANCE,
-  );
+  assert.equal(groups.get("/root").x, 144);
+  assert.ok(groups.get("/A") && groups.get("/B"));
   assertLayoutConsistent(reconciled);
 });
 
@@ -902,114 +1376,34 @@ test("reconcileLayout preserves previous card positions across unrelated renders
       (entry) => entry.path === oldGroup.path,
     );
     assert.equal(newGroup.y, oldGroup.y, `${oldGroup.path} y preserved`);
+    assert.equal(newGroup.x, oldGroup.x, `${oldGroup.path} x preserved`);
     assert.equal(newGroup.height, oldGroup.height, `${oldGroup.path} height`);
   }
   assertLayoutConsistent(reconciled);
 });
 
-function singleRowCard(path, depth = 1) {
-  return group(path, depth, [row(`${path}/item.txt`, "file")]);
-}
-
-test("reconcileLayout places a new card level with its row in free column space", () => {
-  const rootRows = (aExpanded, cExpanded) => [
-    row("/A", "folder", aExpanded),
-    row("/one.txt", "file"),
-    row("/two.txt", "file"),
-    row("/three.txt", "file"),
-    row("/four.txt", "file"),
-    row("/C", "folder", cExpanded),
-  ];
-  const collapsed = group("/root", 0, rootRows(false, false), []);
-  const initial = reconcileLayout(
-    null,
-    computeLayout(collapsed),
-    {},
-  );
-  const previousTree = group("/root", 0, rootRows(true, false), [
-    singleRowCard("/A"),
-  ]);
-  const previous = reconcileLayout(
-    initial,
-    computeLayout(previousTree),
-    { anchorPath: "/root" },
-  );
-  const previousGroups = groupsByPath(previous);
-  const nextTree = group("/root", 0, rootRows(true, true), [
-    singleRowCard("/A"),
-    singleRowCard("/C"),
-  ]);
-  const next = computeLayout(nextTree);
-  const computedC = groupsByPath(next).get("/C");
-  const reconciled = reconcileLayout(previous, next, {
-    anchorPath: "/root",
-  });
-  const groups = groupsByPath(reconciled);
-  const expectedC =
-    groups.get("/root").y +
-    HEADER_HEIGHT +
-    GROUP_PADDING +
-    5 * ROW_HEIGHT;
-  assert.equal(groups.get("/root").y, previousGroups.get("/root").y);
-  assert.equal(groups.get("/A").y, previousGroups.get("/A").y);
-  assert.equal(groups.get("/A").y, HEADER_HEIGHT + GROUP_PADDING);
-  assert.equal(groups.get("/C").y, expectedC);
-  assert.notEqual(groups.get("/C").y, computedC.y);
-  const cEdge = reconciled.edges.find((edge) => edge.childPath === "/C");
-  assert.ok(cEdge, "new card keeps its edge");
-  close(cEdge.y2, groups.get("/C").y + HEADER_HEIGHT / 2, "new card edge y2");
-  assertLayoutConsistent(reconciled);
-});
-
-test("reconcileLayout packs a blocked new card below and compacts it when the blocker is removed", () => {
-  const rootRows = (expanded) => [
-    row("/A", "folder", expanded.includes("/A")),
-    row("/B", "folder", expanded.includes("/B")),
-    row("/C", "folder", expanded.includes("/C")),
-  ];
-  const initial = reconcileLayout(
-    null,
-    computeLayout(group("/root", 0, rootRows([]), [])),
-    {},
-  );
-  const previous = reconcileLayout(
-    initial,
-    computeLayout(
-      group("/root", 0, rootRows(["/A", "/B"]), [
-        singleRowCard("/A"),
-        singleRowCard("/B"),
-      ]),
-    ),
-    { anchorPath: "/root" },
-  );
-  const previousGroups = groupsByPath(previous);
-  const midTree = group("/root", 0, rootRows(["/A", "/B", "/C"]), [
-    singleRowCard("/A"),
-    singleRowCard("/B"),
-    singleRowCard("/C"),
-  ]);
+test("reconcileLayout packs a new card in free space and compacts after a collapse", () => {
+  const initial = computeLayout(pTree({ expanded: [] }));
+  const midTree = pTree({ expanded: ["/A", "/B", "/C"] });
   const midComputed = computeLayout(midTree);
-  const mid = reconcileLayout(previous, midComputed, { anchorPath: "/root" });
+  const mid = reconcileLayout(initial, midComputed, { anchorPath: "/root" });
   const midGroups = groupsByPath(mid);
-  const aY = previousGroups.get("/A").y;
-  const bY = previousGroups.get("/B").y;
-  assert.equal(midGroups.get("/root").y, previousGroups.get("/root").y);
-  assert.equal(midGroups.get("/A").y, aY, "existing A stays put");
-  assert.equal(midGroups.get("/B").y, bY, "existing B stays put");
-  const alignedC =
-    midGroups.get("/root").y + HEADER_HEIGHT + GROUP_PADDING + 2 * ROW_HEIGHT;
+  assert.deepEqual(layoutViolations(mid), []);
+  const aY = midGroups.get("/A").y;
+  const bY = midGroups.get("/B").y;
+  assert.ok(
+    midGroups.get("/B").y >=
+      midGroups.get("/A").y + midGroups.get("/A").height + MIN_CARD_CLEARANCE - 0.001,
+    "B packs below A's occupied interval with full clearance",
+  );
   assert.ok(
     midGroups.get("/C").y >=
-      bY + midGroups.get("/B").height + MIN_CARD_CLEARANCE - 0.001,
-    "blocked C lands below the occupied aligned interval with 16 px clearance",
+      midGroups.get("/B").y + midGroups.get("/B").height + MIN_CARD_CLEARANCE - 0.001,
+    "C packs below B's occupied interval with full clearance",
   );
-  assert.notEqual(midGroups.get("/C").y, alignedC);
   assertLayoutConsistent(mid);
 
-  const afterTree = group("/root", 0, rootRows(["/A", "/C"]), [
-    singleRowCard("/A"),
-    singleRowCard("/C"),
-  ]);
+  const afterTree = pTree({ expanded: ["/A", "/C"] });
   const afterComputed = computeLayout(afterTree);
   const compacted = reconcileLayout(mid, afterComputed, {
     anchorPath: "/root",
@@ -1032,20 +1426,15 @@ test("reconcileLayout packs a blocked new card below and compacts it when the bl
   assert.equal(
     groupsByPath(anchored).get("/C").y,
     midGroups.get("/C").y,
-    "a non-anchor card never moves during compaction",
+    "an anchor card never moves during compaction",
   );
   assertLayoutConsistent(anchored);
 });
 
-test("reconcileLayout packs multiple new cards and a newly placed descendant deterministically", () => {
-  const rootRows = (expanded) => [
-    row("/A", "folder", expanded),
-    row("/B", "folder", expanded),
-    row("/tail.txt", "file"),
-  ];
+test("reconcileLayout packs multiple new cards and descendants deterministically", () => {
   const initial = reconcileLayout(
     null,
-    computeLayout(group("/root", 0, rootRows(false), [])),
+    computeLayout(group("/root", 0, [row("/A", "folder", false)], [])),
     {},
   );
   const a1 = group("/A/A1", 2, [row("/A/A1/deep.txt", "file")]);
@@ -1056,24 +1445,25 @@ test("reconcileLayout packs multiple new cards and a newly placed descendant det
     [a1],
   );
   const b = group("/B", 1, [row("/B/notes.txt", "file")]);
-  const nextTree = group("/root", 0, rootRows(true), [a, b]);
+  const nextTree = group(
+    "/root",
+    0,
+    [row("/A", "folder", true), row("/B", "folder", true)],
+    [a, b],
+  );
   const next = computeLayout(nextTree);
   const reconciled = reconcileLayout(initial, next, {
     anchorPath: "/root",
   });
   const groups = groupsByPath(reconciled);
-  assert.equal(groups.get("/root").y, 0);
-  assert.equal(groups.get("/A").y, HEADER_HEIGHT + GROUP_PADDING);
+  const previousRoot = groupsByPath(initial).get("/root");
   assert.equal(
-    groups.get("/B").y,
-    groups.get("/A").y + groups.get("/A").height + MIN_CARD_CLEARANCE,
-    "B packs below A's occupied interval with full clearance",
+    groups.get("/root").y + groups.get("/root").height / 2,
+    previousRoot.y + previousRoot.height / 2,
+    "root midpoint stays anchored",
   );
-  assert.equal(
-    groups.get("/A/A1").y,
-    groups.get("/A").y + HEADER_HEIGHT + GROUP_PADDING,
-    "A1 aligns with its row inside the newly placed A card",
-  );
+  assert.ok(groups.get("/A") && groups.get("/B") && groups.get("/A/A1"));
+  assert.deepEqual(layoutViolations(reconciled), []);
   assertLayoutConsistent(reconciled);
 
   const shuffled = reconcileLayout(
@@ -1087,6 +1477,11 @@ test("reconcileLayout packs multiple new cards and a newly placed descendant det
       shuffledGroups.get(groupEntry.path).y,
       groupEntry.y,
       `${groupEntry.path} placement is deterministic`,
+    );
+    assert.equal(
+      shuffledGroups.get(groupEntry.path).x,
+      groupEntry.x,
+      `${groupEntry.path} x placement is deterministic`,
     );
   }
 });
