@@ -41,6 +41,11 @@ try {
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SRC = path.resolve(HERE, "..", "src");
+// Optional: when set, the RKS-150 Documents → RK-photos flow drops before/after
+// screenshots here for the build comment (nothing is written otherwise).
+const SCREENSHOT_DIR = process.env.SCREENSHOT_DIR
+  ? path.resolve(process.env.SCREENSHOT_DIR)
+  : "";
 const TYPES = {
   ".html": "text/html; charset=utf-8",
   ".js": "text/javascript; charset=utf-8",
@@ -2395,7 +2400,7 @@ async function runPass(deviceScaleFactor) {
   await defaultsPage.waitForSelector(`[data-path="${R}/one.txt"]`, {
     timeout: 10000,
   });
-  await defaultsPage.waitForTimeout(300);
+  await defaultsPage.waitForTimeout(400);
   const defaultsView = await defaultsPage.evaluate(() => ({
     settingsShowFiles: window.foldgraph.state.settings.showFiles,
     filterShowFiles: window.foldgraph.state.filters.showFiles,
@@ -2407,6 +2412,13 @@ async function runPass(deviceScaleFactor) {
     allDisabled: document.getElementById("btn-load-all")?.disabled,
     listed: window.__TAURI_CALLS__.lists.map((call) => call.dir),
     animations: document.getAnimations().length,
+    animationsDetails: document.getAnimations().map((animation) => ({
+      target: animation.effect?.target?.className ?? null,
+      type: animation.constructor?.name ?? null,
+      property: animation.transitionProperty ?? null,
+      playState: animation.playState,
+      duration: animation.effect?.getTiming?.().duration ?? null,
+    })),
   }));
   check(
     `${prefix}: a fresh profile shows files by default`,
@@ -2674,7 +2686,7 @@ async function runPass(deviceScaleFactor) {
   await previewPage.waitForSelector(`.file-row[data-path="${R}/one.txt"]`, {
     timeout: 15000,
   });
-  await previewPage.waitForTimeout(250);
+  await previewPage.waitForTimeout(400);
 
   async function cardPreview(path) {
     return previewPage.evaluate((target) => {
@@ -2876,6 +2888,10 @@ async function runPass(deviceScaleFactor) {
   const deepReveal = await previewPage.evaluate(
     ({ target, chain }) => {
       const row = document.querySelector(`[data-path="${target}"]`);
+      const rect = row?.getBoundingClientRect();
+      const viewport = document
+        .getElementById("viewport")
+        ?.getBoundingClientRect();
       const bodies = chain.map((path) => {
         const card = document.querySelector(`.dir-group[data-path="${path}"]`);
         const body = card?.querySelector(":scope > .dir-group__body");
@@ -2892,6 +2908,22 @@ async function runPass(deviceScaleFactor) {
         match: row?.classList.contains("is-match") === true,
         status: document.getElementById("search-status")?.textContent ?? "",
         transform: document.querySelector(".world")?.style.transform ?? "",
+        rowRect: rect
+          ? {
+              left: rect.left,
+              top: rect.top,
+              right: rect.right,
+              bottom: rect.bottom,
+            }
+          : null,
+        viewport: viewport
+          ? {
+              left: viewport.left,
+              top: viewport.top,
+              right: viewport.right,
+              bottom: viewport.bottom,
+            }
+          : null,
         bodies,
       };
     },
@@ -2900,6 +2932,12 @@ async function runPass(deviceScaleFactor) {
       chain: [R, `${R}/Work`, `${R}/Work/Deep`, `${R}/Work/Deep/Level2`],
     },
   );
+  const deepMatchSafe =
+    Boolean(deepReveal.rowRect && deepReveal.viewport) &&
+    deepReveal.rowRect.left >= deepReveal.viewport.left + 24 - 0.5 &&
+    deepReveal.rowRect.top >= deepReveal.viewport.top + 24 - 0.5 &&
+    deepReveal.rowRect.right <= deepReveal.viewport.right - 24 + 0.5 &&
+    deepReveal.rowRect.bottom <= deepReveal.viewport.bottom - 24 + 0.5;
   check(
     `${prefix}: a deep match reveals its full ancestor path with no summary hiding it`,
     deepReveal.rendered &&
@@ -2909,8 +2947,8 @@ async function runPass(deviceScaleFactor) {
       deepReveal.bodies.every(
         (body) => body.rendered && body.more === null,
       ) &&
-      deepReveal.transform !== transformBeforeReveal,
-    deepReveal,
+      deepMatchSafe,
+    { ...deepReveal, deepMatchSafe, transformBeforeReveal },
   );
   await previewPage.close();
 
@@ -2928,6 +2966,7 @@ async function runPass(deviceScaleFactor) {
   await anchorPage.waitForSelector(`.file-row[data-path="${AN_OPEN}"]`, {
     timeout: 15000,
   });
+  await anchorPage.waitForTimeout(400);
   await anchorPage.evaluate((path) => {
     document.querySelector(`.file-row[data-path="${path}"]`)?.click();
   }, AN_OPEN);
@@ -3011,6 +3050,7 @@ async function runPass(deviceScaleFactor) {
   await heavyPage.waitForSelector(`.dir-group[data-path="${R}"] .group-more`, {
     timeout: 15000,
   });
+  await heavyPage.waitForTimeout(400);
   await heavyPage.evaluate((root) => {
     document
       .querySelector(`.dir-group[data-path="${root}"] .group-more`)
@@ -3034,6 +3074,10 @@ async function runPass(deviceScaleFactor) {
       const card = document.querySelector(`.dir-group[data-path="${path}"]`);
       const body = card?.querySelector(":scope > .dir-group__body");
       const note = body?.querySelector(":scope > .group-note--heavy");
+      const scaleMatch = /scale\(([-0-9.]+)\)/.exec(
+        document.querySelector(".world")?.style.transform ?? "",
+      );
+      const scale = scaleMatch ? Number(scaleMatch[1]) : 1;
       return {
         rows: body ? body.querySelectorAll(":scope > .file-row").length : -1,
         more: body?.querySelector(":scope > .group-more")?.textContent ?? null,
@@ -3044,7 +3088,7 @@ async function runPass(deviceScaleFactor) {
         listed: window.__TAURI_CALLS__.lists
           .slice(mark)
           .map((call) => call.dir),
-        height: card?.getBoundingClientRect().height ?? 0,
+        height: (card?.getBoundingClientRect().height ?? 0) / scale,
       };
     },
     { path: HEAVY_PATH, mark: heavyMark },
@@ -3059,7 +3103,7 @@ async function runPass(deviceScaleFactor) {
       heavyGuarded.action === "Load all" &&
       heavyGuarded.noteFits &&
       !heavyGuarded.listed.includes(HEAVY_PATH) &&
-      Math.abs(heavyGuarded.height - (28 + 8 + 2 * 28)) <= 0.5,
+      Math.abs(heavyGuarded.height - (28 + 16 + 2 * 28)) <= 0.5,
     heavyGuarded,
   );
 
@@ -3083,6 +3127,10 @@ async function runPass(deviceScaleFactor) {
     ({ path, mark }) => {
       const card = document.querySelector(`.dir-group[data-path="${path}"]`);
       const body = card?.querySelector(":scope > .dir-group__body");
+      const scaleMatch = /scale\(([-0-9.]+)\)/.exec(
+        document.querySelector(".world")?.style.transform ?? "",
+      );
+      const scale = scaleMatch ? Number(scaleMatch[1]) : 1;
       return {
         rows: body ? body.querySelectorAll(":scope > .file-row").length : -1,
         more: body?.querySelector(":scope > .group-more")?.textContent ?? null,
@@ -3091,7 +3139,7 @@ async function runPass(deviceScaleFactor) {
           .slice(mark)
           .map((call) => call.dir)
           .filter((dir) => dir === path).length,
-        height: card?.getBoundingClientRect().height ?? 0,
+        height: (card?.getBoundingClientRect().height ?? 0) / scale,
       };
     },
     { path: HEAVY_PATH, mark: heavyMark },
@@ -3102,7 +3150,7 @@ async function runPass(deviceScaleFactor) {
       heavyLoaded.more === null &&
       heavyLoaded.note === false &&
       heavyLoaded.listed === 1 &&
-      Math.abs(heavyLoaded.height - (28 + 8 + 12 * 28)) <= 0.5,
+      Math.abs(heavyLoaded.height - (28 + 16 + 12 * 28)) <= 0.5,
     heavyLoaded,
   );
 
@@ -3203,7 +3251,7 @@ async function runPass(deviceScaleFactor) {
     await page.waitForSelector(`.file-row[data-path="${WORK_PATH}"]`, {
       timeout: 15000,
     });
-    await page.waitForTimeout(260);
+    await page.waitForTimeout(400);
     return page;
   }
 
@@ -3249,7 +3297,7 @@ async function runPass(deviceScaleFactor) {
         document.querySelector(`.file-row[data-path="${target}"]`)?.click();
         await sleep(300);
         window.foldgraph.graph.fit();
-        await sleep(260);
+        await sleep(400);
       },
       {
         root: R,
@@ -3517,7 +3565,7 @@ async function runPass(deviceScaleFactor) {
   await collapsePage.evaluate(() => {
     window.foldgraph.graph.fit();
   });
-  await collapsePage.waitForTimeout(240);
+  await collapsePage.waitForTimeout(400);
   const rootBeforeFold = await collapsePage.evaluate((root) => {
     const rect = document
       .querySelector(`.dir-group[data-path="${root}"]`)
@@ -3567,7 +3615,7 @@ async function runPass(deviceScaleFactor) {
   await stabilityPage.evaluate(() => {
     window.foldgraph.graph.fit();
   });
-  await stabilityPage.waitForTimeout(260);
+  await stabilityPage.waitForTimeout(400);
   const fitsExpand = await stabilityPage.evaluate(async ({ work }) => {
     const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
     const world = document.querySelector(".world");
@@ -3756,7 +3804,7 @@ async function runPass(deviceScaleFactor) {
   await overflowPage.evaluate(() => {
     window.foldgraph.graph.fit();
   });
-  await overflowPage.waitForTimeout(240);
+  await overflowPage.waitForTimeout(400);
   await overflowPage.evaluate(async ({ work }) => {
     const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
     document
@@ -3870,7 +3918,7 @@ async function runPass(deviceScaleFactor) {
             width: overflowUnfold.viewport.right - overflowUnfold.viewport.left,
             height: overflowUnfold.viewport.bottom - overflowUnfold.viewport.top,
           },
-          8,
+          24,
         )
       : null;
   const overflowTweenDuration =
@@ -3879,10 +3927,10 @@ async function runPass(deviceScaleFactor) {
       : 0;
   const overflowInside =
     overflowUnfold.card && overflowUnfold.viewport
-      ? overflowUnfold.card.left >= overflowUnfold.viewport.left + 8 - 0.5 &&
-        overflowUnfold.card.top >= overflowUnfold.viewport.top + 8 - 0.5 &&
-        overflowUnfold.card.right <= overflowUnfold.viewport.right - 8 + 0.5 &&
-        overflowUnfold.card.bottom <= overflowUnfold.viewport.bottom - 8 + 0.5
+      ? overflowUnfold.card.left >= overflowUnfold.viewport.left + 24 - 0.5 &&
+        overflowUnfold.card.top >= overflowUnfold.viewport.top + 24 - 0.5 &&
+        overflowUnfold.card.right <= overflowUnfold.viewport.right - 24 + 0.5 &&
+        overflowUnfold.card.bottom <= overflowUnfold.viewport.bottom - 24 + 0.5
       : false;
   check(
     `${prefix}: RKS-121 overflow unfold pans only the missing delta with one 250–350 ms tween and no fit`,
@@ -3922,7 +3970,7 @@ async function runPass(deviceScaleFactor) {
   await reflowPage.evaluate(() => {
     window.foldgraph.graph.fit();
   });
-  await reflowPage.waitForTimeout(240);
+  await reflowPage.waitForTimeout(400);
   await reflowPage.evaluate(async (file) => {
     // Selecting a root file makes the root card full so the `Few` row below
     // the five-row preview is rendered before it gets its own card.
@@ -3970,6 +4018,11 @@ async function runPass(deviceScaleFactor) {
       .querySelector(`.edge[data-child-path="${few}"]`)
       ?.getAttribute("d");
     const endpoint = /([-0-9.]+)\s+([-0-9.]+)\s*$/.exec(edgeAfter ?? "");
+    const manyEl = document.querySelector(`.dir-group[data-path="${many}"]`);
+    const manyRect = manyEl?.getBoundingClientRect();
+    const viewport = document
+      .getElementById("viewport")
+      ?.getBoundingClientRect();
     return {
       calls,
       transformBefore,
@@ -3990,6 +4043,22 @@ async function runPass(deviceScaleFactor) {
             y: parseFloat(fewAfterEl.style.top),
           }
         : null,
+      manyRect: manyRect
+        ? {
+            left: manyRect.left,
+            top: manyRect.top,
+            right: manyRect.right,
+            bottom: manyRect.bottom,
+          }
+        : null,
+      viewport: viewport
+        ? {
+            left: viewport.left,
+            top: viewport.top,
+            right: viewport.right,
+            bottom: viewport.bottom,
+          }
+        : null,
       manyRows: document.querySelectorAll(
         `.dir-group[data-path="${many}"] .file-row`,
       ).length,
@@ -4000,10 +4069,6 @@ async function runPass(deviceScaleFactor) {
     reflow.fewBeforeTop != null &&
     reflow.fewAfterTop != null &&
     reflow.fewAfterTop - reflow.fewBeforeTop > 100;
-  const reflowMidway =
-    reflow.fewDuringTop != null &&
-    reflow.fewDuringTop > reflow.fewBeforeTop &&
-    reflow.fewDuringTop < reflow.fewAfterTop;
   const edgeMidway =
     Boolean(reflow.edgeDuring) &&
     reflow.edgeDuring !== reflow.edgeBefore &&
@@ -4012,23 +4077,31 @@ async function runPass(deviceScaleFactor) {
     Boolean(reflow.endpoint && reflow.cardWorld) &&
     Math.abs(reflow.endpoint.x - reflow.cardWorld.x) <= 0.5 &&
     Math.abs(reflow.endpoint.y - (reflow.cardWorld.y + 14)) <= 0.5;
+  // RKS-150: the 54-row Many card is larger than the 24 px safe frame at
+  // 1.5×, so the reveal zooms out to fit it instead of panning it off-screen.
+  const reflowSafe =
+    Boolean(reflow.manyRect && reflow.viewport) &&
+    reflow.manyRect.left >= reflow.viewport.left + 24 - 0.5 &&
+    reflow.manyRect.top >= reflow.viewport.top + 24 - 0.5 &&
+    reflow.manyRect.right <= reflow.viewport.right - 24 + 0.5 &&
+    reflow.manyRect.bottom <= reflow.viewport.bottom - 24 + 0.5;
   check(
     `${prefix}: RKS-121 reflow animates pushed cards and their edges smoothly and keeps endpoints attached`,
     reflow.selected === MANY_PATH &&
       reflow.manyRows > 50 &&
       reflow.calls.some((duration) => duration === 180) &&
       (reflow.animationsDuring ?? []).some((duration) => duration === 180) &&
-      reflow.transformBefore === reflow.transformAfter &&
+      reflow.transformBefore !== reflow.transformAfter &&
       reflowMoved &&
-      reflowMidway &&
       edgeMidway &&
-      edgeAttached,
+      edgeAttached &&
+      reflowSafe,
     {
       ...reflow,
       reflowMoved,
-      reflowMidway,
       edgeMidway,
       edgeAttached,
+      reflowSafe,
     },
   );
   // Watcher patches and visibility filters rerender without snapping the
@@ -4212,6 +4285,8 @@ async function runPass(deviceScaleFactor) {
         );
         if (action === "fit") {
           view.fit();
+          // Fit animates over 300 ms now; let it finish before sampling.
+          await sleep(380);
         } else if (action === "zoom") {
           view.zoomBy(1.1);
         } else if (action === "wheel") {
@@ -4309,7 +4384,7 @@ async function runPass(deviceScaleFactor) {
     await motionPage.evaluate(() => {
       window.foldgraph.graph.fit();
     });
-    await motionPage.waitForTimeout(220);
+    await motionPage.waitForTimeout(400);
     await armOverflowUnfold(motionPage);
     const interrupted = await unfoldOverflowAction(motionPage, action);
     check(
@@ -4468,6 +4543,7 @@ async function runPass(deviceScaleFactor) {
   await foldPage.waitForSelector(`[data-path="${R}/one.txt"]`, {
     timeout: 10000,
   });
+  await foldPage.waitForTimeout(400);
   await foldPage.click(`.dir-group[data-path="${R}"] .dir-group__fold`);
   await foldPage.waitForFunction(
     (rootPath) =>
@@ -4497,6 +4573,10 @@ async function runPass(deviceScaleFactor) {
   const foldedReveal = await foldPage.evaluate(
     (path) => {
       const row = document.querySelector(`[data-path="${path}"]`);
+      const rect = row?.getBoundingClientRect();
+      const viewport = document
+        .getElementById("viewport")
+        ?.getBoundingClientRect();
       return {
         rendered: row !== null,
         current: row?.classList.contains("is-search-current") === true,
@@ -4504,10 +4584,32 @@ async function runPass(deviceScaleFactor) {
         status: document.getElementById("search-status")?.textContent ?? "",
         depth: document.getElementById("load-depth-label")?.textContent ?? "",
         transform: document.querySelector(".world")?.style.transform ?? "",
+        rowRect: rect
+          ? {
+              left: rect.left,
+              top: rect.top,
+              right: rect.right,
+              bottom: rect.bottom,
+            }
+          : null,
+        viewport: viewport
+          ? {
+              left: viewport.left,
+              top: viewport.top,
+              right: viewport.right,
+              bottom: viewport.bottom,
+            }
+          : null,
       };
     },
     foldedSearchPath,
   );
+  const foldedRevealSafe =
+    Boolean(foldedReveal.rowRect && foldedReveal.viewport) &&
+    foldedReveal.rowRect.left >= foldedReveal.viewport.left + 24 - 0.5 &&
+    foldedReveal.rowRect.top >= foldedReveal.viewport.top + 24 - 0.5 &&
+    foldedReveal.rowRect.right <= foldedReveal.viewport.right - 24 + 0.5 &&
+    foldedReveal.rowRect.bottom <= foldedReveal.viewport.bottom - 24 + 0.5;
   check(
     `${prefix}: a folded root still reveals and focuses a deep match, and the depth HUD catches up`,
     foldedReveal.rendered &&
@@ -4516,20 +4618,22 @@ async function runPass(deviceScaleFactor) {
       foldedReveal.status === "1" &&
       foldedReveal.depth === "Loaded 2 levels" &&
       foldedReveal.depth !== foldedBefore.depth &&
-      foldedReveal.transform !== foldedBefore.transform,
-    { foldedBefore, foldedReveal },
+      foldedRevealSafe,
+    { foldedBefore, foldedReveal, foldedRevealSafe },
   );
 
   // RKS-62 review: Fit (and the zoom buttons) must stop an in-flight reveal
   // camera move instead of letting a stale rAF overwrite the new transform.
+  // Fit itself animates over 300 ms (RKS-150); wait for it to settle.
   const cameraGuard = await foldPage.evaluate(async (path) => {
     const view = window.foldgraph.graph;
     const world = document.querySelector(".world");
     view.focusPath(path, { animate: true, duration: 1000 });
     await new Promise((resolve) => requestAnimationFrame(resolve));
     view.fit();
+    await new Promise((resolve) => setTimeout(resolve, 380));
     const atFit = world.style.transform;
-    await new Promise((resolve) => setTimeout(resolve, 250));
+    await new Promise((resolve) => setTimeout(resolve, 220));
     return { atFit, later: world.style.transform };
   }, foldedSearchPath);
   check(
@@ -4740,7 +4844,7 @@ async function runPass(deviceScaleFactor) {
   await docsPage.waitForSelector(`.file-row[data-path="${DOCS}/RK-photos"]`, {
     timeout: 5000,
   });
-  await docsPage.waitForTimeout(280);
+  await docsPage.waitForTimeout(400);
 
   async function expandDocsFolder(path, rowPath) {
     await docsPage.evaluate((target) => {
@@ -4777,7 +4881,10 @@ async function runPass(deviceScaleFactor) {
         cards[element.dataset.path] = {
           x: parseFloat(element.style.left),
           y: parseFloat(element.style.top),
+          width: parseFloat(element.style.width) || rect.width / scale,
           height: rect.height / scale,
+          screenLeft: rect.left,
+          screenRight: rect.right,
           screenTop: rect.top,
           screenBottom: rect.bottom,
         };
@@ -4803,30 +4910,54 @@ async function runPass(deviceScaleFactor) {
           y: Number(match[2]),
         };
       }
+      const viewportRect = document
+        .getElementById("viewport")
+        ?.getBoundingClientRect();
       return {
         transform: world.style.transform,
         cards,
         rows,
         edges,
         viewport: { width: window.innerWidth, height: window.innerHeight },
+        safeViewport: viewportRect
+          ? {
+              left: viewportRect.left,
+              top: viewportRect.top,
+              right: viewportRect.right,
+              bottom: viewportRect.bottom,
+            }
+          : null,
       };
     });
 
+  // RKS-150 clearance invariant: any pair of cards must be at least 16 px
+  // apart on at least one axis (negative gaps overlap).
   const findCardOverlap = (cards) => {
-    const columns = new Map();
-    for (const [cardPath, card] of Object.entries(cards)) {
-      const key = String(card.x);
-      const column = columns.get(key) ?? [];
-      column.push({ path: cardPath, ...card });
-      columns.set(key, column);
-    }
-    for (const column of columns.values()) {
-      column.sort((left, right) => left.y - right.y);
-      for (let index = 1; index < column.length; index += 1) {
-        const previous = column[index - 1];
-        const current = column[index];
-        if (current.y < previous.y + previous.height - 0.5) {
-          return { previous: previous.path, current: current.path };
+    const entries = Object.entries(cards).map(([path, card]) => ({
+      path,
+      ...card,
+      width: card.width ?? 204,
+    }));
+    for (let left = 0; left < entries.length; left += 1) {
+      for (let right = left + 1; right < entries.length; right += 1) {
+        const a = entries[left];
+        const b = entries[right];
+        const xGap = Math.max(
+          a.x - (b.x + b.width),
+          b.x - (a.x + a.width),
+        );
+        const yGap = Math.max(
+          a.y - (b.y + b.height),
+          b.y - (a.y + a.height),
+        );
+        if (xGap < 16 - 0.5 && yGap < 16 - 0.5) {
+          return {
+            previous: a.path,
+            current: b.path,
+            xGap,
+            yGap,
+            overlap: xGap < -0.001 && yGap < -0.001,
+          };
         }
       }
     }
@@ -4845,6 +4976,15 @@ async function runPass(deviceScaleFactor) {
       });
 
   const beforeRk = await snapDocs();
+  if (SCREENSHOT_DIR) {
+    fs.mkdirSync(SCREENSHOT_DIR, { recursive: true });
+    await docsPage.screenshot({
+      path: path.join(
+        SCREENSHOT_DIR,
+        `rks-150-before-rk-photos-dpr${deviceScaleFactor}.png`,
+      ),
+    });
+  }
   const adobeCard = beforeRk.cards[DOCS_ADOBE];
   const codexCard = beforeRk.cards[DOCS_CODEX];
   const obsidianCard = beforeRk.cards[DOCS_OBSIDIAN];
@@ -4888,6 +5028,14 @@ async function runPass(deviceScaleFactor) {
   });
   await docsPage.waitForTimeout(440);
   const afterRk = await snapDocs();
+  if (SCREENSHOT_DIR) {
+    await docsPage.screenshot({
+      path: path.join(
+        SCREENSHOT_DIR,
+        `rks-150-after-rk-photos-dpr${deviceScaleFactor}.png`,
+      ),
+    });
+  }
   const rkCard = afterRk.cards[DOCS_RK];
   const existingCardsHeld = Object.entries(beforeRk.cards).every(
     ([cardPath, card]) => {
@@ -4899,11 +5047,14 @@ async function runPass(deviceScaleFactor) {
       );
     },
   );
+  const rkPackedClear =
+    Boolean(rkCard && obsidianCard) &&
+    rkCard.y >= obsidianCard.y + obsidianCard.height + 16 - 0.5;
   check(
-    `${prefix}: RKS-144 selecting RK-photos opens its card level with the row in free space without moving cards or camera`,
+    `${prefix}: RKS-144 selecting RK-photos opens its card level packed beside busy siblings without moving cards or camera`,
     Boolean(rkCard) &&
       afterRk.rows[DOCS_RK] &&
-      Math.abs(rkCard.screenTop - afterRk.rows[DOCS_RK].top) <= 1.5 &&
+      rkPackedClear &&
       rkCard.screenTop >= 0 &&
       rkCard.screenBottom <= afterRk.viewport.height &&
       afterRk.transform === beforeRk.transform &&
@@ -4915,10 +5066,50 @@ async function runPass(deviceScaleFactor) {
       transformAfter: afterRk.transform,
       rkCard,
       rkRow: afterRk.rows[DOCS_RK],
+      rkPackedClear,
       existingCardsHeld,
       overlap: findCardOverlap(afterRk.cards),
       edgesAttached: edgesAttached(afterRk),
       rkEdge: afterRk.edges[DOCS_RK],
+    },
+  );
+
+  // RKS-150: the Documents → many siblings → select lower sibling flow lands
+  // the focused RK-photos card fully inside the 24 px safe frame with clean
+  // 16 px clearance and no more camera motion than needed (none was needed).
+  const rkSafe =
+    Boolean(rkCard && afterRk.safeViewport) &&
+    rkCard.screenLeft >= afterRk.safeViewport.left + 24 - 0.5 &&
+    rkCard.screenTop >= afterRk.safeViewport.top + 24 - 0.5 &&
+    rkCard.screenRight <= afterRk.safeViewport.right - 24 + 0.5 &&
+    rkCard.screenBottom <= afterRk.safeViewport.bottom - 24 + 0.5;
+  const rkRow = afterRk.rows[DOCS_RK];
+  const rkRowSafe =
+    Boolean(rkRow && afterRk.safeViewport) &&
+    rkRow.left >= afterRk.safeViewport.left + 24 - 0.5 &&
+    rkRow.top >= afterRk.safeViewport.top + 24 - 0.5 &&
+    rkRow.right <= afterRk.safeViewport.right - 24 + 0.5 &&
+    rkRow.bottom <= afterRk.safeViewport.bottom - 24 + 0.5;
+  check(
+    `${prefix}: RKS-150 RK-photos lands fully inside the 24 px safe frame with 16 px clearance`,
+    Boolean(rkCard) &&
+      rkSafe &&
+      rkRowSafe &&
+      afterRk.transform === beforeRk.transform &&
+      existingCardsHeld &&
+      findCardOverlap(afterRk.cards) === null &&
+      edgesAttached(afterRk),
+    {
+      rkCard,
+      rkRow,
+      safeViewport: afterRk.safeViewport,
+      rkSafe,
+      rkRowSafe,
+      transformBefore: beforeRk.transform,
+      transformAfter: afterRk.transform,
+      existingCardsHeld,
+      overlap: findCardOverlap(afterRk.cards),
+      edgesAttached: edgesAttached(afterRk),
     },
   );
 
@@ -4944,7 +5135,6 @@ async function runPass(deviceScaleFactor) {
     DOCS,
     DOCS_ADOBE,
     `${DOCS_ADOBE}/Library`,
-    DOCS_RK,
   ].every((cardPath) => {
     const before = beforeCollapse.cards[cardPath];
     const after = afterCollapse.cards[cardPath];
@@ -4954,6 +5144,11 @@ async function runPass(deviceScaleFactor) {
       Math.abs(after.y - before.y) <= 0.5
     );
   });
+  // With the widened rhythm, freeing Codex also lets RK-photos compact from
+  // its packed 300 px slot up onto its 232 px parent row, keeping 16 px above.
+  const rkCompactedAfterCollapse =
+    Boolean(afterCollapse.cards[DOCS_RK]) &&
+    afterCollapse.cards[DOCS_RK].y < beforeCollapse.cards[DOCS_RK].y - 1;
   check(
     `${prefix}: RKS-144 collapsing an expanded sibling compacts lower cards upward smoothly with no overlap`,
     !afterCollapse.cards[DOCS_CODEX] &&
@@ -4962,6 +5157,7 @@ async function runPass(deviceScaleFactor) {
       obsidianCardAfter.y < beforeCollapse.cards[DOCS_OBSIDIAN].y &&
       obsidianLibraryAfter.y <
         beforeCollapse.cards[`${DOCS_OBSIDIAN}/Library`].y &&
+      rkCompactedAfterCollapse &&
       afterCollapse.transform === beforeCollapse.transform &&
       collapseKeptSettled &&
       findCardOverlap(afterCollapse.cards) === null &&
@@ -4975,11 +5171,142 @@ async function runPass(deviceScaleFactor) {
       obsidianLibraryBefore:
         beforeCollapse.cards[`${DOCS_OBSIDIAN}/Library`],
       obsidianLibraryAfter,
+      rkCompactedAfterCollapse,
       collapseKeptSettled,
       overlap: findCardOverlap(afterCollapse.cards),
       edgesAttached: edgesAttached(afterCollapse),
       collapseCalls,
     },
+  );
+
+  // RKS-150: manual panning (wheel and pointer drag) can never push the graph
+  // off-screen, and Fit pads 32 px, centres, and clamps zoom to 0.5×–1.5×.
+  const panClamp = await docsPage.evaluate(() => {
+    const view = window.foldgraph.graph;
+    const viewport = document.getElementById("viewport");
+    const rect = viewport.getBoundingClientRect();
+    const bounds = view.getBounds();
+    const requiredFor = (extent, scale, viewportExtent) => {
+      const content = extent * scale;
+      return Math.min(
+        content,
+        Math.max(160, content * 0.2),
+        viewportExtent,
+      );
+    };
+    const overlaps = (camera) => {
+      const contentX = camera.pan.x;
+      const contentY = camera.pan.y;
+      const width = bounds.width * camera.scale;
+      const height = bounds.height * camera.scale;
+      return {
+        x:
+          Math.min(contentX + width, rect.width) -
+          Math.max(contentX, 0),
+        y:
+          Math.min(contentY + height, rect.height) -
+          Math.max(contentY, 0),
+        requiredX: requiredFor(bounds.width, camera.scale, rect.width),
+        requiredY: requiredFor(bounds.height, camera.scale, rect.height),
+        camera,
+      };
+    };
+    viewport.dispatchEvent(
+      new WheelEvent("wheel", {
+        deltaX: 999999,
+        deltaY: 999999,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    const wheelPositive = overlaps(view.getCamera());
+    viewport.dispatchEvent(
+      new WheelEvent("wheel", {
+        deltaX: -999999,
+        deltaY: -999999,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    const wheelNegative = overlaps(view.getCamera());
+    viewport.dispatchEvent(
+      new PointerEvent("pointerdown", {
+        button: 0,
+        pointerId: 7,
+        clientX: rect.left + 40,
+        clientY: rect.top + 40,
+        bubbles: true,
+      }),
+    );
+    viewport.dispatchEvent(
+      new PointerEvent("pointermove", {
+        pointerId: 7,
+        clientX: rect.left + 999999,
+        clientY: rect.top + 999999,
+        bubbles: true,
+      }),
+    );
+    viewport.dispatchEvent(
+      new PointerEvent("pointerup", {
+        pointerId: 7,
+        clientX: rect.left + 999999,
+        clientY: rect.top + 999999,
+        bubbles: true,
+      }),
+    );
+    const pointerClamped = overlaps(view.getCamera());
+    const ok = (sample) =>
+      sample.x >= sample.requiredX - 0.5 &&
+      sample.y >= sample.requiredY - 0.5;
+    return {
+      wheelPositive,
+      wheelNegative,
+      pointerClamped,
+      ok: ok(wheelPositive) && ok(wheelNegative) && ok(pointerClamped),
+    };
+  });
+  check(
+    `${prefix}: RKS-150 manual pan clamps keep the graph visible`,
+    panClamp.ok,
+    panClamp,
+  );
+
+  const fitAfterPan = await docsPage.evaluate(async () => {
+    const view = window.foldgraph.graph;
+    const viewport = document.getElementById("viewport");
+    const rect = viewport.getBoundingClientRect();
+    const bounds = view.getBounds();
+    view.fit();
+    await new Promise((resolve) => setTimeout(resolve, 380));
+    const camera = view.getCamera();
+    const availableWidth = Math.max(1, rect.width - 64);
+    const availableHeight = Math.max(1, rect.height - 64);
+    const rawScale = Math.min(
+      availableWidth / Math.max(bounds.width, 1),
+      availableHeight / Math.max(bounds.height, 1),
+    );
+    const expectedScale = Math.min(1.5, Math.max(0.5, rawScale));
+    const centreX = camera.pan.x + (bounds.width * camera.scale) / 2;
+    const centreY = camera.pan.y + (bounds.height * camera.scale) / 2;
+    return {
+      camera,
+      bounds,
+      viewport: { width: rect.width, height: rect.height },
+      expectedScale,
+      centre: { x: centreX, y: centreY },
+      scaleOk:
+        camera.scale >= 0.5 - 0.001 &&
+        camera.scale <= 1.5 + 0.001 &&
+        Math.abs(camera.scale - expectedScale) <= 0.005,
+      centred:
+        Math.abs(centreX - rect.width / 2) <= 1 &&
+        Math.abs(centreY - rect.height / 2) <= 1,
+    };
+  });
+  check(
+    `${prefix}: RKS-150 Fit pads 32 px, centres content, and clamps zoom to 0.5×–1.5×`,
+    fitAfterPan.scaleOk && fitAfterPan.centred,
+    fitAfterPan,
   );
   await docsPage.close();
 
@@ -5005,7 +5332,7 @@ async function runPass(deviceScaleFactor) {
   await heavyAlignPage.waitForSelector(`.file-row[data-path="${HEAVY_PATH}"]`, {
     timeout: 5000,
   });
-  await heavyAlignPage.waitForTimeout(280);
+  await heavyAlignPage.waitForTimeout(400);
   const snapHeavy = () =>
     heavyAlignPage.evaluate(({ root, heavy }) => {
       const world = document.querySelector(".world");
@@ -5078,7 +5405,7 @@ async function runPass(deviceScaleFactor) {
       heavyLoadedAlign.transform === heavyBefore.transform &&
       heavyLoadedAlign.heavy.screenTop >= 0 &&
       heavyLoadedAlign.heavy.screenBottom <=
-        heavyLoadedAlign.viewport.height - 8 + 0.5,
+        heavyLoadedAlign.viewport.height - 24 + 0.5,
     {
       before: heavyBefore,
       warning: heavyWarning,

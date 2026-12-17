@@ -13,16 +13,31 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  COLUMN_GAP,
+  COLUMN_PITCH,
   COLUMN_WIDTH,
+  FIT_MAX_ZOOM,
+  FIT_MIN_ZOOM,
+  FIT_PADDING,
   GROUP_PADDING,
   HEADER_HEIGHT,
+  MIN_CARD_CLEARANCE,
+  PAN_MIN_VISIBLE,
+  PAN_MIN_VISIBLE_RATIO,
   ROW_HEIGHT,
+  ROW_INSET,
+  SAFE_FRAME,
+  SIBLING_GAP,
   cameraPanForItem,
+  clampPan,
   computeLayout,
   itemHeaderVisible,
+  layoutViolations,
   minimalPanDelta,
   minimalPanDeltaForWorldRect,
   noteFor,
+  planFitCamera,
+  planSafeFrameCamera,
   reconcileLayout,
   showsMore,
   viewportRectForItem,
@@ -448,11 +463,261 @@ test("minimal pan delta converts world boxes through the camera scale", () => {
   assert.deepEqual(expected, { x: -166, y: 0 });
 });
 
+/* ------------------------------------------- RKS-150 spacing + camera contract */
+
+test("RKS-150 layout tokens keep an 8-point rhythm and fit four columns at 1440", () => {
+  assert.equal(COLUMN_WIDTH, 204);
+  assert.equal(COLUMN_GAP, 64);
+  assert.equal(COLUMN_PITCH, COLUMN_WIDTH + COLUMN_GAP);
+  assert.equal(MIN_CARD_CLEARANCE, 16);
+  assert.equal(SIBLING_GAP, 16);
+  assert.equal(GROUP_PADDING, 8);
+  assert.equal(ROW_INSET, 8);
+  assert.equal(HEADER_HEIGHT, 28);
+  assert.equal(ROW_HEIGHT, 28);
+  assert.equal(SAFE_FRAME, 24);
+  assert.equal(FIT_PADDING, 32);
+  assert.equal(FIT_MIN_ZOOM, 0.5);
+  assert.equal(FIT_MAX_ZOOM, 1.5);
+  assert.equal(PAN_MIN_VISIBLE, 160);
+  assert.equal(PAN_MIN_VISIBLE_RATIO, 0.2);
+  assert.ok(COLUMN_GAP >= 56 && COLUMN_GAP <= 64);
+
+  const fourColumns = 3 * COLUMN_PITCH + COLUMN_WIDTH;
+  const fit = planFitCamera(
+    { x: 0, y: 0, width: fourColumns, height: 600 },
+    { width: 1440, height: 900 },
+  );
+  assert.ok(fit.scale >= 1, "four columns fit at >= 1× inside 1440 px");
+  assert.ok(fourColumns * fit.scale + FIT_PADDING * 2 <= 1440.001);
+});
+
+test("RKS-150 every layout pair keeps at least 16 px clearance across shapes", () => {
+  const trees = [];
+  trees.push(fixtureTree());
+  const collapsed = fixtureTree();
+  for (const child of collapsed.children) child.folded = true;
+  trees.push(collapsed);
+  const withNotes = fixtureTree();
+  withNotes.children[0].heavyGuard = true;
+  withNotes.children[0].total = 900;
+  trees.push(withNotes);
+  for (const tree of trees) {
+    const layout = computeLayout(tree);
+    assert.deepEqual(layoutViolations(layout), []);
+  }
+  const editing = computeLayout(fixtureTree(), { kind: "new", dir: "/A" });
+  assert.deepEqual(layoutViolations(editing), []);
+});
+
+test("RKS-150 layoutViolations flags overlaps and sub-16 px clearance", () => {
+  const card = (path, y) => ({
+    path,
+    x: 0,
+    y,
+    width: COLUMN_WIDTH,
+    height: 100,
+  });
+  assert.deepEqual(
+    layoutViolations({ groups: [card("/a", 0), card("/b", 116)] }),
+    [],
+  );
+  const close = layoutViolations({ groups: [card("/a", 0), card("/b", 115)] });
+  assert.equal(close.length, 1);
+  assert.equal(close[0].a, "/a");
+  assert.equal(close[0].b, "/b");
+  assert.equal(close[0].yGap, 15);
+  assert.equal(close[0].overlap, false);
+
+  const overlap = layoutViolations({ groups: [card("/a", 0), card("/b", 80)] });
+  assert.equal(overlap.length, 1);
+  assert.equal(overlap[0].yGap, -20);
+  assert.equal(overlap[0].overlap, true);
+
+  // A second column 64 px away is clear regardless of vertical alignment.
+  const twoColumns = layoutViolations({
+    groups: [
+      card("/a", 0),
+      { path: "/b", x: COLUMN_PITCH, y: 0, width: COLUMN_WIDTH, height: 100 },
+    ],
+  });
+  assert.deepEqual(twoColumns, []);
+});
+
+test("RKS-150 RKS-144 packed new cards keep full 16 px vertical clearance", () => {
+  const rootRows = (expanded) => [
+    row("/A", "folder", expanded.includes("/A")),
+    row("/B", "folder", expanded.includes("/B")),
+    row("/C", "folder", expanded.includes("/C")),
+  ];
+  const initial = reconcileLayout(
+    null,
+    computeLayout(group("/root", 0, rootRows([]), [])),
+    {},
+  );
+  const packedTree = group("/root", 0, rootRows(["/A", "/B", "/C"]), [
+    singleRowCard("/A"),
+    singleRowCard("/B"),
+    singleRowCard("/C"),
+  ]);
+  const packed = reconcileLayout(initial, computeLayout(packedTree), {
+    anchorPath: "/root",
+  });
+  assert.deepEqual(layoutViolations(packed), []);
+  const cards = groupsByPath(packed);
+  const ordered = ["/A", "/B", "/C"].map((path) => cards.get(path));
+  for (let index = 1; index < ordered.length; index += 1) {
+    assert.ok(
+      ordered[index].y >=
+        ordered[index - 1].y +
+          ordered[index - 1].height +
+          MIN_CARD_CLEARANCE -
+          0.001,
+    );
+  }
+});
+
+test("RKS-150 safe frame returns no move when the target already fits", () => {
+  const box = { x: 580, y: 240, width: COLUMN_WIDTH, height: 120 };
+  const pan = { x: 100, y: 80 };
+  const viewport = { width: 1200, height: 800 };
+  const plan = planSafeFrameCamera(box, pan, 1, viewport);
+  assert.equal(plan.moved, false);
+  assert.deepEqual(plan.pan, pan);
+  assert.equal(plan.scale, 1);
+  assert.deepEqual(plan.delta, { x: 0, y: 0 });
+
+  // Exactly inside the 24 px safe frame is also a no-op.
+  const edge = planSafeFrameCamera(
+    { x: SAFE_FRAME, y: SAFE_FRAME, width: 200, height: 100 },
+    { x: 0, y: 0 },
+    1,
+    viewport,
+  );
+  assert.equal(edge.moved, false);
+});
+
+test("RKS-150 safe frame pans only the exact missing edge delta", () => {
+  const viewport = { width: 1200, height: 800 };
+  // Viewport rect starts at (1100, 20): overflows right by 128, top by 4.
+  const box = { x: 1100, y: 20, width: 204, height: 100 };
+  const plan = planSafeFrameCamera(box, { x: 0, y: 0 }, 1, viewport);
+  assert.equal(plan.moved, true);
+  assert.equal(plan.scale, 1);
+  assert.equal(plan.delta.x, -128);
+  assert.equal(plan.delta.y, 4);
+  assert.deepEqual(plan.pan, { x: -128, y: 4 });
+  // After the move every edge sits inside the 24 px frame.
+  assert.ok(-128 + 1100 >= SAFE_FRAME);
+  assert.ok(-128 + 1100 + 204 <= viewport.width - SAFE_FRAME);
+  assert.ok(4 + 20 >= SAFE_FRAME);
+});
+
+test("RKS-150 oversized target zooms out to fit and centres only overflow axes", () => {
+  const viewport = { width: 1200, height: 800 };
+  const tall = { x: 0, y: 0, width: COLUMN_WIDTH, height: 1000 };
+  const plan = planSafeFrameCamera(tall, { x: 0, y: 0 }, 2, viewport);
+  assert.equal(plan.moved, true);
+  assert.ok(plan.scale < 2 && plan.scale >= 0.5);
+  close(plan.scale, (viewport.height - SAFE_FRAME * 2) / 1000, "fit-out scale");
+  const scaled = worldBoxToViewport(tall, plan.pan, plan.scale);
+  assert.ok(scaled.x >= SAFE_FRAME - 0.001);
+  assert.ok(scaled.y >= SAFE_FRAME - 0.001);
+  assert.ok(scaled.x + scaled.width <= viewport.width - SAFE_FRAME + 0.001);
+  assert.ok(scaled.y + scaled.height <= viewport.height - SAFE_FRAME + 0.001);
+
+  // Even at the 0.5× floor a huge target still overflows; that axis centres.
+  const huge = { x: 0, y: 0, width: 204, height: 5000 };
+  const floored = planSafeFrameCamera(huge, { x: 0, y: 0 }, 1, viewport);
+  assert.equal(floored.scale, 0.5);
+  const centred = worldBoxToViewport(huge, floored.pan, floored.scale);
+  close(centred.y + centred.height / 2, viewport.height / 2, "centred y");
+});
+
+test("RKS-150 clampPan keeps the graph visible at any content size", () => {
+  const viewport = { width: 1200, height: 800 };
+  const bounds = { x: 0, y: 0, width: 2000, height: 1200 };
+  // Required visible on x: max(160, 20% of 2000) = 400; y: 240.
+  const farLeft = clampPan({ x: -5000, y: -5000 }, 1, bounds, viewport);
+  assert.equal(farLeft.x, 400 - 2000);
+  assert.equal(farLeft.y, 240 - 1200);
+  const farRight = clampPan({ x: 5000, y: 5000 }, 1, bounds, viewport);
+  assert.equal(farRight.x, 1200 - 400);
+  assert.equal(farRight.y, 800 - 240);
+
+  // Small content stays fully inside the viewport (required = content size).
+  const small = clampPan(
+    { x: -500, y: 5000 },
+    1,
+    { x: 0, y: 0, width: 100, height: 80 },
+    viewport,
+  );
+  assert.deepEqual(small, { x: 0, y: 720 });
+
+  // A mid-range pan is untouched.
+  const middle = { x: 10, y: 20 };
+  assert.deepEqual(clampPan(middle, 1, bounds, viewport), middle);
+
+  // Scaled content uses screen-space extents: 1000 px becomes 500 px, whose
+  // floor is max(160, 20% of 500) = 160 px, so -340 keeps exactly 160 px on screen.
+  const scaled = clampPan(
+    { x: -9999, y: 0 },
+    0.5,
+    { x: 0, y: 0, width: 1000, height: 1000 },
+    viewport,
+  );
+  assert.equal(scaled.x, 160 - 500);
+});
+
+test("RKS-150 fit pads 32 px, centres content, and clamps 0.5×–1.5×", () => {
+  const viewport = { width: 1440, height: 900 };
+  const normal = planFitCamera(
+    { x: 0, y: 0, width: 1000, height: 500 },
+    viewport,
+  );
+  close(normal.scale, 1.376, "fit scale");
+  close(normal.pan.x, 32, "left padding");
+  close(
+    normal.pan.y,
+    (viewport.height - 500 * normal.scale) / 2,
+    "centred vertically",
+  );
+  const box = worldBoxToViewport(
+    { x: 0, y: 0, width: 1000, height: 500 },
+    normal.pan,
+    normal.scale,
+  );
+  assert.ok(box.x >= FIT_PADDING - 0.001);
+  assert.ok(box.y >= FIT_PADDING - 0.001);
+
+  const huge = planFitCamera(
+    { x: 0, y: 0, width: 6000, height: 4000 },
+    { width: 1200, height: 800 },
+  );
+  assert.equal(huge.scale, 0.5);
+  close(
+    huge.pan.x + 3000 * huge.scale,
+    600,
+    "huge content centred horizontally",
+  );
+  close(huge.pan.y + 2000 * huge.scale, 400, "huge content centred vertically");
+
+  const tiny = planFitCamera({ x: 0, y: 0, width: 100, height: 50 }, viewport);
+  assert.equal(tiny.scale, 1.5);
+  close(tiny.pan.x + 75, 720, "tiny content centred horizontally");
+  close(tiny.pan.y + 37.5, 450, "tiny content centred vertically");
+});
+
 function assertLayoutConsistent(layout) {
   const groups = new Map(layout.groups.map((entry) => [entry.path, entry]));
   for (const group of layout.groups) {
     assert.ok(group.y >= 0, `${group.path} must stay at or below y=0`);
   }
+  assert.deepEqual(
+    layoutViolations(layout),
+    [],
+    "every card pair keeps at least 16 px clearance",
+  );
   const columns = new Map();
   for (const group of layout.groups) {
     const column = columns.get(group.x) ?? [];
@@ -465,8 +730,9 @@ function assertLayoutConsistent(layout) {
       const previous = column[index - 1];
       const current = column[index];
       assert.ok(
-        current.y >= previous.y + previous.height - 0.001,
-        `${previous.path} and ${current.path} overlap after reconciliation`,
+        current.y >=
+          previous.y + previous.height + MIN_CARD_CLEARANCE - 0.001,
+        `${previous.path} and ${current.path} are closer than 16 px in a column`,
       );
     }
   }
@@ -523,8 +789,8 @@ test("reconcileLayout anchors the card and pushes overlapping cards down only", 
   assert.equal(groups.get("/root").height, groupsByPath(next).get("/root").height);
   const aBottom = groups.get("/A").y + groups.get("/A").height;
   assert.ok(
-    groups.get("/B").y >= aBottom - 0.001,
-    "/B must be pushed down to clear the grown /A",
+    groups.get("/B").y >= aBottom + MIN_CARD_CLEARANCE - 0.001,
+    "/B must be pushed down to clear the grown /A by 16 px",
   );
   assert.notEqual(
     groups.get("/B").y,
@@ -571,7 +837,10 @@ test("reconcileLayout pins the anchor when a new child card appears", () => {
   // New child cards align with their parent rows in the reconciled root card.
   const rowA = 64 + HEADER_HEIGHT + GROUP_PADDING;
   assert.equal(groups.get("/A").y, rowA);
-  assert.equal(groups.get("/B").y, rowA + groups.get("/A").height);
+  assert.equal(
+    groups.get("/B").y,
+    rowA + groups.get("/A").height + MIN_CARD_CLEARANCE,
+  );
   assertLayoutConsistent(reconciled);
 });
 
@@ -681,8 +950,9 @@ test("reconcileLayout packs a blocked new card below and compacts it when the bl
   const alignedC =
     midGroups.get("/root").y + HEADER_HEIGHT + GROUP_PADDING + 2 * ROW_HEIGHT;
   assert.ok(
-    midGroups.get("/C").y >= bY + midGroups.get("/B").height - 0.001,
-    "blocked C lands below the occupied aligned interval",
+    midGroups.get("/C").y >=
+      bY + midGroups.get("/B").height + MIN_CARD_CLEARANCE - 0.001,
+    "blocked C lands below the occupied aligned interval with 16 px clearance",
   );
   assert.notEqual(midGroups.get("/C").y, alignedC);
   assertLayoutConsistent(mid);
@@ -703,8 +973,9 @@ test("reconcileLayout packs a blocked new card below and compacts it when the bl
     "C compacts upward into the freed B interval",
   );
   assert.ok(
-    compactedGroups.get("/C").y >= aY + compactedGroups.get("/A").height - 0.001,
-    "C stops at the occupied card above",
+    compactedGroups.get("/C").y >=
+      aY + compactedGroups.get("/A").height + MIN_CARD_CLEARANCE - 0.001,
+    "C stops 16 px below the occupied card above",
   );
   assertLayoutConsistent(compacted);
 
@@ -746,8 +1017,8 @@ test("reconcileLayout packs multiple new cards and a newly placed descendant det
   assert.equal(groups.get("/A").y, HEADER_HEIGHT + GROUP_PADDING);
   assert.equal(
     groups.get("/B").y,
-    groups.get("/A").y + groups.get("/A").height,
-    "B packs below A's occupied interval",
+    groups.get("/A").y + groups.get("/A").height + MIN_CARD_CLEARANCE,
+    "B packs below A's occupied interval with full clearance",
   );
   assert.equal(
     groups.get("/A/A1").y,

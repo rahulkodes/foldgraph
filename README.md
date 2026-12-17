@@ -27,10 +27,10 @@ The packaged macOS build opening a synthetic fixture (no personal paths or real 
 **M1 read-only graph — delivered (T3).** `cargo tauri dev` opens a real folder and renders the v2
 branch-group graph:
 
-- Deterministic post-order layout over the visible tree (204 px columns, 28 px rows, 290 px
-  column pitch, 12 px sibling gap, 4 px group padding). Every parent card is centred on the span
-  of its direct children's cards and stays centred through expansion, collapse, fold, drag, and
-  filter changes.
+- Deterministic post-order layout over the visible tree (204 px cards, 28 px header and rows,
+  64 px column gap / 268 px pitch, 16 px sibling gap, 8 px card inner padding, and a 16 px minimum
+  clearance between any two cards). Every parent card is centred on the span of its direct
+  children's cards and stays centred through expansion, collapse, fold, drag, and filter changes.
 - Files are visible by default. Opening a root lists only its immediate children (depth 1),
   fits the viewport to the first 4 levels (focus depth configurable), and shows a load HUD with
   `Loaded 1 level`, `Load 10 more` (batch size configurable), and `Load all` under a 20-level /
@@ -54,8 +54,15 @@ branch-group graph:
 - Whole-tree name search through the Rust `search_tree` command: case-insensitive substring,
   `show_files`/`show_hidden` honoured, 500 matches and 20 levels maximum. A match in an unopened
   branch loads and unfolds its ancestor chain, every visible match gets an accent ring, the first
-  is centred with a 350 ms camera move, and Enter/Shift+Enter cycle matches while Esc clears the
-  query, rings, and count.
+  is brought fully inside the 24 px safe frame by the minimum pan over a 350 ms camera move, and
+  Enter/Shift+Enter cycle matches while Esc clears the query, rings, and count.
+- Camera contract: every programmatic reveal (selection, expand/collapse, search, keyboard
+  navigation) keeps the full target card/row inside a 24 px screen-space safe frame with no more
+  pan than the missing delta; a target larger than the safe area zooms out just enough, never
+  below 0.5×. Fit (`Cmd/Ctrl+0` / Fit) pads content by 32 px, centres it, and clamps zoom to
+  0.5×–1.5×; manual panning keeps at least `min(content, max(160 px, 20%))` of the graph visible;
+  zoom stays 0.25×–2×. Every programmatic move tweens 250–350 ms ease-in-out unless reduced
+  motion or Animations off applies it instantly.
 - Inspector with name, kind, path, size, modified date, permissions, symlink target, Reveal,
   Open, and Copy Path. Folder size is intentionally a placeholder until T4/T6.
 - Welcome state with Open Folder and recents; empty, all-filtered, permission-denied, and
@@ -445,11 +452,13 @@ is no Windows or Linux host for this machine.
 Use a temporary folder with nested folders, a few files, `.hidden/`, `Sample.app`,
 `Link -> .`, `loop -> .`, an unreadable folder, and a 1,000-file tree.
 
-1. `cd src-tauri && cargo tauri dev`, Open Folder, and confirm the grouped columns (204/290/28).
+1. `cd src-tauri && cargo tauri dev`, Open Folder, and confirm the grouped columns
+   (204/268/28 with ≥16 px clearance between cards).
 2. Fold/unfold a group, expand a collapsed folder, pan, zoom to both limits, press `Cmd+0`.
 3. Zoom below 50% and confirm badges/counts/chevrons disappear.
-4. Search a name that exists in an unopened branch: the full path opens, the match is ringed
-   and centred, and the count is correct; Enter cycles, Esc clears the query and highlights.
+4. Search a name that exists in an unopened branch: the full path opens, the match is ringed and
+   brought inside the 24 px safe frame by the minimum pan, and the count is correct; Enter cycles,
+   Esc clears the query and highlights.
 5. Toggle files and hidden; select a file and check permissions, size, modified, and Copy Path.
 6. Reveal and Open a file; with a locked folder, confirm the lock badge and permission note.
 7. Cycle light → dark → system and restart; quit and reopen to confirm the last root returns.
@@ -607,9 +616,10 @@ depth 2, and a uniquely named file six levels deep in an unopened branch.
    it; the chevron and Left/Right still work; a drag past the 4 px threshold starts a move and
    does not toggle.
 3. Fold the root group, then search the six-level name: the root unfolds, the full ancestor path
-   opens, the match is ringed and centred over ~350 ms, the load HUD catches up with the revealed
-   depth, and the count is correct. Enter and Shift+Enter cycle matches and move the camera;
-   Cmd/Ctrl+Enter still opens the selected item; Esc clears the query, rings, count, and input.
+   opens, the match is ringed and brought inside the 24 px safe frame by the minimum pan over
+   ~350 ms (no recentring), the load HUD catches up with the revealed depth, and the count is
+   correct. Enter and Shift+Enter cycle matches and move the camera; Cmd/Ctrl+Enter still opens
+   the selected item; Esc clears the query, rings, count, and input.
 4. Search a term with 600 matches: the status reads `500+`, the title explains the cap, and a
    `chmod 000` directory does not fail the query.
 5. Expand and collapse a folder: siblings reflow over 160–200 ms and new groups fade in. Turn
@@ -628,9 +638,10 @@ with exactly five items, and a uniquely named file three levels deep in an unope
    smoothly over ~180 ms. Click another card: the first returns to five rows plus the pill.
 3. Open a child folder inside the 54-item card, then select another card: the first card stays
    expanded with the open child visible. Close that child: the first card returns to its preview.
-4. Search the deep file: the root and every ancestor on its path open, the camera centres the
-   match, and no ancestor card shows a `+N more` row that could hide the match. Enter/Shift+Enter
-   cycle matches and Esc clears.
+4. Search the deep file: the root and every ancestor on its path open, the camera minimally pans
+   to put the match inside the 24 px safe frame (or zooms out only if the target is larger than
+   it), and no ancestor card shows a `+N more` row that could hide the match.
+   Enter/Shift+Enter cycle matches and Esc clears.
 5. Drag a file over the `+N more` pill: the card highlights and the drop targets the card, not a
    hidden row. Cmd/Shift multi-select across the five-row boundary still selects every row, and
    rename, New Folder, Trash, undo/redo, keyboard navigation, and `Load 10 more` / `Load all` still
@@ -677,28 +688,33 @@ folders near the viewport edges that unfolding a card can extend past the right/
    path: the deep selection becomes the collapsed folder, the outside row stays selected (and
    primary if it was), and the inspector follows the primary; the camera still does not move.
 5. Fold a card, then pan so that unfolding it would extend past the right/bottom viewport edge
-   (8 px margin). Unfold: the viewport pans only by the missing delta over one eased 250–350 ms
-   tween, the card ends fully inside the viewport, and no recentre or Fit runs. Sibling/descendant
-   cards stay put unless the growth forces them down, and any forced reflow animates smoothly.
+   (24 px safe frame). Unfold: the viewport pans only by the missing delta over one eased
+   250–350 ms tween, the card ends fully inside the safe frame, and no recentre or Fit runs.
+   Sibling/descendant cards stay put unless the growth forces them down, and any forced reflow
+   animates smoothly.
 6. Pan, zoom/wheel, or press Fit while that overflow tween is running: the new gesture cancels
-   the tween cleanly and its transform wins.
+   the tween cleanly and its transform wins. Pan far in every direction (pointer and wheel): at
+   least `min(content, max(160 px, 20%))` of the graph stays visible. Press Fit: content is
+   padded 32 px, centred, and zoom clamps to 0.5×–1.5× over a 300 ms move.
 7. Turn macOS Reduce Motion on (or Animations off in Settings) and repeat steps 1, 3, and 5: the
    final camera position and reconciled layout apply instantly, with no `animate()` calls and no
-   intermediate fit or jump. Search reveal still centres its match over ~350 ms.
+   intermediate fit or jump. Search reveal still tweens ~350 ms into the 24 px safe frame.
 8. Fold the root group: its own card stays exactly where it is and the camera transform is
-   unchanged. Fold/unfold a branch taller or wider than the viewport: the leading edge is aligned
-   without recentring or oscillating. Toggle filters or let a watcher patch refresh: cards keep
-   their reconciled positions instead of snapping back. Open a different root: the reconciled
-   layout resets for the fresh graph.
+   unchanged. Fold/unfold a branch taller or wider than the safe area: it zooms out just enough
+   to fit (down to 0.5×), centring only axes that still overflow, never oscillating. Toggle
+   filters or let a watcher patch refresh: cards keep their reconciled positions instead of
+   snapping back. Open a different root: the reconciled layout resets for the fresh graph.
 
 ### New-card placement QA (RKS-144)
 
 Open `Documents` with `Adobe`, `Codex`, and `Obsidian Vault` expanded, then select `RK-photos`. Its
 card opens in the first free vertical interval beside its parent row (level with the row when that
-space is free), existing cards stay put, edges re-route to the card header, and the camera does not
-pan when both fit. If the aligned space is occupied, the new card packs below the blocker and later
-compacts upward into the freed interval when that blocker is collapsed. Repeat for a chevron
-expand, an unfolded card, and **Load all** on a heavy folder.
+space is free), every pair of cards keeps ≥16 px clearance, existing cards stay put, edges re-route
+to the card header, and the camera moves only the minimum needed to put the full card inside the
+24 px safe frame (no pan when both fit). If the aligned space is occupied, the new card packs below
+the blocker with the same 16 px clearance and later compacts upward into the freed interval when
+that blocker is collapsed. Repeat for a chevron expand, an unfolded card, and **Load all** on a
+heavy folder.
 
 ### Packaged-app QA (T9)
 
@@ -790,16 +806,20 @@ inspector move from a deep descendant to the collapsed folder, outside selection
 every collapse gesture (chevron/row click, fold button, Left, Backspace) matches while the anchored
 card and camera stay still. Fully visible expand/unfold/select/collapse leaves cards, clicked rows,
 and the world transform unchanged with no Fit call; forced card reflow animates pushed cards and
-their edge paths/dots smoothly; overflow unfolds pan only by the missing 8 px-margin delta with one
-250–350 ms eased tween and end fully inside; pan/zoom/Fit during that tween cancels it cleanly;
-reduced motion or Animations off applies the final pan and layout instantly with no `animate()`
-calls; and folding the root keeps its own card and camera still.
+their edge paths/dots smoothly; overflow unfolds pan only by the missing delta into the 24 px
+safe frame with one 250–350 ms eased tween and end fully inside; pan/zoom/Fit during that tween
+cancels it cleanly; reduced motion or Animations off applies the final pan and layout instantly
+with no `animate()` calls; and folding the root keeps its own card and camera still.
 
-The RKS-144 checks cover new-card placement in partially occupied columns: chevron expansion aligns
-free cards with their parent rows and packs blocked ones below without overlap, selecting
-`RK-photos` opens its card level with its row with existing cards and camera still, edges stay
-attached, collapsing a sibling compacts cards upward smoothly with no overlap, and heavy-folder
-**Load all** keeps the grown card row-aligned without moving the owner card or camera.
+The RKS-144 and RKS-150 checks cover the spacing-and-camera contract: every pair of cards keeps
+≥16 px clearance (204 px cards, 64 px column gap / 268 px pitch, 8 px padding), chevron expansion
+aligns free cards with their parent rows and packs blocked ones below with the same clearance,
+selecting `RK-photos` under expanded `Documents` siblings lands its full card inside the 24 px
+safe frame with existing cards and camera still and edges attached, collapsing a sibling compacts
+cards upward smoothly, manual wheel/pointer panning keeps the graph visible (≥160 px or 20%),
+Fit pads 32 px, centres, and clamps zoom to 0.5×–1.5×, oversized reveals zoom out to fit down to
+0.5×, and heavy-folder **Load all** keeps the grown card row-aligned without moving the owner card
+or camera.
 
 ## Security baseline
 
