@@ -172,23 +172,28 @@ pub struct RootRegistry {
 }
 
 impl RootRegistry {
-    /// Load recents and re-attach the last root when it still exists.
-    pub fn load(app_data_dir: &Path) -> Self {
+    /// Load recents and, only when `reopen_last_root` is enabled, re-attach
+    /// the last root when it still exists. With the setting off the launch
+    /// path never canonicalizes or scans the last root: the renderer stays on
+    /// Welcome and `current()` returns `None`.
+    pub fn load(app_data_dir: &Path, reopen_last_root: bool) -> Self {
         let store = RecentsStore::load(app_data_dir.join(RECENTS_FILE));
         let mut registry = Self {
             roots: HashMap::new(),
             store,
         };
 
-        if let Some(last_root) = registry.store.last_root().map(str::to_owned) {
-            match fs::canonicalize(&last_root) {
-                Ok(canonical) if canonical.is_dir() => {
-                    let root_id = root_id_for_path(&canonical);
-                    registry.roots.insert(root_id, canonical);
-                }
-                _ => {
-                    registry.store.clear_last_if(&last_root);
-                    let _ = registry.store.save();
+        if reopen_last_root {
+            if let Some(last_root) = registry.store.last_root().map(str::to_owned) {
+                match fs::canonicalize(&last_root) {
+                    Ok(canonical) if canonical.is_dir() => {
+                        let root_id = root_id_for_path(&canonical);
+                        registry.roots.insert(root_id, canonical);
+                    }
+                    _ => {
+                        registry.store.clear_last_if(&last_root);
+                        let _ = registry.store.save();
+                    }
                 }
             }
         }
@@ -267,6 +272,17 @@ impl RootRegistry {
     /// Most recently opened first.
     pub fn recents(&self) -> Vec<RootInfo> {
         self.store.recents()
+    }
+
+    /// Remove one entry from recents and clear the launch pointer when it
+    /// matched. The open root stays attached; returns whether an entry was
+    /// removed. Callers take the recents write and flush it after releasing
+    /// the registry lock.
+    pub fn remove_recent(&mut self, path: &str) -> bool {
+        let before = self.store.data.recents.len();
+        self.store.data.recents.retain(|entry| entry.path != path);
+        self.store.clear_last_if(path);
+        self.store.data.recents.len() != before
     }
 
     /// Clear the persisted recents list and launch pointer without detaching

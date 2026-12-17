@@ -103,6 +103,31 @@ pub fn recents(state: State<'_, AppState>) -> Result<Vec<RootInfo>, String> {
     Ok(state.recents())
 }
 
+/// Create or reuse the synthetic sample workspace under the app data dir and
+/// open it as a root. Takes no path; `reset: true` replaces an existing sample.
+#[tauri::command]
+pub fn create_sample_workspace(
+    app: tauri::AppHandle,
+    reset: Option<bool>,
+    state: State<'_, AppState>,
+) -> Result<RootInfo, String> {
+    let info = state.create_sample_workspace(reset.unwrap_or(false))?;
+    refresh_recents_menu(&app);
+    Ok(info)
+}
+
+/// Remove one entry from recents without closing the open root.
+#[tauri::command]
+pub fn remove_recent(
+    app: tauri::AppHandle,
+    path: String,
+    state: State<'_, AppState>,
+) -> Result<Vec<RootInfo>, String> {
+    let recents = state.remove_recent(&path)?;
+    refresh_recents_menu(&app);
+    Ok(recents)
+}
+
 /// The root launch should reopen, or `None` after the user closed it.
 #[tauri::command]
 pub fn current_root(state: State<'_, AppState>) -> Result<Option<RootInfo>, String> {

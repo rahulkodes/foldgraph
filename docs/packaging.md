@@ -364,15 +364,19 @@ The build host is macOS 27.2.1 on Apple silicon and has no Developer ID identity
   other Macs; the commands above are the documented Developer ID path.
 - The macOS app was installed from the DMG into a throwaway `~/Applications` folder,
   given a clean profile, and launched with a synthetic fixture: the welcome screen and
-  first-run sheet appeared, and the next launch restored the seeded root and opened the
-  graph with files visible by default and the RKS-46 load HUD (`Loaded 10 levels`,
-  32 items / 17 folders). A seeded window rectangle also restored on the packaged
-  bundle. The `docs/screenshots/` images come from that packaged build.
+  the historical one-time first-run sheet appeared, and the next launch restored the
+  seeded root and opened the graph with files visible by default and the RKS-46 load
+  HUD (`Loaded 10 levels`, 32 items / 17 folders). A seeded window rectangle also
+  restored on the packaged bundle. `docs/screenshots/graph.png` comes from that
+  packaged build; RKS-153 replaced the first-run sheet with Welcome, the sample
+  workspace, and coach tips, whose Chromium-harness screenshots are
+  `docs/screenshots/welcome.png`, `coach-tip.png`, and `sample-graph.png`.
 - The packaged GUI drag + `Cmd+Z` step could not be driven from this shell: `osascript`
   has no assistive access (`-1719`) and the session screen was locked, so synthetic
   clicks were ignored. Move/apply/undo is covered by `cargo test` (`apply_test`,
   `undo_test`, `ops_flow_test`) and the renderer harness; the manual drag check remains
-  for a human. The first-run Continue click was not re-run for the same reason.
+  for a human. The historical first-run Continue click was not re-run for the same
+  reason; the RKS-153 Welcome/sample/tips flow is covered by the renderer harness.
 - Windows NSIS packaging was not built or run (no Windows host).
 - Linux AppImage/`.deb` packaging was not built or run (no Linux host/desktop), and the
   `gio`/FUSE behavior was not exercised.

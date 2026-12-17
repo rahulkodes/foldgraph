@@ -15,6 +15,7 @@ pub mod path_safety;
 pub mod permissions;
 pub mod plan;
 pub mod roots;
+pub mod sample;
 pub mod scan;
 pub mod search;
 pub mod settings;

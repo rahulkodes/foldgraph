@@ -598,6 +598,39 @@ html[data-platform="macos"] .toolbar {
   background: var(--surface-container);
 }
 
+.sidebar-recent {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.sidebar-recent__error {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 3px 8px 5px 28px;
+  color: var(--error);
+  font-size: 10.5px;
+  line-height: 1.35;
+}
+
+.sidebar-recent__message {
+  overflow-wrap: anywhere;
+}
+
+.sidebar-recent__remove {
+  align-self: flex-start;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--error);
+  font: inherit;
+  font-size: 10.5px;
+  font-weight: 600;
+  cursor: pointer;
+  text-decoration: underline;
+}
+
 .sidebar-item--root {
   background: var(--primary);
   color: var(--on-primary);
@@ -1011,6 +1044,34 @@ html[data-platform="macos"] .toolbar {
   color: var(--error);
 }
 
+.group-note--empty {
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: center;
+  gap: 2px;
+  height: 56px;
+  padding: 4px 8px;
+}
+
+.group-note--empty .group-note__text {
+  flex: none;
+  overflow: visible;
+  font-size: 11px;
+  line-height: 1.25;
+  white-space: normal;
+}
+
+.group-note--empty .group-note__foot {
+  justify-content: flex-end;
+  padding-left: 0;
+}
+
+.group-note--empty .group-note__action {
+  height: 20px;
+  padding: 0 8px;
+  font-size: 10px;
+}
+
 /* Heavy folder warning: two rows — the note and its Load all action (RKS-64). */
 
 .group-note--heavy {
@@ -1118,18 +1179,17 @@ html[data-platform="macos"] .toolbar {
   align-items: center;
   justify-content: center;
   gap: 0;
-  padding: 32px;
+  padding: 32px 24px;
   overflow-y: auto;
   background: var(--surface);
 }
 
-.welcome__eyebrow {
-  margin: 0 0 12px;
-  color: var(--on-surface-variant);
-  font-size: 10px;
-  font-weight: 600;
-  letter-spacing: 0.12em;
-  text-transform: uppercase;
+.welcome__mark {
+  width: 56px;
+  height: 56px;
+  margin-bottom: 14px;
+  border-radius: 14px;
+  box-shadow: var(--shadow-card);
 }
 
 .welcome__title {
@@ -1141,17 +1201,22 @@ html[data-platform="macos"] .toolbar {
   line-height: 1.1;
 }
 
-.welcome__lede {
+.welcome__promise {
   max-width: 430px;
   margin: 12px auto 0;
   color: var(--on-surface-variant);
-  font-size: 13px;
-  line-height: 1.55;
+  font-size: 14px;
+  line-height: 1.5;
   text-align: center;
 }
 
 .welcome__actions {
-  margin-top: 20px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 22px;
 }
 
 .welcome__note {
@@ -1164,11 +1229,32 @@ html[data-platform="macos"] .toolbar {
   opacity: 0.8;
 }
 
+.welcome__bullets {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-width: 430px;
+  margin: 24px auto 0;
+  padding: 0 0 0 18px;
+  color: var(--on-surface-variant);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.welcome__bullets strong {
+  color: var(--on-surface);
+  font-weight: 600;
+}
+
+.welcome__bullets li::marker {
+  color: var(--macos-blue);
+}
+
 .welcome__recents {
   display: flex;
   flex-direction: column;
   gap: 2px;
-  width: min(480px, 100%);
+  width: min(520px, 100%);
   margin-top: 24px;
   padding: 8px;
   border: 1px solid var(--outline-variant);
@@ -1185,11 +1271,8 @@ html[data-platform="macos"] .toolbar {
   font-weight: 500;
 }
 
-.welcome__empty {
-  margin: 0;
-  padding: 6px 8px;
-  color: var(--on-surface-variant);
-  font-size: 11px;
+.welcome-recent-item {
+  border-radius: var(--radius-sm);
 }
 
 .welcome-recent {
@@ -1197,7 +1280,7 @@ html[data-platform="macos"] .toolbar {
   align-items: center;
   gap: 8px;
   width: 100%;
-  height: 30px;
+  height: 32px;
   padding: 0 8px;
   border: 0;
   border-radius: var(--radius-sm);
@@ -1209,31 +1292,211 @@ html[data-platform="macos"] .toolbar {
   cursor: pointer;
 }
 
-.welcome-recent svg {
-  color: var(--macos-blue);
-}
-
 .welcome-recent:hover {
   background: var(--surface-container);
 }
 
-.welcome-recent__label {
+.welcome-recent__icon {
+  display: flex;
   flex-shrink: 0;
-  font-weight: 500;
 }
 
-.welcome-recent__path {
-  margin-left: auto;
+.welcome-recent svg {
+  color: var(--macos-blue);
+}
+
+.welcome-recent__label {
+  flex-shrink: 0;
+  max-width: 38%;
   overflow: hidden;
-  color: var(--on-surface-variant);
-  font-family: var(--font-mono);
-  font-size: 10.5px;
+  font-weight: 500;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.welcome-recent--browse {
+.welcome-recent__path {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
   color: var(--on-surface-variant);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  text-align: right;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.welcome-recent__time {
+  flex-shrink: 0;
+  width: 64px;
+  color: var(--on-surface-variant);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  white-space: nowrap;
+}
+
+.welcome-recent__error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 0 8px 6px 32px;
+  padding: 4px 8px;
+  border-radius: var(--radius-xs);
+  background: color-mix(in srgb, var(--error) 9%, transparent);
+  color: var(--error);
+  font-size: 11px;
+  line-height: 1.35;
+}
+
+.welcome-recent__error-text {
+  min-width: 0;
+}
+
+.welcome-recent__remove {
+  flex-shrink: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--error);
+  font: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  text-decoration: underline;
+}
+
+/* Coach tips: slim, non-modal, and only the strip itself receives pointers. */
+
+.coach-tips {
+  position: absolute;
+  top: 12px;
+  left: 50%;
+  z-index: 30;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: calc(100% - 48px);
+  padding: 6px 8px 6px 12px;
+  border: 1px solid var(--outline-variant);
+  border-radius: var(--radius-pill);
+  background: var(--surface-bright);
+  color: var(--on-surface);
+  box-shadow: var(--shadow-popover);
+  font-size: 12px;
+  line-height: 1.35;
+  transform: translateX(-50%);
+  animation: foldgraph-coach-in 200ms cubic-bezier(0.2, 0, 0, 1);
+}
+
+.coach-tips__pointer {
+  position: absolute;
+  width: 9px;
+  height: 9px;
+  background: var(--surface-bright);
+  border: 1px solid var(--outline-variant);
+  transform: rotate(45deg);
+}
+
+.coach-tips[data-tip="cards"] .coach-tips__pointer,
+.coach-tips[data-tip="rows"] .coach-tips__pointer {
+  bottom: -5px;
+  left: 18%;
+  border-top: 0;
+  border-left: 0;
+}
+
+.coach-tips[data-tip="rows"] .coach-tips__pointer {
+  left: 34%;
+}
+
+.coach-tips[data-tip="undo"] .coach-tips__pointer {
+  top: -5px;
+  right: 16%;
+  border-right: 0;
+  border-bottom: 0;
+}
+
+.coach-tips__step {
+  flex-shrink: 0;
+  color: var(--on-surface-variant);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+.coach-tips__text {
+  min-width: 0;
+  font-weight: 500;
+}
+
+.coach-tips__actions {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 4px;
+  margin-left: 2px;
+}
+
+.coach-tips__button {
+  height: 24px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: var(--secondary-container);
+  color: var(--on-secondary-container);
+  font: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.coach-tips__button:hover {
+  background: var(--secondary);
+  color: var(--on-secondary);
+}
+
+.coach-tips__button--ghost {
+  background: transparent;
+  color: var(--on-surface-variant);
+}
+
+.coach-tips__button--ghost:hover {
+  background: var(--surface-container);
+  color: var(--on-surface);
+}
+
+.coach-tips__button--icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  padding: 0;
+}
+
+@keyframes foldgraph-coach-in {
+  from {
+    opacity: 0;
+    transform: translateX(-50%) translateY(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(-50%) translateY(0);
+  }
+}
+
+html[data-animations="off"] .coach-tips {
+  animation: none !important;
+  transition: none !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .coach-tips {
+    animation: none !important;
+    transition: none !important;
+  }
 }
 
 /* Buttons */

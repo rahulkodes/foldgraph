@@ -45,7 +45,10 @@ let searchGeneration = 0;
 let runtimeAvailable = false;
 let historyState = { canUndo: false, canRedo: false };
 let menuSyncTimer = 0;
-let firstRunShown = false;
+/** Fresh profiles show the coach tips once after their first root open. */
+let profileFresh = false;
+let tipsShownThisSession = false;
+let coachTipIndex = 0;
 let watchSignature = "";
 let focusTimer = 0;
 let lastFocusRescan = 0;
@@ -121,6 +124,9 @@ async function boot() {
   applyTheme(readTheme(), false);
   await loadSettings();
   applySettings();
+  profileFresh =
+    state.settings.firstRunComplete === false &&
+    state.settings.tipsComplete !== true;
 
   renderChrome();
   renderWelcomeState();
@@ -145,16 +151,15 @@ async function boot() {
     if (current) {
       await activateRoot(current);
     } else {
-      renderWelcomeState();
+      renderWelcomeState({ focus: true });
     }
   } catch (error) {
-    state.status = "Ready";
-    renderWelcomeState();
+    renderWelcomeState({ focus: true });
     if (runtimeAvailable) toastError(error);
   }
 
+  state.status = "Ready";
   renderChrome();
-  maybeShowFirstRun();
   syncMenuState();
 }
 
@@ -184,6 +189,7 @@ function createGraph() {
     },
     onRetry: (path) => retryDirectory(path),
     onLoadAll: (path) => loadAllHeavy(path),
+    onNewFolder: (path) => void startNewFolderIn(path),
     onBackgroundClick: () => {
       if (state.selection.size > 0 || state.selected) clearSelection();
     },
@@ -697,6 +703,8 @@ function renderChrome() {
     onRoot: (path) => selectPath(path, { focus: true }),
     onRecent: (entry) => openRecent(entry),
     onOpen: () => openViaPicker(),
+    recentError: state.recentError,
+    onRemoveRecent: (path) => void removeRecent(path),
   });
 
   ui.renderInspector({
@@ -732,17 +740,35 @@ function renderChrome() {
   syncMenuState();
 }
 
-function renderWelcomeState() {
+function renderWelcomeState({ focus = false } = {}) {
   state.view = "welcome";
+  hideCoachTips();
   ui.setView("welcome");
   ui.renderWelcome({
     recents: state.recents,
     onOpen: () => openViaPicker(),
     onRecent: (entry) => openRecent(entry),
+    onRemoveRecent: (path) => void removeRecent(path),
+    recentError: state.recentError,
     runtimeAvailable,
+    busy,
   });
   ui.showBanner(null, {});
   renderChrome();
+  if (focus) focusWelcome();
+}
+
+/** Focus the primary action on a fresh Welcome, or the first recent for a returning profile. */
+function focusWelcome() {
+  if (state.view !== "welcome") return;
+  const firstRecent = state.recents.length
+    ? document.querySelector("#welcome-recents .welcome-recent")
+    : null;
+  const target =
+    firstRecent ??
+    document.getElementById("btn-open-welcome") ??
+    document.getElementById("btn-sample-welcome");
+  if (target && !target.disabled) target.focus({ preventScroll: true });
 }
 
 /* --------------------------------------------------------------- settings */
@@ -860,6 +886,7 @@ async function openSettingsSheet() {
       try {
         await invoke("reset_recents");
         store.setRecents([]);
+        store.setRecentError(null);
         if (state.view === "welcome") renderWelcomeState();
         else renderChrome();
         ui.showToast("Recent folders were cleared.");
@@ -873,16 +900,39 @@ async function openSettingsSheet() {
   });
 }
 
-function maybeShowFirstRun() {
-  if (!runtimeAvailable || firstRunShown || state.settings.firstRunComplete) {
+/* -------------------------------------------------------------- coach tips */
+
+/**
+ * Show the three-tip orientation strip once per fresh profile, on the first
+ * successful root open of a desktop session (picker, sample, or recent).
+ */
+function maybeShowCoachTips() {
+  if (!runtimeAvailable || !profileFresh || tipsShownThisSession) return;
+  if (!state.root || state.view !== "graph") return;
+  tipsShownThisSession = true;
+  coachTipIndex = 0;
+  ui.renderCoachTips({ index: coachTipIndex });
+}
+
+function hideCoachTips() {
+  ui.renderCoachTips({ hidden: true });
+}
+
+function advanceCoachTips() {
+  if (coachTipIndex >= ui.COACH_TIPS.length - 1) {
+    void completeCoachTips();
     return;
   }
-  firstRunShown = true;
-  ui.showFirstRunSheet({
-    onComplete: () => {
-      void updateAppSettings({ firstRunComplete: true });
-    },
-  });
+  coachTipIndex += 1;
+  ui.renderCoachTips({ index: coachTipIndex });
+}
+
+/** Done, Skip, close, or Esc on the strip: hide and persist completion once. */
+async function completeCoachTips() {
+  hideCoachTips();
+  if (!profileFresh) return;
+  profileFresh = false;
+  await updateAppSettings({ tipsComplete: true, firstRunComplete: true });
 }
 
 /* ------------------------------------------------------------------ menu */
@@ -1422,7 +1472,17 @@ async function startNewFolder() {
   let dir = state.root.path;
   if (node?.kind === "folder") dir = node.path;
   else if (node?.kind === "file" && node.parentId) dir = node.parentId;
+  await startNewFolderIn(dir);
+}
 
+/**
+ * Begin inline new-folder editing inside a specific folder (used by the empty
+ * folder note's New Folder action as well as the menu shortcut).
+ * @param {string} dir
+ */
+async function startNewFolderIn(dir) {
+  if (!state.root || !dir) return;
+  if (dir !== state.root.path && !store.nodeFor(dir)) return;
   if (store.isFolded(dir)) store.toggleFolded(dir);
   if (dir !== state.root.path && !store.isExpanded(dir)) {
     await toggleExpand(dir, true, { animate: false });
@@ -2057,6 +2117,7 @@ async function activateRoot(root) {
   loadBusy = false;
   loadWarning = "";
   loadComplete = false;
+  store.setRecentError(null);
   store.setRoot(root);
   paletteIndexCache = { key: "", places: null };
   store.setLoading(root.path, true);
@@ -2092,6 +2153,7 @@ async function activateRoot(root) {
   renderStructure({ fit: true });
   busy = false;
   ui.setBusy(false);
+  maybeShowCoachTips();
 
   if (previous && previous.rootId !== root.rootId) {
     invoke("close_root", { rootId: previous.rootId }).catch(() => {});
@@ -2144,12 +2206,39 @@ async function openViaPicker() {
   if (busy) return;
   busy = true;
   ui.setBusy(true);
+  renderChrome();
   try {
     const info = await invoke("pick_folder");
     if (info) {
+      store.setRecentError(null);
       await refreshRecents();
       await activateRoot(info);
     }
+  } catch (error) {
+    toastError(error);
+  } finally {
+    busy = false;
+    ui.setBusy(false);
+    renderChrome();
+  }
+}
+
+/** Create/reuse the synthetic sample workspace under app data and open it. */
+async function openSampleWorkspace() {
+  if (!runtimeAvailable) {
+    ui.showToast("The Tauri runtime is not available.", null, "error");
+    return;
+  }
+  if (busy) return;
+  busy = true;
+  ui.setBusy(true);
+  renderChrome();
+  try {
+    const info = await invoke("create_sample_workspace", { reset: false });
+    if (!info) return;
+    store.setRecentError(null);
+    await refreshRecents();
+    await activateRoot(info);
   } catch (error) {
     toastError(error);
   } finally {
@@ -2164,12 +2253,15 @@ async function openRecent(entry) {
   if (busy) return;
   busy = true;
   ui.setBusy(true);
+  renderChrome();
   try {
     const info = await invoke("open_root", { path: entry.path });
+    store.setRecentError(null);
     await refreshRecents();
     await activateRoot(info);
   } catch (error) {
     const friendly = format.friendlyError(error);
+    store.setRecentError({ path: entry.path, message: friendly.message });
     ui.showToast(friendly.message, null, "error");
     await refreshRecents();
     if (state.root) renderChrome();
@@ -2179,6 +2271,23 @@ async function openRecent(entry) {
     ui.setBusy(false);
     renderChrome();
   }
+}
+
+/** Remove one recent entry (and its inline error) without closing the root. */
+async function removeRecent(path) {
+  if (!path) return;
+  try {
+    const recents = await invoke("remove_recent", { path });
+    if (Array.isArray(recents)) store.setRecents(recents);
+    else await refreshRecents();
+  } catch (error) {
+    toastError(error);
+    return;
+  }
+  if (state.recentError?.path === path) store.setRecentError(null);
+  if (state.view === "welcome") renderWelcomeState({ focus: false });
+  else renderChrome();
+  ui.announce("Removed from recents");
 }
 
 async function closeCurrentRoot() {
@@ -2212,10 +2321,11 @@ async function closeCurrentRoot() {
   focusTimer = 0;
   state.status = "Ready";
   ui.setSearchStatus("");
+  hideCoachTips();
   const input = document.getElementById("search-input");
   if (input) input.value = "";
   await refreshRecents();
-  renderWelcomeState();
+  renderWelcomeState({ focus: true });
 }
 
 /* ------------------------------------------------------------ navigation */
@@ -2946,6 +3056,29 @@ function wireEvents() {
   document
     .getElementById("btn-open-welcome")
     ?.addEventListener("click", openViaPicker);
+  document
+    .getElementById("btn-sample-welcome")
+    ?.addEventListener("click", () => void openSampleWorkspace());
+
+  document
+    .getElementById("btn-coach-next")
+    ?.addEventListener("click", () => advanceCoachTips());
+  document
+    .getElementById("btn-coach-skip")
+    ?.addEventListener("click", () => void completeCoachTips());
+  document
+    .getElementById("btn-coach-close")
+    ?.addEventListener("click", () => void completeCoachTips());
+  const coachStrip = document.getElementById("coach-tips");
+  coachStrip?.addEventListener("click", (event) => event.stopPropagation());
+  coachStrip?.addEventListener("pointerdown", (event) => event.stopPropagation());
+  coachStrip?.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      void completeCoachTips();
+    }
+  });
 
   document.getElementById("btn-files")?.addEventListener("click", () => {
     void updateAppSettings(
@@ -3071,6 +3204,16 @@ function onKeyDown(event) {
 
   if (event.key === "Escape") {
     if (modalOpen() || state.editing) return;
+    if (
+      target instanceof HTMLElement &&
+      target.closest("#coach-tips") &&
+      document.getElementById("coach-tips")?.hidden === false
+    ) {
+      event.preventDefault();
+      void completeCoachTips();
+      return;
+    }
+    if (state.view === "welcome") return;
     if (document.getElementById("context-menu")?.hidden === false) {
       ui.hideContextMenu();
       return;

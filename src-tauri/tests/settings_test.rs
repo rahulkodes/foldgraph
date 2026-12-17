@@ -125,6 +125,8 @@ fn app_preferences_have_safe_defaults() {
             confirm_trash: true,
             animations: true,
             first_run_complete: false,
+            tips_complete: false,
+            reopen_last_root: false,
             minimap_visible: None,
         }
     );
@@ -151,6 +153,8 @@ fn a_legacy_file_with_only_automation_roots_still_loads() {
     assert!(settings.confirm_trash);
     assert!(settings.animations);
     assert!(!settings.first_run_complete);
+    assert!(!settings.tips_complete);
+    assert!(!settings.reopen_last_root);
     assert_eq!(settings.minimap_visible, None);
     assert_eq!(store.automation_roots(), vec!["/tmp/example".to_owned()]);
 }
@@ -243,6 +247,8 @@ fn preferences_round_trip_through_the_file() {
             confirm_trash: Some(false),
             animations: Some(false),
             first_run_complete: Some(true),
+            tips_complete: Some(true),
+            reopen_last_root: Some(true),
             minimap_visible: Some(true),
         })
         .expect("update settings");
@@ -260,10 +266,52 @@ fn preferences_round_trip_through_the_file() {
             confirm_trash: false,
             animations: false,
             first_run_complete: true,
+            tips_complete: true,
+            reopen_last_root: true,
             minimap_visible: Some(true),
         }
     );
     assert_eq!(loaded.app_settings().minimap_visible, Some(true));
+}
+
+#[test]
+fn startup_and_tips_preferences_default_off_and_round_trip() {
+    let data = TestDir::new("settings-startup-tips");
+
+    // An older file that predates both fields reads them as off.
+    fs::write(
+        data.path().join(SETTINGS_FILE),
+        br#"{"settingsVersion":1,"firstRunComplete":true}"#,
+    )
+    .expect("older settings");
+    let legacy = SettingsStore::load(data.path());
+    assert!(!legacy.app_settings().tips_complete);
+    assert!(!legacy.app_settings().reopen_last_root);
+
+    let mut store = SettingsStore::load(data.path());
+    store
+        .update(&SettingsPatch {
+            tips_complete: Some(true),
+            reopen_last_root: Some(true),
+            ..SettingsPatch::default()
+        })
+        .expect("enable startup and tips");
+    save(&mut store);
+
+    let loaded = SettingsStore::load(data.path());
+    assert!(loaded.app_settings().tips_complete);
+    assert!(loaded.app_settings().reopen_last_root);
+
+    // An unrelated patch keeps both preferences.
+    let mut store = loaded;
+    store
+        .update(&SettingsPatch {
+            animations: Some(false),
+            ..SettingsPatch::default()
+        })
+        .expect("unrelated update");
+    assert!(store.app_settings().tips_complete);
+    assert!(store.app_settings().reopen_last_root);
 }
 
 #[test]

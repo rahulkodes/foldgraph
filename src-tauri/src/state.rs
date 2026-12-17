@@ -21,6 +21,7 @@ use crate::core::plan::{
     SystemVolumeProbe,
 };
 use crate::core::roots::{RootInfo, RootRegistry};
+use crate::core::sample;
 use crate::core::scan::{self, DirListing, GraphSnapshot, DEFAULT_ENTRY_LIMIT};
 use crate::core::search::{self, SearchResults};
 use crate::core::settings::{AppSettings, RootSettings, SettingsPatch, SettingsStore};
@@ -180,13 +181,14 @@ pub struct AppState {
 }
 
 impl AppState {
-    /// Load recents from `app_data_dir` and re-attach the last root when it
-    /// still exists.
+    /// Load recents from `app_data_dir` and, only when `reopenLastRoot` is
+    /// enabled in settings, re-attach the last root when it still exists.
     pub fn new(app_data_dir: impl Into<PathBuf>) -> Self {
         let app_data_dir = app_data_dir.into();
         let settings = SettingsStore::load(&app_data_dir);
+        let reopen_last_root = settings.app_settings().reopen_last_root;
         Self {
-            roots: Mutex::new(RootRegistry::load(&app_data_dir)),
+            roots: Mutex::new(RootRegistry::load(&app_data_dir, reopen_last_root)),
             icons: Mutex::new(IconCache::new(icons::ICON_CACHE_CAPACITY)),
             plans: Mutex::new(PlanStore::default()),
             undo_records: Mutex::new(UndoStore::default()),
@@ -198,6 +200,31 @@ impl AppState {
             app_data_dir,
             watches: Mutex::new(WatchManager::new()),
         }
+    }
+
+    /// Create or reuse the synthetic sample workspace under the app data
+    /// directory and open it as the current root (recording it in recents).
+    /// `reset == true` is the only way to replace an existing sample.
+    pub fn create_sample_workspace(&self, reset: bool) -> Result<RootInfo, String> {
+        let path = sample::create_sample_workspace(&self.app_data_dir, reset)
+            .map_err(|error| Self::command_error("create_sample_workspace", error))?;
+        self.open_root(path)
+    }
+
+    /// Remove one entry from recents without closing an open root.
+    pub fn remove_recent(&self, path: &str) -> Result<Vec<RootInfo>, String> {
+        let (recents, write) = {
+            let mut roots = self.roots();
+            roots.remove_recent(path);
+            (roots.recents(), roots.recents_write())
+        };
+        match write {
+            Ok(write) => write
+                .write()
+                .map_err(|error| Self::command_error("remove_recent", error))?,
+            Err(error) => return Err(Self::command_error("remove_recent", error)),
+        }
+        Ok(recents)
     }
 
     /// Open a folder, making it the most recent root.

@@ -750,8 +750,9 @@ function measure(group, editing) {
   const note = noteFor(group);
   const editorSlot = editing?.kind === "new" && editing.dir === group.path;
   const summarySlot = showsMore(group) ? 1 : 0;
-  // The heavy warning is two lines: what the folder is and its Load all action.
-  const noteSlots = note ? (note.kind === "heavy" ? 2 : 1) : 0;
+  // The heavy warning and the empty-folder note are two lines: the copy and
+  // its action. Other notes stay one line.
+  const noteSlots = note ? (note.kind === "heavy" || note.newFolder ? 2 : 1) : 0;
   const slots = rows + summarySlot + noteSlots + (editorSlot ? 1 : 0);
   const ownHeight = group.folded
     ? HEADER_HEIGHT
@@ -878,7 +879,12 @@ export function noteFor(group) {
     if (group.total > 0) {
       return { kind: "filtered", text: "No items match the filters", retry: false };
     }
-    return { kind: "empty", text: "Empty folder", retry: false };
+    return {
+      kind: "empty",
+      text: "This folder is empty",
+      retry: false,
+      newFolder: true,
+    };
   }
   return null;
 }
@@ -897,6 +903,7 @@ export function noteFor(group) {
  * @param {(path: string, expanded: boolean) => void} options.onToggleExpand
  * @param {(path: string) => void} options.onToggleFold
  * @param {(dir: string) => void} options.onRetry
+ * @param {(path: string) => void} [options.onNewFolder]
  * @param {(path: string) => void} [options.onLoadAll]
  * @param {() => void} options.onBackgroundClick
  * @param {(path: string) => void} [options.onRenameRequested]
@@ -921,6 +928,7 @@ export function createGraphView(options) {
     onToggleExpand,
     onToggleFold,
     onRetry,
+    onNewFolder,
     onLoadAll,
     onBackgroundClick,
     onRenameRequested,
@@ -2078,33 +2086,55 @@ export function createGraphView(options) {
       return element;
     }
 
-    const glyph = document.createElement("span");
-    glyph.className = "group-note__icon";
-    glyph.innerHTML = iconSvg(
-      note.kind === "permission" ? "lock" : note.kind === "loading" ? "spinner" : "folder-open",
-      13,
-    );
-    if (note.kind === "loading") glyph.classList.add("is-spinning");
-
     const text = document.createElement("span");
     text.className = "group-note__text";
     text.textContent = note.text;
     text.title = note.kind === "error" || note.kind === "permission" ? group.error ?? note.text : note.text;
 
-    element.append(glyph, text);
+    if (note.newFolder) {
+      // The empty-folder note keeps both the full "This folder is empty" copy
+      // and the New Folder action readable in one row.
+      element.append(text);
+    } else {
+      const glyph = document.createElement("span");
+      glyph.className = "group-note__icon";
+      glyph.innerHTML = iconSvg(
+        note.kind === "permission" ? "lock" : note.kind === "loading" ? "spinner" : "folder-open",
+        13,
+      );
+      if (note.kind === "loading") glyph.classList.add("is-spinning");
+      element.append(glyph, text);
+    }
 
     if (note.retry) {
       const retry = document.createElement("button");
       retry.type = "button";
-      retry.className = "icon-button icon-button--tiny group-note__retry";
+      retry.className = "group-note__action group-note__retry";
+      retry.textContent = "Retry";
       retry.setAttribute("aria-label", `Retry loading ${group.node.name}`);
       retry.title = "Retry";
-      retry.innerHTML = iconSvg("refresh", 13);
       retry.addEventListener("click", (event) => {
         event.stopPropagation();
         onRetry(group.path);
       });
       element.appendChild(retry);
+    }
+
+    if (note.newFolder) {
+      const foot = document.createElement("div");
+      foot.className = "group-note__foot";
+      const newFolder = document.createElement("button");
+      newFolder.type = "button";
+      newFolder.className = "group-note__action group-note__new-folder";
+      newFolder.textContent = "New Folder";
+      newFolder.setAttribute("aria-label", `New folder in ${group.node.name}`);
+      newFolder.title = `New folder in ${group.node.name}`;
+      newFolder.addEventListener("click", (event) => {
+        event.stopPropagation();
+        onNewFolder?.(group.path);
+      });
+      foot.appendChild(newFolder);
+      element.appendChild(foot);
     }
 
     return element;

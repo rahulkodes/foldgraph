@@ -84,6 +84,12 @@ pub struct SettingsData {
     pub animations: bool,
     #[serde(default)]
     pub first_run_complete: bool,
+    /// True once the first-run coach tips were completed or skipped.
+    #[serde(default)]
+    pub tips_complete: bool,
+    /// Opt-in launch behaviour: reopen the last root instead of Welcome.
+    #[serde(default)]
+    pub reopen_last_root: bool,
     /// Tri-state minimap preference: `None` = automatic (on for roots with
     /// more than 20 cards, off for tiny trees), `Some(true/false)` = explicit.
     #[serde(default)]
@@ -103,6 +109,8 @@ impl Default for SettingsData {
             confirm_trash: true,
             animations: true,
             first_run_complete: false,
+            tips_complete: false,
+            reopen_last_root: false,
             minimap_visible: None,
         }
     }
@@ -119,6 +127,8 @@ impl From<&SettingsData> for AppSettings {
             confirm_trash: data.confirm_trash,
             animations: data.animations,
             first_run_complete: data.first_run_complete,
+            tips_complete: data.tips_complete,
+            reopen_last_root: data.reopen_last_root,
             minimap_visible: data.minimap_visible,
         }
     }
@@ -136,6 +146,10 @@ pub struct AppSettings {
     pub confirm_trash: bool,
     pub animations: bool,
     pub first_run_complete: bool,
+    #[serde(default)]
+    pub tips_complete: bool,
+    #[serde(default)]
+    pub reopen_last_root: bool,
     #[serde(default)]
     pub minimap_visible: Option<bool>,
 }
@@ -160,6 +174,10 @@ pub struct SettingsPatch {
     pub animations: Option<bool>,
     #[serde(default)]
     pub first_run_complete: Option<bool>,
+    #[serde(default)]
+    pub tips_complete: Option<bool>,
+    #[serde(default)]
+    pub reopen_last_root: Option<bool>,
     #[serde(default)]
     pub minimap_visible: Option<bool>,
 }
@@ -330,6 +348,12 @@ impl SettingsStore {
         }
         if let Some(first_run_complete) = patch.first_run_complete {
             next.first_run_complete = first_run_complete;
+        }
+        if let Some(tips_complete) = patch.tips_complete {
+            next.tips_complete = tips_complete;
+        }
+        if let Some(reopen_last_root) = patch.reopen_last_root {
+            next.reopen_last_root = reopen_last_root;
         }
         if let Some(minimap_visible) = patch.minimap_visible {
             next.minimap_visible = Some(minimap_visible);

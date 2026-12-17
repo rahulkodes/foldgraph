@@ -11,6 +11,7 @@ import {
   baseName,
   formatBytes,
   formatDate,
+  formatRelativeTime,
   kindLabel,
   plural,
 } from "./format.js";
@@ -133,20 +134,36 @@ export function renderToolbar(options) {
   if (open) open.disabled = Boolean(busy);
   const welcomeOpen = document.getElementById("btn-open-welcome");
   if (welcomeOpen) welcomeOpen.disabled = Boolean(busy) || options.runtimeAvailable === false;
+  const welcomeSample = document.getElementById("btn-sample-welcome");
+  if (welcomeSample) {
+    welcomeSample.disabled = Boolean(busy) || options.runtimeAvailable === false;
+  }
 }
 
 /**
- * Render the welcome state's recents list.
+ * Render the welcome state: primary actions, recents with relative times,
+ * and inline errors + removal for missing recent roots.
  * @param {object} options
  */
 export function renderWelcome(options) {
-  const { recents, onOpen, onRecent, runtimeAvailable } = options;
+  const {
+    recents,
+    onOpen,
+    onRecent,
+    onRemoveRecent,
+    recentError,
+    runtimeAvailable,
+    busy,
+  } = options;
   const list = document.getElementById("welcome-recents");
   if (!list) return;
   list.replaceChildren();
 
+  const disabled = runtimeAvailable === false || Boolean(busy);
   const openButton = document.getElementById("btn-open-welcome");
-  if (openButton) openButton.disabled = runtimeAvailable === false;
+  if (openButton) openButton.disabled = disabled;
+  const sampleButton = document.getElementById("btn-sample-welcome");
+  if (sampleButton) sampleButton.disabled = disabled;
 
   const note = document.getElementById("welcome-runtime");
   if (note) {
@@ -156,20 +173,25 @@ export function renderWelcome(options) {
       : "";
   }
 
-  if (!recents || recents.length === 0) {
-    const empty = document.createElement("p");
-    empty.className = "welcome__empty";
-    empty.textContent = "Folders you open will appear here.";
-    list.appendChild(empty);
+  const bullets = document.getElementById("welcome-bullets");
+  const hasRecents = Boolean(recents && recents.length > 0);
+  if (bullets) bullets.hidden = hasRecents;
+  if (!hasRecents) {
+    list.hidden = true;
     return;
   }
+  list.hidden = false;
 
   const heading = document.createElement("h2");
   heading.className = "welcome__recents-title";
   heading.textContent = "Recent folders";
   list.appendChild(heading);
 
-  for (const root of recents.slice(0, 6)) {
+  for (const root of recents) {
+    const item = document.createElement("div");
+    item.className = "welcome-recent-item";
+    item.dataset.path = root.path;
+
     const button = document.createElement("button");
     button.type = "button";
     button.className = "welcome-recent";
@@ -183,17 +205,33 @@ export function renderWelcome(options) {
     const path = document.createElement("span");
     path.className = "welcome-recent__path";
     path.textContent = root.path;
-    button.append(icon, label, path);
+    const time = document.createElement("span");
+    time.className = "welcome-recent__time";
+    time.textContent = formatRelativeTime(root.lastOpenedAt);
+    button.append(icon, label, path, time);
     button.addEventListener("click", () => onRecent(root));
-    list.appendChild(button);
-  }
+    item.appendChild(button);
 
-  const browse = document.createElement("button");
-  browse.type = "button";
-  browse.className = "welcome-recent welcome-recent--browse";
-  browse.innerHTML = `${iconSvg("folder-open", 16)}<span class="welcome-recent__label">Choose another folder…</span>`;
-  browse.addEventListener("click", onOpen);
-  list.appendChild(browse);
+    if (recentError?.path === root.path) {
+      const error = document.createElement("div");
+      error.className = "welcome-recent__error";
+      error.setAttribute("role", "alert");
+      const message = document.createElement("span");
+      message.className = "welcome-recent__error-text";
+      message.textContent = recentError.message || "This folder is no longer available.";
+      const remove = document.createElement("button");
+      remove.type = "button";
+      remove.className = "welcome-recent__remove";
+      remove.textContent = "Remove from recents";
+      remove.addEventListener("click", (event) => {
+        event.stopPropagation();
+        onRemoveRecent?.(root.path);
+      });
+      error.append(message, remove);
+      item.appendChild(error);
+    }
+    list.appendChild(item);
+  }
 }
 
 /**
@@ -201,7 +239,18 @@ export function renderWelcome(options) {
  * @param {object} options
  */
 export function renderSidebar(options) {
-  const { root, recents, stats, version, status, onRoot, onRecent, onOpen } = options;
+  const {
+    root,
+    recents,
+    stats,
+    version,
+    status,
+    onRoot,
+    onRecent,
+    onOpen,
+    recentError,
+    onRemoveRecent,
+  } = options;
   const location = document.getElementById("sidebar-location");
   const recentList = document.getElementById("sidebar-recents");
   const footer = document.getElementById("sidebar-footer");
@@ -241,6 +290,8 @@ export function renderSidebar(options) {
       recentList.appendChild(empty);
     } else {
       for (const entry of items) {
+        const wrapper = document.createElement("div");
+        wrapper.className = "sidebar-recent";
         const button = document.createElement("button");
         button.type = "button";
         button.className = "sidebar-item";
@@ -248,7 +299,24 @@ export function renderSidebar(options) {
         button.innerHTML = `${iconSvg("folder", 15)}<span class="sidebar-item__label"></span>`;
         button.querySelector(".sidebar-item__label").textContent = entry.name;
         button.addEventListener("click", () => onRecent(entry));
-        recentList.appendChild(button);
+        wrapper.appendChild(button);
+        if (recentError?.path === entry.path) {
+          const error = document.createElement("div");
+          error.className = "sidebar-recent__error";
+          error.setAttribute("role", "alert");
+          const message = document.createElement("span");
+          message.className = "sidebar-recent__message";
+          message.textContent =
+            recentError.message || "This folder is no longer available.";
+          const remove = document.createElement("button");
+          remove.type = "button";
+          remove.className = "sidebar-recent__remove";
+          remove.textContent = "Remove from recents";
+          remove.addEventListener("click", () => onRemoveRecent?.(entry.path));
+          error.append(message, remove);
+          wrapper.appendChild(error);
+        }
+        recentList.appendChild(wrapper);
       }
     }
   }
@@ -1419,7 +1487,7 @@ export function showMoveToSheet({ folders, exclude, currentDir = null }) {
  * puts the control back where it was.
  *
  * @param {object} options
- * @param {{ focusDepth: number, loadBatchSize: number, showFiles: boolean, showHidden: boolean, confirmTrash: boolean, animations: boolean }} options.settings
+ * @param {{ focusDepth: number, loadBatchSize: number, showFiles: boolean, showHidden: boolean, confirmTrash: boolean, animations: boolean, reopenLastRoot: boolean }} options.settings
  * @param {{ name: string, path: string } | null} options.root
  * @param {boolean} options.automationEnabled
  * @param {(patch: object) => Promise<boolean>} options.onChange
@@ -1552,6 +1620,15 @@ export function showSettingsSheet({
     (value) => onChange({ animations: value }),
   );
 
+  const startup = section("Startup");
+  toggle(
+    startup,
+    "Reopen last folder at launch",
+    "Open your most recent folder when FoldGraph launches. Off by default so FoldGraph never scans disk until you choose.",
+    settings.reopenLastRoot,
+    (value) => onChange({ reopenLastRoot: value }),
+  );
+
   const safety = section("Safety");
   toggle(
     safety,
@@ -1616,73 +1693,52 @@ export function showSettingsSheet({
 }
 
 /**
- * One-time first-run sheet. Dismissal (Continue, Escape, close button, or a
- * click outside) is the completion signal, so it never opens twice.
- * @param {{ onComplete: () => void }} options
+ * The three sequential first-run coach tips. Rendered in a slim, non-modal
+ * strip inside the canvas so the graph stays fully interactive.
  */
-export function showFirstRunSheet({ onComplete }) {
-  let completed = false;
-  const finish = () => {
-    if (completed) return;
-    completed = true;
-    onComplete?.();
-  };
+export const COACH_TIPS = [
+  {
+    id: "cards",
+    target: "cards",
+    text: "Click a folder to open it — cards show 5 rows until selected.",
+  },
+  {
+    id: "rows",
+    target: "rows",
+    text: "Drag a row to move it; hold ⌥ to copy.",
+  },
+  {
+    id: "undo",
+    target: "undo",
+    text: "Everything is undoable — ⌘Z, and search finds anything with ⌘F.",
+  },
+];
 
-  const body = document.createElement("div");
-  body.className = "first-run";
-
-  const intro = document.createElement("p");
-  intro.className = "first-run__lede";
-  intro.textContent =
-    "FoldGraph shows a folder as a graph you can fold, navigate, and reorganize.";
-  body.appendChild(intro);
-
-  const points = [
-    [
-      "It reads only the folders you choose",
-      "The app lists one directory at a time through Rust commands. It never scans the rest of your disk.",
-    ],
-    [
-      "Changes are planned, then approved",
-      "Moves, copies, renames, new folders, and trash steps are validated in Rust. Nothing is applied until you approve the plan.",
-    ],
-    [
-      "Everything stays on this computer",
-      "There are no accounts, no uploads, no telemetry, and no network listeners. Settings and the journal live in the app-data folder.",
-    ],
-  ];
-  if (platformKey() === "macos") {
-    points.push([
-      "macOS may ask for folder access",
-      "The first time you open Desktop, Documents, Downloads, or another protected folder, macOS may show a permission prompt. If access is denied, grant it in System Settings → Privacy & Security → Files and Folders; the app will not loop prompts.",
-    ]);
+/**
+ * Paint the coach-tip strip or hide it. The app owns the lifecycle and button
+ * handlers; this only reflects the current step and pointer target.
+ * @param {{ index?: number, hidden?: boolean }} options
+ */
+export function renderCoachTips({ index = 0, hidden = false } = {}) {
+  const strip = document.getElementById("coach-tips");
+  if (!strip) return;
+  if (hidden) {
+    strip.hidden = true;
+    strip.dataset.tip = "";
+    return;
   }
-  const list = document.createElement("dl");
-  list.className = "first-run__points";
-  for (const [title, text] of points) {
-    const term = document.createElement("dt");
-    term.textContent = title;
-    const detail = document.createElement("dd");
-    detail.textContent = text;
-    list.append(term, detail);
+  const clamped = Math.max(0, Math.min(COACH_TIPS.length - 1, index));
+  const tip = COACH_TIPS[clamped];
+  strip.hidden = false;
+  strip.dataset.tip = tip.target;
+  const step = document.getElementById("coach-tips-step");
+  if (step) step.textContent = `${clamped + 1} of ${COACH_TIPS.length}`;
+  const text = document.getElementById("coach-tips-text");
+  if (text) text.textContent = tip.text;
+  const next = document.getElementById("btn-coach-next");
+  if (next) {
+    next.textContent = clamped === COACH_TIPS.length - 1 ? "Done" : "Next";
   }
-  body.appendChild(list);
-
-  const note = document.createElement("p");
-  note.className = "first-run__note";
-  note.textContent =
-    "You can change the initial depth, filters, trash confirmation, and animations later in Settings.";
-  body.appendChild(note);
-
-  openSheet({
-    title: "Welcome to FoldGraph",
-    body,
-    footer: [
-      sheetButton("Continue", { primary: true, onClick: () => closeSheet() }),
-    ],
-    dismissible: true,
-    onDismiss: finish,
-  });
 }
 
 /* -------------------------------------------------------- shortcut sheet */
