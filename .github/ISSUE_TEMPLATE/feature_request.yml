@@ -1,0 +1,66 @@
+name: Feature request
+description: Suggest a new feature or improvement for FoldGraph
+title: "[Feature]: "
+labels:
+  - kind/feature
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for sharing an idea. Please search existing issues first and check the
+        [product brief](https://github.com/rahulkodes/foldgraph/blob/main/docs/design/PROMPT.md)
+        and [contributing guide](https://github.com/rahulkodes/foldgraph/blob/main/CONTRIBUTING.md).
+  - type: checkboxes
+    id: preflight
+    attributes:
+      label: Before submitting
+      options:
+        - label: I searched existing issues and this request is not already covered.
+          required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or motivation
+      description: What problem are you trying to solve? Who does it affect?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe the behavior or interface you would like to see.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Workarounds or other designs you considered.
+    validations:
+      required: false
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Graph and renderer UI
+        - Rust core (scan, plan, apply, undo)
+        - Agent adapter / command surface
+        - Documentation and tooling
+        - Repository / CI
+    validations:
+      required: true
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context
+      description: Mockups, screenshots, links, or edge cases that matter.
+    validations:
+      required: false
+  - type: checkboxes
+    id: contribution
+    attributes:
+      label: Contribution
+      options:
+        - label: I would be willing to open a pull request for this.
+          required: false

@@ -1,5 +1,7 @@
 # FoldGraph
 
+[![CI](https://github.com/rahulkodes/foldgraph/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/rahulkodes/foldgraph/actions/workflows/ci.yml)
+
 A cross-platform desktop app that turns a folder into an interactive directory graph. Open a
 folder, see its hierarchy as foldable directory branches, and reorganize files directly from the
 graph — drag to move or copy, rename, create folders, and undo.
@@ -281,8 +283,8 @@ recommended; the identifier is a release requirement here and is kept intentiona
 
 ## Verify
 
-Run from `src-tauri/` (the Cargo project root). These are the CI-ready commands; there is no npm
-step:
+Run from `src-tauri/` (the Cargo project root). These are the CI-ready commands; there is no
+`npm install` step:
 
 ```bash
 cd src-tauri
@@ -292,10 +294,11 @@ cargo test
 APPLE_SIGNING_IDENTITY="-" cargo tauri build   # macOS; omit the variable on Windows/Linux
 ```
 
-Run the pure layout regression test from the repository root:
+Run the pure layout regression test from the repository root (`npm run test:layout` is the
+package script; it is equivalent to `node --test scripts/layout-test.mjs`):
 
 ```bash
-node --test scripts/layout-test.mjs
+npm run test:layout
 ```
 
 Tests create temporary trees only; they never touch real user folders. The renderer has no
@@ -793,6 +796,24 @@ calls; and folding the root keeps its own card and camera still.
   symlink escapes, and missing roots are rejected. `open_path` never opens an escaping link.
 - Names and paths are inserted with `textContent`, never `innerHTML`.
 - Filenames are treated as untrusted data; chrome icons are static markup.
+
+## Contributing
+
+Contributions are welcome once the licence is confirmed with the owner. Read
+[`CONTRIBUTING.md`](CONTRIBUTING.md) for prerequisites, local development, verification commands,
+commit and DCO sign-off rules, and the pull request checklist. [`GOVERNANCE.md`](GOVERNANCE.md)
+maps the Contributor, Triager, Committer, and Maintainer roles to GitHub repository permissions
+and explains how to move up. Open issues and pull requests with the
+[issue templates](.github/ISSUE_TEMPLATE/) and
+[pull request template](.github/PULL_REQUEST_TEMPLATE.md).
+
+## Community
+
+- [`CODE_OF_CONDUCT.md`](.github/CODE_OF_CONDUCT.md) — Contributor Covenant 2.1; report concerns
+  to rahulkumawat945@gmail.com.
+- [`SECURITY.md`](.github/SECURITY.md) — report vulnerabilities privately through
+  [GitHub Security Advisories](https://github.com/rahulkodes/foldgraph/security/advisories/new).
+- [`GOVERNANCE.md`](GOVERNANCE.md) — roles, permissions, and how decisions are made.
 
 ## Source material
 

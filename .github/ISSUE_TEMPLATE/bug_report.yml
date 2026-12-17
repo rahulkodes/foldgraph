@@ -1,0 +1,83 @@
+name: Bug report
+description: Report a problem with FoldGraph
+title: "[Bug]: "
+labels:
+  - kind/bug
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for taking the time to report a bug. Please search existing issues first, and do
+        not use this form for security vulnerabilities — see our [security policy](https://github.com/rahulkodes/foldgraph/blob/main/.github/SECURITY.md).
+  - type: checkboxes
+    id: preflight
+    attributes:
+      label: Before submitting
+      options:
+        - label: I searched existing issues and this problem has not been reported.
+          required: true
+        - label: I am running the latest `main` or a current release build.
+          required: true
+  - type: input
+    id: version
+    attributes:
+      label: FoldGraph version
+      description: Version shown in the app or `package.json` (for example `0.1.0`), plus the commit if building from source.
+      placeholder: 0.1.0
+    validations:
+      required: true
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform
+      options:
+        - macOS
+        - Windows
+        - Linux
+    validations:
+      required: true
+  - type: input
+    id: platform-details
+    attributes:
+      label: OS and architecture
+      placeholder: macOS 14.5, Apple Silicon (aarch64)
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Include the folder structure or a minimal reproducer if the bug depends on one.
+      placeholder: |
+        1. Open a folder containing ...
+        2. Drag ... onto ...
+        3. Observe ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      description: Include the exact error message or toast text if there is one.
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Screenshots, recordings, or logs
+      description: Drag files here or paste relevant log output. Remove personal paths and other sensitive data first.
+    validations:
+      required: false
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context
+      description: Anything else that might help, such as whether it happens on a fresh app-data directory or only with certain folder contents.
+    validations:
+      required: false
