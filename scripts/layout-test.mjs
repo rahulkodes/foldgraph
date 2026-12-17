@@ -43,6 +43,7 @@ import {
   viewportRectForItem,
   worldBoxToViewport,
 } from "../src/graph.js";
+import { formatRelativeTime } from "../src/format.js";
 import * as store from "../src/store.js";
 
 function node(path, kind = "folder", name = null, extra = {}) {
@@ -1553,4 +1554,70 @@ test("collapsing moves a shift anchor that was inside the subtree", () => {
 
   store.remapSelectionAfterCollapse("/test/Work");
   assert.equal(store.state.selectionAnchor, "/test/Work");
+});
+
+test("an empty folder note says so and offers New Folder", () => {
+  const empty = group("/test/Empty", 1, []);
+  empty.listing = { loaded: true, error: null };
+  empty.total = 0;
+  const note = noteFor(empty);
+  assert.equal(note.kind, "empty");
+  assert.equal(note.text, "This folder is empty");
+  assert.equal(note.retry, false);
+  assert.equal(note.newFolder, true);
+});
+
+test("permission and error notes stay retryable while filtered/loading stay intact", () => {
+  const denied = group("/test/Private", 1, []);
+  denied.listing = { loaded: false, error: "list_children: Permission denied" };
+  denied.error = "list_children: Permission denied";
+  const permission = noteFor(denied);
+  assert.equal(permission.kind, "permission");
+  assert.equal(permission.text, "Permission denied");
+  assert.equal(permission.retry, true);
+  assert.equal(permission.newFolder, undefined);
+
+  const missing = group("/test/Gone", 1, []);
+  missing.listing = { loaded: false, error: "list_children: path does not exist" };
+  missing.error = "list_children: path does not exist";
+  assert.equal(noteFor(missing).retry, true);
+
+  const filtered = group("/test/Many", 1, []);
+  filtered.listing = { loaded: true, error: null };
+  filtered.total = 12;
+  const filteredNote = noteFor(filtered);
+  assert.equal(filteredNote.kind, "filtered");
+  assert.equal(filteredNote.text, "No items match the filters");
+  assert.equal(filteredNote.retry, false);
+  assert.equal(filteredNote.newFolder, undefined);
+
+  const loading = group("/test/Loading", 1, []);
+  loading.listing = { loaded: false, error: null };
+  loading.loading = true;
+  const loadingNote = noteFor(loading);
+  assert.equal(loadingNote.kind, "loading");
+  assert.equal(loadingNote.text, "Loading…");
+
+  const notLoaded = group("/test/Idle", 1, []);
+  notLoaded.listing = { loaded: false, error: null };
+  const notLoadedNote = noteFor(notLoaded);
+  assert.equal(notLoadedNote.text, "Not loaded");
+  assert.equal(notLoadedNote.retry, true);
+});
+
+test("formatRelativeTime formats recents against a fixed clock", () => {
+  const now = new Date(2026, 11, 18, 12, 0, 0).getTime();
+  const seconds = (ms) => Math.floor(ms / 1000);
+  assert.equal(formatRelativeTime(seconds(now - 20_000), now), "Just now");
+  assert.equal(formatRelativeTime(seconds(now - 5 * 60_000), now), "5m ago");
+  assert.equal(formatRelativeTime(seconds(now - 3 * 3_600_000), now), "3h ago");
+  assert.equal(formatRelativeTime(seconds(now - 2 * 86_400_000), now), "2d ago");
+  assert.equal(formatRelativeTime(seconds(now - 30 * 86_400_000), now), "Nov 18");
+  assert.equal(
+    formatRelativeTime(seconds(new Date(2025, 5, 4, 12, 0, 0).getTime()), now),
+    "Jun 4, 2025",
+  );
+  assert.equal(formatRelativeTime(0, now), "");
+  assert.equal(formatRelativeTime(undefined, now), "");
+  assert.equal(formatRelativeTime(seconds(now + 60_000), now), "Just now");
 });

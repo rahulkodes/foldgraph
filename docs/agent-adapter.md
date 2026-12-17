@@ -41,9 +41,17 @@ Arguments and return values are camelCase on the wire. Failures are `Err(String)
 | `root_settings` | `rootId` | `RootSettings` |
 | `set_root_automation` | `rootId`, `enabled` | `RootSettings` |
 | `stop_plan` | `planId` | — (asks a running apply to stop after the current step) |
+| `create_sample_workspace` | `reset` (optional boolean, default `false`) | `RootInfo`; creates/reuses `<app data>/FoldGraph Sample/`, opens it, and records a recent |
+| `remove_recent` | `path` | Updated `RootInfo[]`; removes one recents entry and clears the launch pointer if it matched, never closing an open root |
 
 Discovery helpers the adapter can reuse: `app_info`, `recents`, `current_root`, `pick_folder`,
 `node_details`, `get_icon`, `reveal`, `open_path`, `reveal_trash`, `next_available_name`.
+`create_sample_workspace` is for first-run onboarding: it takes no path or secret, writes only a
+deterministic 84-node synthetic tree under `<app data>/FoldGraph Sample/` (below the 90-node
+cap), never creates symlinks or writes outside app data, is idempotent without clobbering a
+non-empty existing sample, and only replaces that exact verified directory when `reset: true` is
+explicit (a symlink target is refused). `remove_recent` only edits `recents.json` and never closes
+an attached root, so the session graph stays usable.
 
 Every path argument is resolved inside the open root (`path_safety.rs`): absolute paths, `..`,
 symlink escapes, the root itself for mutations, and unreadable directories are rejected. The
@@ -250,8 +258,10 @@ system Trash.
 - **Approval is the trust boundary.** The Tauri bridge is trusted; the renderer is not given a
   filesystem API. An adapter that hands `user` approval to an automated decision has bypassed the
   product's approval semantics even though the command would accept it.
-- **App data only.** Journal and settings files live under the app data directory, never next to
-  user files. Errors are strings; logs stay local.
+- **App data only.** Journal, settings, recents, window state, and the onboarding sample workspace
+  live under the app data directory, never next to user files. The sample command takes no path
+  argument, refuses symlink targets, and writes only below `<app data>/FoldGraph Sample/`. Errors
+  are strings; logs stay local.
 
 ## Example client flow
 

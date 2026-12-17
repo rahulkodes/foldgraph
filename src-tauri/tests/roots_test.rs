@@ -3,7 +3,17 @@ mod fixtures;
 use std::fs;
 
 use fixtures::{build_small_tree, TestDir};
+use foldgraph::core::settings::SettingsPatch;
 use foldgraph::state::AppState;
+
+fn enable_reopen_last_root(state: &AppState) {
+    state
+        .update_settings(SettingsPatch {
+            reopen_last_root: Some(true),
+            ..SettingsPatch::default()
+        })
+        .expect("enable reopenLastRoot");
+}
 
 #[test]
 fn opens_lists_snapshots_and_closes_a_temp_root() {
@@ -51,9 +61,11 @@ fn recents_are_capped_and_the_last_root_reopens_on_launch() {
         base.path().join("root-10").to_string_lossy()
     );
     assert!(!recents.iter().any(|info| info.path.ends_with("root-0")));
+    enable_reopen_last_root(&state);
     drop(state);
 
-    // A fresh launch re-attaches the last root without touching recents.
+    // A fresh launch re-attaches the last root without touching recents when
+    // the opt-in setting is enabled.
     let relaunched = AppState::new(data.path());
     let recents = relaunched.recents();
     assert_eq!(recents.len(), 10);
@@ -87,6 +99,7 @@ fn closing_the_last_root_stops_launch_reopen() {
     let data = TestDir::new("close-last-appdata");
     let state = AppState::new(data.path());
     let info = state.open_root(tree.path()).expect("open");
+    enable_reopen_last_root(&state);
     state.close_root(&info.root_id).expect("close");
     drop(state);
 
@@ -97,6 +110,37 @@ fn closing_the_last_root_stops_launch_reopen() {
         relaunched.list_children(&recents[0].root_id, "").is_err(),
         "closed root must not be auto-opened"
     );
+}
+
+#[test]
+fn reopen_last_root_defaults_off_and_keeps_welcome() {
+    let tree = TestDir::new("reopen-default");
+    let data = TestDir::new("reopen-default-appdata");
+    let state = AppState::new(data.path());
+    let info = state.open_root(tree.path()).expect("open");
+    assert_eq!(state.recents().len(), 1);
+    drop(state);
+
+    // Default launch: lastRoot is still recorded in recents.json and the
+    // recent entry is listed, but the root is not attached or canonicalized.
+    let relaunched = AppState::new(data.path());
+    assert!(relaunched.current_root().is_none());
+    assert!(relaunched.list_children(&info.root_id, "").is_err());
+    let recents = relaunched.recents();
+    assert_eq!(recents.len(), 1);
+    assert_eq!(recents[0].path, info.path);
+    let recents_json = fs::read_to_string(data.path().join("recents.json")).expect("recents");
+    assert!(recents_json.contains(&info.root_id));
+
+    // Enabling the opt-in makes the next launch re-attach the last root.
+    enable_reopen_last_root(&relaunched);
+    drop(relaunched);
+    let reopened = AppState::new(data.path());
+    let current = reopened.current_root().expect("last root reattached");
+    assert_eq!(current.root_id, info.root_id);
+    reopened
+        .list_children(&current.root_id, "")
+        .expect("reattached root is usable");
 }
 
 #[test]
@@ -128,6 +172,7 @@ fn current_root_is_the_reattached_last_root() {
     let current = state.current_root().expect("current root");
     assert_eq!(current.root_id, info.root_id);
     assert_eq!(current.path, info.path);
+    enable_reopen_last_root(&state);
     drop(state);
 
     let relaunched = AppState::new(data.path());
@@ -152,6 +197,7 @@ fn closing_the_last_root_clears_current_root() {
     let data = TestDir::new("current-close-appdata");
     let state = AppState::new(data.path());
     let info = state.open_root(tree.path()).expect("open");
+    enable_reopen_last_root(&state);
     state.close_root(&info.root_id).expect("close");
     assert!(state.current_root().is_none());
     drop(state);
@@ -159,6 +205,53 @@ fn closing_the_last_root_clears_current_root() {
     let relaunched = AppState::new(data.path());
     assert!(relaunched.current_root().is_none());
     assert!(relaunched.list_children(&info.root_id, "").is_err());
+}
+
+#[test]
+fn remove_recent_drops_one_entry_and_never_closes_the_open_root() {
+    let first = TestDir::new("remove-recent-first");
+    let second = TestDir::new("remove-recent-second");
+    let data = TestDir::new("remove-recent-appdata");
+    let state = AppState::new(data.path());
+
+    let first_info = state.open_root(first.path()).expect("open first");
+    let second_info = state.open_root(second.path()).expect("open second");
+    assert_eq!(state.recents().len(), 2);
+    enable_reopen_last_root(&state);
+
+    // Removing the launch root clears the launch pointer but keeps it open
+    // for this session.
+    let remaining = state
+        .remove_recent(&second_info.path)
+        .expect("remove recent");
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].path, first_info.path);
+    assert!(
+        state.current_root().is_none(),
+        "removing the matching recent clears the launch pointer"
+    );
+    assert!(
+        state.list_children(&second_info.root_id, "").is_ok(),
+        "the open root stays attached"
+    );
+    assert!(
+        state
+            .remove_recent("/no/such/path")
+            .expect("unknown recent")
+            .len()
+            == 1,
+        "removing an absent path is a no-op"
+    );
+    drop(state);
+
+    let relaunched = AppState::new(data.path());
+    assert_eq!(relaunched.recents().len(), 1);
+    assert_eq!(relaunched.recents()[0].path, first_info.path);
+    assert!(
+        relaunched.current_root().is_none(),
+        "the removed launch pointer stays cleared after restart"
+    );
+    assert!(relaunched.list_children(&second_info.root_id, "").is_err());
 }
 
 #[test]

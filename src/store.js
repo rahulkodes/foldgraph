@@ -64,7 +64,7 @@ export const state = {
   /**
    * Persisted app preferences. `app.js` loads these from Rust before the first
    * scan; the sheet writes them straight back through `update_settings`.
-   * @type {{ defaultDepth: number, focusDepth: number, loadBatchSize: number, showFiles: boolean, showHidden: boolean, confirmTrash: boolean, animations: boolean, firstRunComplete: boolean, minimapVisible: boolean | null }}
+   * @type {{ defaultDepth: number, focusDepth: number, loadBatchSize: number, showFiles: boolean, showHidden: boolean, confirmTrash: boolean, animations: boolean, firstRunComplete: boolean, tipsComplete: boolean, reopenLastRoot: boolean, minimapVisible: boolean | null }}
    */
   settings: {
     defaultDepth: 10,
@@ -75,6 +75,8 @@ export const state = {
     confirmTrash: true,
     animations: true,
     firstRunComplete: false,
+    tipsComplete: false,
+    reopenLastRoot: false,
     minimapVisible: null,
   },
   search: "",
@@ -92,6 +94,8 @@ export const state = {
   resolvedTheme: "light",
   /** @type {{ kind: "missing" | "permission" | "error", message: string, area?: string, actions?: { label: string, primary?: boolean, onClick: () => void }[] } | null} */
   banner: null,
+  /** Inline failure for one recent root on Welcome/sidebar. @type {{ path: string, message: string } | null} */
+  recentError: null,
   /** Directories whose automatic refresh is paused after a permission failure. @type {Set<string>} */
   blocked: new Set(),
   status: "Starting…",
@@ -112,6 +116,11 @@ export function setStatus(status) {
 /** @param {any[]} recents */
 export function setRecents(recents) {
   state.recents = Array.isArray(recents) ? recents : [];
+}
+
+/** @param {{ path: string, message: string } | null} error */
+export function setRecentError(error) {
+  state.recentError = error?.path ? { path: error.path, message: error.message ?? "" } : null;
 }
 
 /**
@@ -136,6 +145,7 @@ export function setRoot(root) {
   state.detailsLoading = false;
   state.search = "";
   state.banner = null;
+  state.recentError = null;
   state.blocked = new Set();
   resetSearchState();
   state.nodes.set(root.path, rootNode());
@@ -160,6 +170,7 @@ export function clearRoot() {
   state.detailsLoading = false;
   state.search = "";
   state.banner = null;
+  state.recentError = null;
   state.blocked = new Set();
   resetSearchState();
 }

@@ -243,6 +243,8 @@ fn main() {
             commands::open_root,
             commands::close_root,
             commands::recents,
+            commands::create_sample_workspace,
+            commands::remove_recent,
             commands::current_root,
             commands::list_children,
             commands::search_tree,

@@ -16,9 +16,13 @@ labelled **NodeFinder**. This repository calls it **FoldGraph** (the workspace p
 
 ## Screenshots
 
-The packaged macOS build opening a synthetic fixture (no personal paths or real user files):
+Screenshots use synthetic fixtures only (no personal paths or real user files):
 
-![FoldGraph first-run sheet](docs/screenshots/first-run.png)
+![FoldGraph Welcome screen](docs/screenshots/welcome.png)
+
+![FoldGraph coach tip strip](docs/screenshots/coach-tip.png)
+
+![FoldGraph sample workspace graph](docs/screenshots/sample-graph.png)
 
 ![FoldGraph showing a folder as a directory graph](docs/screenshots/graph.png)
 
@@ -65,9 +69,17 @@ branch-group graph:
   motion or Animations off applies it instantly.
 - Inspector with name, kind, path, size, modified date, permissions, symlink target, Reveal,
   Open, and Copy Path. Folder size is intentionally a placeholder until T4/T6.
-- Welcome state with Open Folder and recents; empty, all-filtered, permission-denied, and
-  root-disappeared states are rendered instead of crashing.
-- Reopening the app restores the last root; closing a root keeps it closed on the next launch.
+- First-run experience (RKS-153): a centred Welcome surface with the product mark, promise, Open
+  Folder…, Try a sample workspace, and recents with relative last-opened times; fresh profiles get
+  three sequential coach tips once after their first root open; empty folders say “This folder is
+  empty” with a New Folder action; permission/error notes have a labeled Retry; missing recents
+  show an inline error plus Remove from recents. The Rust `create_sample_workspace(reset)` command
+  builds a safe, deterministic 84-node tree under the app data dir (nested projects, documents,
+  media, 14-item Downloads, heavy `node_modules`, empty folder, deep chain) and records it as a
+  recent.
+- Launch shows Welcome with recents; `Reopen last folder at launch` in Settings → Startup is
+  opt-in and defaults off (the launch path never scans disk unless enabled). Closing a root keeps
+  it closed on the next launch.
 
 **M2 direct manipulation — delivered (T5).** On top of the read-only graph:
 
@@ -124,9 +136,10 @@ documentation:
   inspector, and root state; Go → Recents is rebuilt whenever the recents list changes.
 - The node context menu keeps the nine T5 actions and adds arrow/Home/End/Enter/Tab/Escape handling.
 - Settings sheet: focus depth 1–20 (default 4), load batch size 1–20 (default 10), show files
-  (on by default), show hidden, confirm before Trash, animations, per-root automation, and reset
-  recents. Initial depth was removed by RKS-62: opening a root always starts at depth 1 and a
-  legacy `defaultDepth` field is accepted but ignored. Values persist to
+  (on by default), show hidden, confirm before Trash, animations, Startup → Reopen last folder at
+  launch (default off), per-root automation, and reset recents. Initial depth was removed by
+  RKS-62: opening a root always starts at depth 1 and a legacy `defaultDepth` field is accepted
+  but ignored. Values persist to
   `app_data_dir/settings.json`; a profile written before settings were versioned is upgraded once
   to `showFiles: true` (RKS-64) and stamped `settingsVersion: 1`, after which the Show files
   toggle wins and persists. Missing fields take the new defaults. Failed writes roll the UI back.
@@ -142,9 +155,10 @@ documentation:
 - Window size and position are saved to `app_data_dir/window-state.json` in physical pixels,
   clamped into a live monitor's work area and never below 800×560, and restored before the first
   frame. Transient minimized/maximized/fullscreen geometry is not saved.
-- A one-time first-run sheet explains what the app reads and writes, that everything stays local,
-  and the macOS folder-permission prompt. The FoldGraph mark replaces the Tauri scaffold icon set;
-  macOS uses the overlay titlebar with a traffic-light inset while Windows/Linux keep native frames.
+- The retired M4 first-run modal sheet was replaced in RKS-153 by the Welcome surface and
+  non-modal coach tips; `firstRunComplete` and `tipsComplete` still persist so existing profiles
+  skip onboarding. The FoldGraph mark replaces the Tauri scaffold icon set; macOS uses the overlay
+  titlebar with a traffic-light inset while Windows/Linux keep native frames.
 
 **M4 packaging and release readiness — delivered (T9).** Installers, release metadata, and the
 packaging runbook:
@@ -365,7 +379,7 @@ with `#[tauri::command(async)]` so filesystem work does not block the webview lo
 | `open_root(path)` | Open an existing folder by path |
 | `close_root(rootId)` | Close a root and clear its launch pointer |
 | `recents` | Most-recent roots, newest first |
-| `current_root` | Root to reopen at launch, or `null` |
+| `current_root` | Root to reopen at launch when `reopenLastRoot` is enabled, or `null` |
 | `list_children(rootId, dir)` *(async)* | One directory's sorted children + entry total |
 | `search_tree(rootId, query, showFiles, showHidden)` *(async)* | Whole-tree name search, 500 matches / 20 levels, skips unreadable directories |
 | `watch_dirs(rootId, dirs)` *(async)* | Replace the watched expanded-directory set; emits `fs-changed` |
@@ -386,8 +400,10 @@ with `#[tauri::command(async)]` so filesystem work does not block the webview lo
 | `journal_tail(limit)` | Newest-first JSONL journal entries, capped at 500 |
 | `root_settings(rootId)` | Automation opt-in for one root |
 | `set_root_automation(rootId, enabled)` | Persist a root's automation opt-in (`settings.json`) |
-| `app_settings()` | Persisted app preferences (depth, filters, trash confirm, animations, first-run) |
+| `app_settings()` | Persisted app preferences (depth, filters, trash confirm, animations, first-run/tips, startup, minimap) |
 | `update_settings(patch)` | Validate and persist a partial preferences update |
+| `create_sample_workspace(reset?)` | Create/reuse the safe synthetic sample under app data and open it as a root |
+| `remove_recent(path)` | Remove one recent entry and clear its launch pointer without closing the open root |
 | `reset_recents()` | Clear recents and the launch pointer without closing the open root |
 | `window_state()` | Saved window geometry, or `null` on first run |
 | `save_window_state(geometry)` | Persist outer window geometry in app data |
@@ -447,9 +463,9 @@ src/                      static renderer, served as-is by Tauri
   graph.js                pure layout + DOM groups + edges + pan/zoom/fit/overview + inline editors
   drag.js                 pointer drag, drop targets, ghost, spring-load, external drop hookup
   ops.js                  plan/conflict/apply/progress flow, undo/redo stacks, refresh
-  ui.js                   welcome, sidebar, breadcrumb, inspector, sheets, context menu, toast
+  ui.js                   welcome, coach tips, sidebar, breadcrumb, inspector, sheets, context menu, toast
   icons.js                inline SVG chrome icons and image fallbacks
-  format.js               bytes, dates, kinds, breadcrumbs, paths, friendly errors
+  format.js               bytes, dates, relative times, kinds, breadcrumbs, paths, friendly errors
   favicon.svg             app mark used by the webview
   theme-boot.js           pre-paint light/dark/system seed from localStorage
 src-tauri/
@@ -466,7 +482,8 @@ src-tauri/
     commands.rs           the Tauri command surface
     core/
       scan.rs             one-level listing + snapshot
-      roots.rs            root registry, recents, last-root reattach
+      roots.rs            root registry, recents, opt-in last-root reattach, remove_recent
+      sample.rs           deterministic synthetic onboarding workspace under app data
       path_safety.rs      root containment, resolve_leaf, recorded external leaves
       inspect.rs          permissions, symlink target, size, modified time
       icons.rs            real OS icons + PNG cache
@@ -503,7 +520,8 @@ Use a temporary folder with nested folders, a few files, `.hidden/`, `Sample.app
    Esc clears the query and highlights.
 5. Toggle files and hidden; select a file and check permissions, size, modified, and Copy Path.
 6. Reveal and Open a file; with a locked folder, confirm the lock badge and permission note.
-7. Cycle light → dark → system and restart; quit and reopen to confirm the last root returns.
+7. Cycle light → dark → system and restart; with Settings → Startup → Reopen last folder at launch
+   enabled the last root returns, and with it off (the default) launch shows Welcome with recents.
 
 ### M2 direct manipulation QA
 
@@ -605,12 +623,20 @@ exercise a clean profile.
    graph reaches one roving tree item (a previewed card's `+N more` pill is also a native button
    stop), and focus returns to the affected node after rename, move, undo, and sheet dismissal.
 4. Settings: reopen a folder and confirm it starts at depth 1; set focus depth 4 and load batch
-   size 2; toggle files, hidden, trash confirmation, and animations; restart and confirm each
-   survives. Confirm the animations toggle stops transitions, and with macOS Reduce Motion on,
-   stops them regardless. Reset recents: the next launch shows the welcome screen with no
-   recents.
-5. First run: with a clean profile the sheet appears once; Continue/Escape/close/outside-click all
-   dismiss it, `settings.json` then has `firstRunComplete: true`, and it never appears again.
+   size 2; toggle files, hidden, trash confirmation, animations, and Startup → Reopen last folder
+   at launch; restart and confirm each survives. Confirm the animations toggle stops transitions,
+   and with macOS Reduce Motion on, stops them regardless. Reset recents: the next launch shows
+   Welcome with no recents.
+5. First run and empty states: with a clean profile launch shows Welcome focused on Open Folder
+   with Try a sample workspace and the 3-bullet what-you-can-do line; keyboard-only (Tab, Enter)
+   opens the sample. The synthetic tree has nested Projects/Website files, 14 Downloads children
+   (5 rows + `+9 more`), heavy `node_modules` warning without auto-listing, an empty folder with
+   “This folder is empty” + New Folder, and a deep chain below `Deep/`. The three coach tips appear
+   once, advance with Next/Done, never block input, respect Reduce Motion/Animations off, and
+   Done persists `tipsComplete: true` + `firstRunComplete: true` so a returning launch skips them.
+   Close the sample → Welcome shows it in recents with a relative time; delete a recent folder
+   and click it → inline error in Welcome and sidebar with Remove from recents. Toggle Startup →
+   Reopen last folder at launch off (default) and confirm launch shows Welcome with recents.
 6. Accessibility: VoiceOver reads tree level/expanded/selected state, the polite announcements for
    selection/move/undo, and assertive errors. Every icon-only control has a name; focus rings are
    visible on toolbar, graph rows, menus, inspector, and sheets; Tab is trapped in sheets.
@@ -774,8 +800,8 @@ _This run predates RKS-62: the current build opens at depth 1, so the load HUD r
 | `APPLE_SIGNING_IDENTITY="-" cargo tauri build` produced `.app` + `.dmg` | Pass |
 | `hdiutil verify` on the DMG | Pass (checksum valid) |
 | App launches from the DMG install and stays alive | Pass |
-| Clean profile shows the welcome state and first-run sheet | Pass (sheet displayed) |
-| Continue dismisses the first-run sheet and persists `firstRunComplete: true` | **Not re-run** — `osascript` has no assistive access (`-1719`) and the session screen was locked (`CGSSessionScreenIsLocked`), so no button click could be delivered. The renderer harness covers the dismissal plus persistence path. |
+| Clean profile shows the welcome state and one-time onboarding (historical pre-RKS-153 run: first-run sheet; now Welcome + coach tips) | Pass (historical sheet displayed); renderer harness covers the RKS-153 Welcome/sample/tips path |
+| Onboarding dismissal persists `firstRunComplete` / `tipsComplete` | **Not re-run in the packaged GUI** — historical run had no assistive access; the renderer harness covers the Welcome, sample open, and coach-tip persistence path. |
 | Seeded fixture opens on launch and renders the graph with real icons, columns, filters, files visible by default, and the RKS-46 load HUD (`Loaded 10 levels`, 32 items / 17 folders) | Pass |
 | `codesign -dv` reports ad-hoc + hardened runtime; `spctl --assess` rejects the ad-hoc app (expected for an unnotarized build) | Pass (ad-hoc only) |
 | `Info.plist` has `com.foldgraph.app`, `0.1.0`, `LSMinimumSystemVersion 14.0`, and all five usage strings | Pass |
@@ -812,8 +838,9 @@ _This run predates RKS-62: the current build opens at depth 1, so the load HUD r
 
 The M2/M3 renderer flows can be replayed in Chromium without a build. The script serves the real
 `src/` modules and stubs the Tauri command bus with plan/apply/undo/journal semantics, including
-returning-user app settings so the M4 first-run sheet stays closed; Playwright is the only peer
-dependency and is not installed by this repository:
+returning-user app settings so onboarding stays closed, plus a `?welcome=1` no-root mode and a
+mock sample workspace for the RKS-153 first-run checks; Playwright is the only peer dependency and
+is not installed by this repository:
 
 ```bash
 PLAYWRIGHT_MODULE=/path/to/node_modules/playwright node scripts/renderer-acceptance.mjs
@@ -831,9 +858,15 @@ selection or the pan/zoom transform; a denied folder shows one Grant Access bann
 focus until Grant Access + focus, and then retries; a missing root shows Locate/Close and Close
 returns to the welcome state.
 
-The M4 checks cover a returning profile (no first-run sheet), a clean `?firstRun=1` profile (sheet
-once, dismissal persisted), the native Settings menu action, the visually hidden live region, and a
-menu filter toggle reaching the settings store.
+The M4 checks cover a returning profile (no first-run modal or coach tips), the native Settings
+menu action, the visually hidden live region, and a menu filter toggle reaching the settings store.
+The RKS-153 checks cover a fresh Welcome (focused primary, two actions, three bullets, Esc no-op,
+Tab order), keyboard-only sample open, the sample graph shape (Downloads 5 rows + `+9 more`,
+empty-folder note + New Folder, heavy `node_modules` guard, nested projects), the three coach tips
+(advance, Done persists `tipsComplete` + `firstRunComplete`, non-blocking clicks, reduced motion
+and animations off, no re-show for returning or `tipsComplete` profiles), Welcome with recents +
+relative time + missing-recent inline error/remove (Welcome and sidebar), Startup toggle
+persistence, and a labeled Retry on permission notes.
 
 The RKS-63 checks cover the five-row preview (`+N more`), selection-driven expansion and its
 ~180 ms height change, restoration when selection leaves, the open-descendant exception, the pill

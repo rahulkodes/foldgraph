@@ -173,25 +173,63 @@
           </div>
 
           <section class="welcome" id="welcome" aria-labelledby="welcome-title">
-            <p class="welcome__eyebrow">Tauri 2 · Rust core · read-only M1</p>
+            <img class="welcome__mark" src="favicon.svg" width="56" height="56" alt="" />
             <h1 class="welcome__title" id="welcome-title">FoldGraph</h1>
-            <p class="welcome__lede">
-              See a folder as an interactive graph. Fold branches, open folders,
-              and read the tree without touching a single file.
+            <p class="welcome__promise">
+              See any folder as a map you can rearrange.
             </p>
             <div class="welcome__actions">
               <button type="button" id="btn-open-welcome" class="button button--primary">
                 <span data-icon="folder-open" data-icon-size="15"></span>
                 <span>Open Folder…</span>
               </button>
+              <button type="button" id="btn-sample-welcome" class="button button--secondary">
+                <span data-icon="map" data-icon-size="15"></span>
+                <span>Try a sample workspace</span>
+              </button>
             </div>
             <p class="welcome__note" id="welcome-runtime" hidden></p>
-            <div class="welcome__recents" id="welcome-recents"></div>
-            <p class="welcome__note">
-              All filesystem access is Rust-side. The renderer only calls named
-              Tauri commands.
-            </p>
+            <div class="welcome__recents" id="welcome-recents" hidden></div>
+            <ul class="welcome__bullets" id="welcome-bullets" aria-label="What you can do">
+              <li><strong>Explore</strong> — open folders and see the shape of your work.</li>
+              <li><strong>Search</strong> — find anything by name with ⌘F.</li>
+              <li><strong>Rearrange</strong> — drag to move or copy, with undo for everything.</li>
+            </ul>
           </section>
+
+          <div
+            class="coach-tips"
+            id="coach-tips"
+            role="region"
+            aria-label="Getting started tips"
+            data-tip="cards"
+            hidden
+          >
+            <span class="coach-tips__pointer" aria-hidden="true"></span>
+            <span class="coach-tips__step" id="coach-tips-step"></span>
+            <span class="coach-tips__text" id="coach-tips-text"></span>
+            <div class="coach-tips__actions">
+              <button
+                type="button"
+                id="btn-coach-skip"
+                class="coach-tips__button coach-tips__button--ghost"
+              >
+                Skip
+              </button>
+              <button type="button" id="btn-coach-next" class="coach-tips__button">
+                Next
+              </button>
+              <button
+                type="button"
+                id="btn-coach-close"
+                class="coach-tips__button coach-tips__button--ghost coach-tips__button--icon"
+                aria-label="Dismiss tips"
+                title="Dismiss tips"
+              >
+                <span data-icon="close" data-icon-size="13"></span>
+              </button>
+            </div>
+          </div>
 
           <div class="banner" id="banner" role="alert" hidden></div>
 

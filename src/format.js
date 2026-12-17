@@ -106,6 +106,49 @@ export function formatDate(timestampSeconds, locale) {
   return `${day} at ${time}`;
 }
 
+const SHORT_MONTHS = [
+  "Jan",
+  "Feb",
+  "Mar",
+  "Apr",
+  "May",
+  "Jun",
+  "Jul",
+  "Aug",
+  "Sep",
+  "Oct",
+  "Nov",
+  "Dec",
+];
+
+/**
+ * A short relative time for recent folders, e.g. "Just now", "5m ago",
+ * "3h ago", "2d ago". Older timestamps show a compact date.
+ * @param {number} timestampSeconds
+ * @param {number} [nowMs] reference clock in milliseconds (tests pass a fixed value)
+ * @returns {string}
+ */
+export function formatRelativeTime(timestampSeconds, nowMs = Date.now()) {
+  const seconds = Number(timestampSeconds);
+  const now = Number(nowMs);
+  if (!Number.isFinite(seconds) || seconds <= 0 || !Number.isFinite(now)) {
+    return "";
+  }
+  const diff = Math.max(0, Math.floor(now / 1000) - Math.floor(seconds));
+  if (diff < 60) return "Just now";
+  if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
+  if (diff < 86400) return `${Math.floor(diff / 3600)}h ago`;
+  if (diff < 604800) return `${Math.floor(diff / 86400)}d ago`;
+
+  const date = new Date(seconds * 1000);
+  if (Number.isNaN(date.getTime())) return "";
+  const reference = new Date(now);
+  const label = `${SHORT_MONTHS[date.getMonth()]} ${date.getDate()}`;
+  return date.getFullYear() === reference.getFullYear()
+    ? label
+    : `${label}, ${date.getFullYear()}`;
+}
+
 /**
  * Truncate a name in the middle, keeping the start and extension visible.
  * @param {string} name

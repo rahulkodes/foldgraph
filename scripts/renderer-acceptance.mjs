@@ -96,6 +96,15 @@ const OTHER = {
 const R = ROOT.path;
 const O = OTHER.path;
 
+const MISSING_PATH = "/Users/tester/removed-folder";
+const SAMPLE_ROOT = {
+  rootId: "root-sample",
+  path: "/Users/tester/Library/Application Support/com.foldgraph.app/FoldGraph Sample",
+  name: "FoldGraph Sample",
+  lastOpenedAt: 1765000100,
+};
+const SP = SAMPLE_ROOT.path;
+
 function node(options) {
   return {
     id: options.path,
@@ -388,6 +397,150 @@ const DOCS_FIXTURE = (() => {
   return fixture;
 })();
 
+/** RKS-153 sample workspace mirror for the mock create_sample_workspace. */
+const SAMPLE_FIXTURE = (() => {
+  const fixture = {};
+  const folder = (parent, name, childCount) =>
+    node({
+      parentId: parent,
+      name,
+      path: `${parent}/${name}`,
+      kind: "folder",
+      hasChildren: true,
+      childCount,
+      size: null,
+    });
+  fixture[SP] = [
+    folder(SP, "Deep", 1),
+    folder(SP, "Documents", 2),
+    folder(SP, "Downloads", 14),
+    folder(SP, "Empty", 0),
+    folder(SP, "Media", 2),
+    node({
+      parentId: SP,
+      name: "node_modules",
+      path: `${SP}/node_modules`,
+      kind: "folder",
+      hasChildren: true,
+      childCount: 22,
+      size: null,
+      heavy: true,
+    }),
+    folder(SP, "Projects", 2),
+    node({ parentId: SP, name: "README.md", path: `${SP}/README.md`, size: 210 }),
+  ];
+  fixture[`${SP}/Deep`] = [folder(`${SP}/Deep`, "Level 2", 1)];
+  let chain = `${SP}/Deep/Level 2`;
+  for (let level = 3; level <= 6; level += 1) {
+    fixture[chain] = [folder(chain, `Level ${level}`, 1)];
+    chain = `${chain}/Level ${level}`;
+  }
+  fixture[chain] = [
+    node({
+      parentId: chain,
+      name: "treasure.md",
+      path: `${chain}/treasure.md`,
+      size: 96,
+    }),
+  ];
+  fixture[`${SP}/Documents`] = [
+    node({
+      parentId: `${SP}/Documents`,
+      name: "Meeting Notes.md",
+      path: `${SP}/Documents/Meeting Notes.md`,
+      size: 80,
+    }),
+    node({
+      parentId: `${SP}/Documents`,
+      name: "Plan.md",
+      path: `${SP}/Documents/Plan.md`,
+      size: 64,
+    }),
+  ];
+  fixture[`${SP}/Downloads`] = [
+    "report.pdf",
+    "screenshot.png",
+    "archive.zip",
+    "installer.dmg",
+    "invoice.pdf",
+    "notes.txt",
+    "dataset.csv",
+    "logo.svg",
+    "deck.key",
+    "budget.xlsx",
+    "photo.jpg",
+    "song.mp3",
+    "backup.tar.gz",
+    "README.txt",
+  ].map((name) =>
+    node({
+      parentId: `${SP}/Downloads`,
+      name,
+      path: `${SP}/Downloads/${name}`,
+      size: 64,
+    }),
+  );
+  fixture[`${SP}/Empty`] = [];
+  fixture[`${SP}/Media`] = [
+    folder(`${SP}/Media`, "Photos", 2),
+    folder(`${SP}/Media`, "Video", 1),
+  ];
+  fixture[`${SP}/Media/Photos`] = [
+    node({
+      parentId: `${SP}/Media/Photos`,
+      name: "sunset.jpg",
+      path: `${SP}/Media/Photos/sunset.jpg`,
+      size: 2048,
+    }),
+    node({
+      parentId: `${SP}/Media/Photos`,
+      name: "beach.png",
+      path: `${SP}/Media/Photos/beach.png`,
+      size: 2048,
+    }),
+  ];
+  fixture[`${SP}/Media/Video`] = [
+    node({
+      parentId: `${SP}/Media/Video`,
+      name: "clip.mp4",
+      path: `${SP}/Media/Video/clip.mp4`,
+      size: 4096,
+    }),
+  ];
+  fixture[`${SP}/node_modules`] = Array.from({ length: 22 }, (_, index) =>
+    node({
+      parentId: `${SP}/node_modules`,
+      name: `module-${String(index + 1).padStart(2, "0")}.js`,
+      path: `${SP}/node_modules/module-${String(index + 1).padStart(2, "0")}.js`,
+      size: 32,
+    }),
+  );
+  fixture[`${SP}/Projects`] = [
+    node({
+      parentId: `${SP}/Projects`,
+      name: "README.md",
+      path: `${SP}/Projects/README.md`,
+      size: 120,
+    }),
+    folder(`${SP}/Projects`, "Website", 2),
+  ];
+  fixture[`${SP}/Projects/Website`] = [
+    node({
+      parentId: `${SP}/Projects/Website`,
+      name: "app.js",
+      path: `${SP}/Projects/Website/app.js`,
+      size: 48,
+    }),
+    node({
+      parentId: `${SP}/Projects/Website`,
+      name: "index.html",
+      path: `${SP}/Projects/Website/index.html`,
+      size: 120,
+    }),
+  ];
+  return fixture;
+})();
+
 /** A 24-level chain so Load more batches and the 20-level cap are exercised. */
 const DEEP_FIXTURE = (() => {
   const fixture = {};
@@ -424,7 +577,12 @@ const DEEP_FIXTURE = (() => {
 })();
 
 /** Fake command bus installed before the app modules run. */
-function installStub({ fixture, ROOT }) {
+function installStub({
+  fixture,
+  ROOT,
+  SAMPLE_ROOT: sampleRoot = null,
+  SAMPLE_FIXTURE: sampleFixture = null,
+}) {
   const LISTING_PAGE = 500;
   const calls = {
     invoke: [],
@@ -437,6 +595,9 @@ function installStub({ fixture, ROOT }) {
     menuStates: [],
     searches: [],
     privacy: 0,
+    sample: [],
+    removeRecents: [],
+    opens: [],
   };
   const listeners = new Map();
   const plans = new Map();
@@ -471,11 +632,29 @@ function installStub({ fixture, ROOT }) {
     animations: true,
     // Tri-state minimap preference: null = automatic (on for >20 cards).
     minimapVisible: null,
-    // The main passes simulate a returning user; `?firstRun=1` exercises the
-    // clean-profile sheet and its dismissal.
+    // The main passes simulate a returning user; `?firstRun=1` exercises a
+    // fresh profile (coach tips), and `?tipsComplete=1` marks the tips done.
     firstRunComplete: !params.has("firstRun"),
+    tipsComplete: params.has("tipsComplete"),
+    reopenLastRoot: params.has("reopenLastRoot"),
     ...(restoredSettings ?? {}),
   };
+  const welcomeMode = params.has("welcome");
+  let currentRoot = welcomeMode ? null : ROOT;
+  let recentsList = welcomeMode
+    ? params.has("recents")
+      ? [
+          ROOT,
+          {
+            rootId: "root-missing",
+            path: "/Users/tester/removed-folder",
+            name: "removed-folder",
+            lastOpenedAt: 1764000000,
+          },
+        ]
+      : []
+    : [ROOT];
+  let sampleInstalled = false;
   let permissionHint = null;
   let planSequence = 0;
   let undoSequence = 0;
@@ -845,11 +1024,60 @@ function installStub({ fixture, ROOT }) {
       case "app_info":
         return { name: "FoldGraph", version: "0.1.0" };
       case "current_root":
-        return ROOT;
+        return currentRoot;
       case "recents":
-        return [ROOT];
-      case "open_root":
+        return [...recentsList];
+      case "create_sample_workspace": {
+        calls.sample.push({ reset: Boolean(args.reset) });
+        if (!sampleRoot || !sampleFixture) {
+          throw new Error("create_sample_workspace: sample fixture missing");
+        }
+        if (!sampleInstalled || args.reset) {
+          for (const [dir, nodes] of Object.entries(sampleFixture)) {
+            dirs[dir] = JSON.parse(JSON.stringify(nodes));
+          }
+          sampleInstalled = true;
+        }
+        recentsList = [
+          { ...sampleRoot },
+          ...recentsList.filter((entry) => entry.path !== sampleRoot.path),
+        ];
+        currentRoot = { ...sampleRoot };
+        return { ...sampleRoot };
+      }
+      case "remove_recent": {
+        calls.removeRecents.push(args.path);
+        recentsList = recentsList.filter((entry) => entry.path !== args.path);
+        return [...recentsList];
+      }
+      case "open_root": {
+        calls.opens.push(args.path);
+        if (!dirs[args.path]) {
+          throw new Error(`open_root: path does not exist: ${args.path}`);
+        }
+        let info = recentsList.find((entry) => entry.path === args.path);
+        if (!info) {
+          const parent = parentOf(args.path);
+          const entry = (dirs[parent] ?? []).find(
+            (item) => item.path === args.path,
+          );
+          info = {
+            rootId: `root-${args.path.slice(args.path.lastIndexOf("/") + 1)}`,
+            path: args.path,
+            name: entry?.name ?? baseName(args.path),
+            lastOpenedAt: 1765000200,
+          };
+        }
+        recentsList = [
+          { ...info },
+          ...recentsList.filter((entry) => entry.path !== args.path),
+        ];
+        currentRoot = { ...info };
+        return { ...info };
+      }
       case "close_root":
+        currentRoot = null;
+        return null;
       case "pick_folder":
       case "reveal":
       case "open_path":
@@ -891,8 +1119,13 @@ function installStub({ fixture, ROOT }) {
           size: 1024,
           modifiedAt: 1765000000,
         };
-      case "get_icon":
-        return "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+      case "get_icon": {
+        const isFolder = Boolean(dirs[args.path]);
+        const svg = isFolder
+          ? '<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 24 24"><path d="M2 6.5A2.5 2.5 0 0 1 4.5 4h4.4c.7 0 1.3.3 1.8.8l1.7 1.7h7.1A2.5 2.5 0 0 1 22 9v9.5A2.5 2.5 0 0 1 19.5 21h-15A2.5 2.5 0 0 1 2 18.5Z" fill="#3B99FC"/><path d="M2 9h20v9.5A2.5 2.5 0 0 1 19.5 21h-15A2.5 2.5 0 0 1 2 18.5Z" fill="#6BB6FF"/></svg>'
+          : '<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 24 24"><path d="M5 2.5h8.5L19 8v13.5H5Z" fill="#E8E8ED"/><path d="M13.5 2.5 19 8h-5.5Z" fill="#B7B7BE"/><path d="M5 2.5h8.5L19 8v13.5H5Z" fill="none" stroke="#8E8E93" stroke-width="1.4" stroke-linejoin="round"/></svg>';
+        return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+      }
       case "plan_ops": {
         const plan = planOps(args.rootId, args.ops);
         plans.set(plan.planId, plan);
@@ -954,6 +1187,8 @@ function installStub({ fixture, ROOT }) {
         }
         return { ...settings };
       case "reset_recents":
+        recentsList = [];
+        currentRoot = null;
         return null;
       case "set_menu_state":
         calls.menuStates.push(args.state);
@@ -2337,14 +2572,16 @@ async function runPass(deviceScaleFactor) {
     ),
   );
 
-  // M4: a returning profile has no first-run sheet, the native menu action
-  // reaches the Settings sheet, and a menu toggle persists through the bus.
+  // M4/RKS-153: a returning profile has no first-run modal or coach tips, the
+  // native menu action reaches the Settings sheet, and a menu toggle persists
+  // through the bus.
   check(
-    `${prefix}: returning profile skips the first-run sheet`,
+    `${prefix}: returning profile skips the first-run modal and coach tips`,
     await page.evaluate(
       () =>
         document.getElementById("sheet-layer")?.hidden === true &&
-        window.foldgraph.state.settings.firstRunComplete === true,
+        window.foldgraph.state.settings.firstRunComplete === true &&
+        document.getElementById("coach-tips")?.hidden === true,
     ),
   );
   check(
@@ -2372,12 +2609,15 @@ async function runPass(deviceScaleFactor) {
     selects: [...document.querySelectorAll(".settings-select")].map(
       (select) => select.options.length,
     ),
+    sections: [...document.querySelectorAll(".settings-section__title")].map(
+      (heading) => heading.textContent,
+    ),
     rows: [...document.querySelectorAll(".settings-row__label")].map(
       (label) => label.textContent,
     ),
   }));
   check(
-    `${prefix}: native Settings menu opens the view controls (two 1–20 selects, no initial depth)`,
+    `${prefix}: native Settings menu opens the view controls (two 1–20 selects, no initial depth, Startup section)`,
     settingsView.title === "Settings" &&
       settingsView.selects.length === 2 &&
       settingsView.selects.every((count) => count === 20) &&
@@ -2385,7 +2625,11 @@ async function runPass(deviceScaleFactor) {
       settingsView.rows.some((label) => label === "Focus depth") &&
       settingsView.rows.some((label) => label === "Load batch size") &&
       settingsView.rows.some((label) => label === "Show files") &&
-      settingsView.rows.some((label) => label === "Confirm before moving to Trash"),
+      settingsView.rows.some((label) => label === "Confirm before moving to Trash") &&
+      settingsView.sections.includes("Startup") &&
+      settingsView.rows.some(
+        (label) => label === "Reopen last folder at launch",
+      ),
     settingsView,
   );
   await page.keyboard.press("Escape");
@@ -2413,39 +2657,893 @@ async function runPass(deviceScaleFactor) {
   );
   await page.evaluate(() => window.__emit("menu-action", { id: "view.showFiles" }));
 
-  // M4 first run: a clean profile shows the sheet exactly once and dismissal
-  // writes firstRunComplete, so the same profile stops showing it.
-  const firstRunPage = await browser.newPage({
+  // RKS-153: a fresh profile lands on Welcome, can open the sample workspace
+  // by keyboard, learns the three coach tips once, and returns to Welcome with
+  // a recent root after closing.
+  const welcomePage = await browser.newPage({
     viewport: { width: 1600, height: 1000 },
     deviceScaleFactor,
   });
-  await firstRunPage.addInitScript(installStub, { fixture: FIXTURE, ROOT });
-  await firstRunPage.goto(`http://127.0.0.1:${port}/index.html?firstRun=1`);
-  await firstRunPage.waitForSelector(".first-run", { timeout: 10000 });
-  check(
-    `${prefix}: clean profile shows the first-run sheet`,
-    await firstRunPage.evaluate(
-      () =>
-        document.getElementById("sheet-layer")?.hidden === false &&
-        document.getElementById("sheet-title")?.textContent ===
-          "Welcome to FoldGraph",
-    ),
+  await welcomePage.addInitScript(installStub, {
+    fixture: FIXTURE,
+    ROOT,
+    SAMPLE_ROOT,
+    SAMPLE_FIXTURE,
+  });
+  await welcomePage.goto(
+    `http://127.0.0.1:${port}/index.html?welcome=1&firstRun=1&defaults=1`,
   );
-  await firstRunPage.click('#sheet-footer button:has-text("Continue")');
-  await firstRunPage.waitForFunction(
-    () => document.getElementById("sheet-layer")?.hidden === true,
+  await welcomePage.waitForSelector("#welcome", { timeout: 10000 });
+  await welcomePage.waitForFunction(
+    () => document.getElementById("btn-open-welcome") === document.activeElement,
     undefined,
     { timeout: 5000 },
   );
-  await firstRunPage.waitForTimeout(200);
-  const firstRunSettings = await firstRunPage.evaluate(() =>
-    window.__TAURI__.core.invoke("app_settings"),
+  const freshWelcome = await welcomePage.evaluate(() => {
+    const open = document.getElementById("btn-open-welcome");
+    const sample = document.getElementById("btn-sample-welcome");
+    const bullets = document.getElementById("welcome-bullets");
+    return {
+      view: window.foldgraph.state.view,
+      root: window.foldgraph.state.root,
+      welcomeHidden: document.getElementById("welcome").hidden,
+      activeId: document.activeElement?.id ?? null,
+      openLabel: open?.textContent?.trim() ?? "",
+      sampleLabel: sample?.textContent?.trim() ?? "",
+      openDisabled: open?.disabled ?? null,
+      sampleDisabled: sample?.disabled ?? null,
+      mark: document.querySelector(".welcome__mark")?.getAttribute("src") ?? "",
+      title: document.getElementById("welcome-title")?.textContent ?? "",
+      promise:
+        document.querySelector(".welcome__promise")?.textContent?.trim() ?? "",
+      bulletsHidden: bullets?.hidden ?? null,
+      bulletCount: bullets?.querySelectorAll("li").length ?? 0,
+      bulletText: bullets?.textContent ?? "",
+      recentsHidden: document.getElementById("welcome-recents")?.hidden ?? null,
+      sheetHidden: document.getElementById("sheet-layer")?.hidden ?? null,
+    };
+  });
+  check(
+    `${prefix}: RKS-153 fresh profile shows Welcome focused on Open Folder with two actions and three bullets`,
+    freshWelcome.view === "welcome" &&
+      freshWelcome.root === null &&
+      freshWelcome.welcomeHidden === false &&
+      freshWelcome.activeId === "btn-open-welcome" &&
+      freshWelcome.openLabel.includes("Open Folder…") &&
+      freshWelcome.sampleLabel.includes("Try a sample workspace") &&
+      freshWelcome.openDisabled === false &&
+      freshWelcome.sampleDisabled === false &&
+      freshWelcome.mark.includes("favicon.svg") &&
+      freshWelcome.title === "FoldGraph" &&
+      freshWelcome.promise === "See any folder as a map you can rearrange." &&
+      freshWelcome.bulletsHidden === false &&
+      freshWelcome.bulletCount === 3 &&
+      freshWelcome.bulletText.includes("Explore") &&
+      freshWelcome.bulletText.includes("Search") &&
+      freshWelcome.bulletText.includes("Rearrange") &&
+      freshWelcome.bulletText.includes("undo") &&
+      freshWelcome.recentsHidden === true &&
+      freshWelcome.sheetHidden === true,
+    freshWelcome,
+  );
+  if (SCREENSHOT_DIR && deviceScaleFactor === 1) {
+    fs.mkdirSync(SCREENSHOT_DIR, { recursive: true });
+    await welcomePage.screenshot({
+      path: path.join(SCREENSHOT_DIR, "rks-153-welcome.png"),
+    });
+  }
+  await welcomePage.keyboard.press("Escape");
+  await welcomePage.waitForTimeout(80);
+  const welcomeEsc = await welcomePage.evaluate(() => ({
+    view: window.foldgraph.state.view,
+    root: window.foldgraph.state.root,
+    welcomeHidden: document.getElementById("welcome")?.hidden,
+    activeId: document.activeElement?.id ?? null,
+  }));
+  await welcomePage.keyboard.press("Tab");
+  const tabForward = await welcomePage.evaluate(
+    () => document.activeElement?.id ?? null,
+  );
+  await welcomePage.keyboard.press("Shift+Tab");
+  const tabBack = await welcomePage.evaluate(
+    () => document.activeElement?.id ?? null,
   );
   check(
-    `${prefix}: first-run dismissal persists firstRunComplete`,
-    firstRunSettings.firstRunComplete === true,
+    `${prefix}: RKS-153 Esc is a no-op on Welcome and Tab moves between the two actions`,
+    welcomeEsc.view === "welcome" &&
+      welcomeEsc.root === null &&
+      welcomeEsc.welcomeHidden === false &&
+      welcomeEsc.activeId === "btn-open-welcome" &&
+      tabForward === "btn-sample-welcome" &&
+      tabBack === "btn-open-welcome",
+    { welcomeEsc, tabForward, tabBack },
   );
-  await firstRunPage.close();
+
+  // Keyboard-only sample open: Tab to Try a sample workspace and press Enter.
+  await welcomePage.keyboard.press("Tab");
+  await welcomePage.keyboard.press("Enter");
+  await welcomePage.waitForSelector(`.dir-group[data-path="${SP}"]`, {
+    timeout: 15000,
+  });
+  await welcomePage.waitForTimeout(400);
+  const sampleOpened = await welcomePage.evaluate((root) => ({
+    rootPath: window.foldgraph.state.root?.path ?? null,
+    view: window.foldgraph.state.view,
+    sampleCalls: window.__TAURI_CALLS__.sample,
+    recents: window.foldgraph.state.recents.map((entry) => entry.path),
+    tipHidden: document.getElementById("coach-tips")?.hidden,
+    tipText: document.getElementById("coach-tips-text")?.textContent ?? "",
+    tipStep: document.getElementById("coach-tips-step")?.textContent ?? "",
+    tipData: document.getElementById("coach-tips")?.dataset.tip ?? "",
+    rootPreview: (() => {
+      const body = document.querySelector(
+        `.dir-group[data-path="${root}"] > .dir-group__body`,
+      );
+      return {
+        rows: body ? body.querySelectorAll(":scope > .file-row").length : -1,
+        more:
+          body?.querySelector(":scope > .group-more")?.textContent ?? null,
+      };
+    })(),
+  }), SP);
+  check(
+    `${prefix}: RKS-153 keyboard-only sample open calls create_sample_workspace(reset:false) and shows tip 1`,
+    sampleOpened.rootPath === SP &&
+      sampleOpened.view === "graph" &&
+      sampleOpened.sampleCalls.length === 1 &&
+      sampleOpened.sampleCalls[0].reset === false &&
+      sampleOpened.recents[0] === SP &&
+      sampleOpened.tipHidden === false &&
+      sampleOpened.tipText ===
+        "Click a folder to open it — cards show 5 rows until selected." &&
+      sampleOpened.tipStep === "1 of 3" &&
+      sampleOpened.tipData === "cards" &&
+      sampleOpened.rootPreview.rows === 5 &&
+      sampleOpened.rootPreview.more === "+3 more",
+    sampleOpened,
+  );
+
+  // Sample graph shape: Downloads previews 5 rows + 9 more, the empty folder
+  // shows the calm note + New Folder action, node_modules warns without a
+  // listing, and nested project folders open. Clicks also prove the tip strip
+  // never blocks input.
+  const clickRow = (target, path) =>
+    target.evaluate((rowPath) => {
+      document.querySelector(`.file-row[data-path="${rowPath}"]`)?.click();
+    }, path);
+  await clickRow(welcomePage, `${SP}/Downloads`);
+  await welcomePage.waitForSelector(`.dir-group[data-path="${SP}/Downloads"]`, {
+    timeout: 8000,
+  });
+  await clickRow(welcomePage, `${SP}/Empty`);
+  await welcomePage.waitForSelector(`.dir-group[data-path="${SP}/Empty"]`, {
+    timeout: 8000,
+  });
+  await welcomePage.waitForTimeout(320);
+  const sampleShape = await welcomePage.evaluate(
+    ({ root, downloads, empty, heavy }) => {
+      const cardBody = (path) =>
+        document.querySelector(
+          `.dir-group[data-path="${path}"] > .dir-group__body`,
+        );
+      const downloadsBody = cardBody(downloads);
+      const emptyBody = cardBody(empty);
+      return {
+        tipStillVisible: document.getElementById("coach-tips")?.hidden === false,
+        selected: window.foldgraph.state.selected,
+        downloadsRows: downloadsBody
+          ? downloadsBody.querySelectorAll(":scope > .file-row").length
+          : -1,
+        downloadsMore:
+          downloadsBody?.querySelector(":scope > .group-more")?.textContent ??
+          null,
+        emptyNote: emptyBody?.querySelector(".group-note--empty")?.textContent ?? "",
+        emptyNoteText:
+          emptyBody?.querySelector(".group-note--empty .group-note__text")
+            ?.textContent ?? null,
+        emptyNoteFits: (() => {
+          const text = emptyBody?.querySelector(
+            ".group-note--empty .group-note__text",
+          );
+          return text ? text.scrollWidth <= text.clientWidth + 1 : false;
+        })(),
+        newFolderAction:
+          emptyBody?.querySelector(".group-note__new-folder")?.textContent ?? null,
+        rootHasHeavyRow: Boolean(
+          document.querySelector(`.file-row[data-path="${heavy}"]`),
+        ),
+        root,
+      };
+    },
+    {
+      root: SP,
+      downloads: `${SP}/Downloads`,
+      empty: `${SP}/Empty`,
+      heavy: `${SP}/node_modules`,
+    },
+  );
+  check(
+    `${prefix}: RKS-153 sample graph shows Downloads 5 rows +9 more and the empty-folder note without blocking the tip`,
+    sampleShape.tipStillVisible === true &&
+      sampleShape.selected === `${SP}/Empty` &&
+      sampleShape.downloadsRows === 5 &&
+      sampleShape.downloadsMore === "+9 more" &&
+      sampleShape.emptyNoteText === "This folder is empty" &&
+      sampleShape.emptyNoteFits === true &&
+      sampleShape.newFolderAction === "New Folder" &&
+      sampleShape.rootHasHeavyRow === true,
+    sampleShape,
+  );
+
+  // Empty folder note -> New Folder action starts inline editing there.
+  await welcomePage.evaluate((empty) => {
+    document
+      .querySelector(
+        `.dir-group[data-path="${empty}"] .group-note__new-folder`,
+      )
+      ?.click();
+  }, `${SP}/Empty`);
+  await welcomePage.waitForFunction(
+    (empty) =>
+      window.foldgraph.state.editing?.kind === "new" &&
+      window.foldgraph.state.editing?.dir === empty &&
+      document.activeElement?.classList.contains("inline-editor"),
+    `${SP}/Empty`,
+    { timeout: 5000 },
+  );
+  const emptyEditing = await welcomePage.evaluate(() => ({
+    kind: window.foldgraph.state.editing?.kind,
+    dir: window.foldgraph.state.editing?.dir,
+    active: document.activeElement?.classList.contains("inline-editor"),
+  }));
+  await welcomePage.keyboard.press("Escape");
+  await welcomePage.waitForFunction(
+    () => window.foldgraph.state.editing === null,
+    undefined,
+    { timeout: 3000 },
+  );
+  check(
+    `${prefix}: RKS-153 empty folder New Folder action opens the inline editor in that folder`,
+    emptyEditing.kind === "new" &&
+      emptyEditing.dir === `${SP}/Empty` &&
+      emptyEditing.active === true,
+    emptyEditing,
+  );
+
+  // Heavy folder guard: warning + Load all, no listing until requested.
+  const sampleHeavyMark = await welcomePage.evaluate(
+    () => window.__TAURI_CALLS__.lists.length,
+  );
+  await clickRow(welcomePage, `${SP}/node_modules`);
+  await welcomePage.waitForSelector(
+    `.dir-group[data-path="${SP}/node_modules"] .group-note--heavy`,
+    { timeout: 8000 },
+  );
+  await welcomePage.waitForTimeout(260);
+  const sampleHeavy = await welcomePage.evaluate(
+    ({ heavy, mark }) => {
+      const body = document.querySelector(
+        `.dir-group[data-path="${heavy}"] > .dir-group__body`,
+      );
+      const note = body?.querySelector(":scope > .group-note--heavy");
+      return {
+        note: note?.textContent ?? "",
+        action: note?.querySelector(".group-note__action")?.textContent ?? "",
+        listed: window.__TAURI_CALLS__.lists
+          .slice(mark)
+          .map((call) => call.dir)
+          .filter((dir) => dir === heavy),
+      };
+    },
+    { heavy: `${SP}/node_modules`, mark: sampleHeavyMark },
+  );
+  check(
+    `${prefix}: RKS-153 sample node_modules opens as a heavy guard without listing`,
+    sampleHeavy.note.includes("thousands of items") &&
+      sampleHeavy.note.includes("22 items") &&
+      sampleHeavy.action === "Load all" &&
+      sampleHeavy.listed.length === 0,
+    sampleHeavy,
+  );
+
+  // Nested project folders expand through Projects -> Website -> index.html.
+  await clickRow(welcomePage, `${SP}/Projects`);
+  await welcomePage.waitForSelector(`.dir-group[data-path="${SP}/Projects"]`, {
+    timeout: 8000,
+  });
+  await clickRow(welcomePage, `${SP}/Projects/Website`);
+  await welcomePage.waitForSelector(
+    `.dir-group[data-path="${SP}/Projects/Website"]`,
+    { timeout: 8000 },
+  );
+  await welcomePage.waitForSelector(
+    `.file-row[data-path="${SP}/Projects/Website/index.html"]`,
+    { timeout: 5000 },
+  );
+  const sampleNested = await welcomePage.evaluate(
+    ({ website }) => ({
+      websiteCard: Boolean(
+        document.querySelector(`.dir-group[data-path="${website}"]`),
+      ),
+      indexRow: Boolean(
+        document.querySelector(
+          `.file-row[data-path="${website}/index.html"]`,
+        ),
+      ),
+    }),
+    { website: `${SP}/Projects/Website` },
+  );
+  check(
+    `${prefix}: RKS-153 sample tree contains nested project folders and files`,
+    sampleNested.websiteCard && sampleNested.indexRow,
+    sampleNested,
+  );
+  if (SCREENSHOT_DIR && deviceScaleFactor === 1) {
+    await welcomePage.screenshot({
+      path: path.join(SCREENSHOT_DIR, "rks-153-tip.png"),
+    });
+  }
+
+  // Tips advance 1 -> 2 -> 3, Done hides and persists tipsComplete +
+  // firstRunComplete, and the stored settings confirm both flags.
+  await welcomePage.click("#btn-coach-next");
+  await welcomePage.waitForFunction(
+    () =>
+      document.getElementById("coach-tips-text")?.textContent ===
+      "Drag a row to move it; hold ⌥ to copy.",
+    undefined,
+    { timeout: 3000 },
+  );
+  const tip2 = await welcomePage.evaluate(() => ({
+    text: document.getElementById("coach-tips-text").textContent,
+    step: document.getElementById("coach-tips-step").textContent,
+    data: document.getElementById("coach-tips").dataset.tip,
+    next: document.getElementById("btn-coach-next").textContent,
+  }));
+  await welcomePage.click("#btn-coach-next");
+  await welcomePage.waitForFunction(
+    () =>
+      document.getElementById("coach-tips-text")?.textContent ===
+      "Everything is undoable — ⌘Z, and search finds anything with ⌘F.",
+    undefined,
+    { timeout: 3000 },
+  );
+  const tip3 = await welcomePage.evaluate(() => ({
+    text: document.getElementById("coach-tips-text").textContent,
+    step: document.getElementById("coach-tips-step").textContent,
+    data: document.getElementById("coach-tips").dataset.tip,
+    next: document.getElementById("btn-coach-next").textContent,
+  }));
+  check(
+    `${prefix}: RKS-153 coach tips advance through the exact three guidance lines and pointer targets`,
+    tip2.text === "Drag a row to move it; hold ⌥ to copy." &&
+      tip2.step === "2 of 3" &&
+      tip2.data === "rows" &&
+      tip2.next === "Next" &&
+      tip3.text ===
+        "Everything is undoable — ⌘Z, and search finds anything with ⌘F." &&
+      tip3.step === "3 of 3" &&
+      tip3.data === "undo" &&
+      tip3.next === "Done",
+    { tip2, tip3 },
+  );
+  await welcomePage.click("#btn-coach-next");
+  await welcomePage.waitForFunction(
+    () =>
+      document.getElementById("coach-tips")?.hidden === true &&
+      window.foldgraph.state.settings.tipsComplete === true &&
+      window.foldgraph.state.settings.firstRunComplete === true,
+    undefined,
+    { timeout: 5000 },
+  );
+  const tipsDone = await welcomePage.evaluate(async () => ({
+    hidden: document.getElementById("coach-tips").hidden,
+    settings: await window.__TAURI__.core.invoke("app_settings"),
+  }));
+  check(
+    `${prefix}: RKS-153 Done hides the tips strip and persists tipsComplete + firstRunComplete`,
+    tipsDone.hidden === true &&
+      tipsDone.settings.tipsComplete === true &&
+      tipsDone.settings.firstRunComplete === true,
+    tipsDone,
+  );
+  if (SCREENSHOT_DIR && deviceScaleFactor === 1) {
+    await welcomePage.evaluate(() => window.foldgraph.graph.fit());
+    await welcomePage.waitForTimeout(500);
+    await welcomePage.screenshot({
+      path: path.join(SCREENSHOT_DIR, "rks-153-sample-graph.png"),
+    });
+  }
+
+  // Close the sample -> Welcome shows it in recents with a relative time,
+  // recents are focused, and reopening does not re-show the tips.
+  await welcomePage.keyboard.press("Meta+w");
+  await welcomePage.waitForFunction(
+    () =>
+      window.foldgraph.state.view === "welcome" &&
+      window.foldgraph.state.root === null &&
+      document.getElementById("welcome")?.hidden === false,
+    undefined,
+    { timeout: 5000 },
+  );
+  await welcomePage.waitForSelector("#welcome-recents .welcome-recent", {
+    timeout: 5000,
+  });
+  const welcomeAfterClose = await welcomePage.evaluate(() => {
+    const items = [
+      ...document.querySelectorAll("#welcome-recents .welcome-recent-item"),
+    ];
+    const button = document.querySelector("#welcome-recents .welcome-recent");
+    return {
+      count: items.length,
+      paths: items.map((item) => item.dataset.path),
+      hasIcon: Boolean(button?.querySelector(".welcome-recent__icon svg")),
+      name: button?.querySelector(".welcome-recent__label")?.textContent ?? "",
+      pathText: button?.querySelector(".welcome-recent__path")?.textContent ?? "",
+      time: button?.querySelector(".welcome-recent__time")?.textContent ?? "",
+      bulletsHidden: document.getElementById("welcome-bullets")?.hidden,
+      activePath:
+        document.activeElement
+          ?.closest(".welcome-recent-item")
+          ?.getAttribute("data-path") ?? null,
+      tipsHidden: document.getElementById("coach-tips")?.hidden,
+    };
+  });
+  check(
+    `${prefix}: RKS-153 closing the sample returns to Welcome with the sample recent, relative time, and focus`,
+    welcomeAfterClose.count === 1 &&
+      welcomeAfterClose.paths[0] === SP &&
+      welcomeAfterClose.hasIcon === true &&
+      welcomeAfterClose.name === "FoldGraph Sample" &&
+      welcomeAfterClose.pathText === SP &&
+      welcomeAfterClose.time.length > 0 &&
+      welcomeAfterClose.bulletsHidden === true &&
+      welcomeAfterClose.activePath === SP &&
+      welcomeAfterClose.tipsHidden === true,
+    welcomeAfterClose,
+  );
+  await welcomePage.click("#welcome-recents .welcome-recent");
+  await welcomePage.waitForSelector(`.dir-group[data-path="${SP}"]`, {
+    timeout: 10000,
+  });
+  await welcomePage.waitForTimeout(250);
+  const reopenedRecent = await welcomePage.evaluate(() => ({
+    rootPath: window.foldgraph.state.root?.path ?? null,
+    tipsHidden: document.getElementById("coach-tips")?.hidden,
+  }));
+  check(
+    `${prefix}: RKS-153 reopening the sample from recents does not re-show the tips`,
+    reopenedRecent.rootPath === SP && reopenedRecent.tipsHidden === true,
+    reopenedRecent,
+  );
+  await welcomePage.close();
+
+  // Welcome with recents, a missing recent inline error, Tab order, and
+  // Remove from recents (also surfaced in the sidebar). Also proves launch
+  // stays on Welcome when reopenLastRoot is off even though recents exist.
+  const recentsPage = await browser.newPage({
+    viewport: { width: 1600, height: 1000 },
+    deviceScaleFactor,
+  });
+  await recentsPage.addInitScript(installStub, { fixture: FIXTURE, ROOT });
+  await recentsPage.goto(
+    `http://127.0.0.1:${port}/index.html?welcome=1&recents=1`,
+  );
+  await recentsPage.waitForSelector("#welcome-recents .welcome-recent", {
+    timeout: 10000,
+  });
+  await recentsPage.waitForFunction(
+    () => Boolean(document.activeElement?.closest?.(".welcome-recent-item")),
+    undefined,
+    { timeout: 5000 },
+  );
+  const recentsWelcome = await recentsPage.evaluate(() => {
+    const items = [
+      ...document.querySelectorAll("#welcome-recents .welcome-recent-item"),
+    ];
+    return {
+      view: window.foldgraph.state.view,
+      root: window.foldgraph.state.root,
+      recents: window.foldgraph.state.recents.map((entry) => entry.path),
+      reopenLastRoot: window.foldgraph.state.settings.reopenLastRoot,
+      bulletsHidden: document.getElementById("welcome-bullets")?.hidden,
+      recentsHidden: document.getElementById("welcome-recents")?.hidden,
+      items: items.map((item) => {
+        const button = item.querySelector(".welcome-recent");
+        return {
+          path: item.dataset.path,
+          hasIcon: Boolean(button.querySelector(".welcome-recent__icon svg")),
+          name: button.querySelector(".welcome-recent__label")?.textContent ?? "",
+          pathText:
+            button.querySelector(".welcome-recent__path")?.textContent ?? "",
+          time: button.querySelector(".welcome-recent__time")?.textContent ?? "",
+        };
+      }),
+      activePath:
+        document.activeElement
+          ?.closest(".welcome-recent-item")
+          ?.getAttribute("data-path") ?? null,
+    };
+  });
+  check(
+    `${prefix}: RKS-153 startup stays on Welcome with recents when reopenLastRoot is off`,
+    recentsWelcome.view === "welcome" &&
+      recentsWelcome.root === null &&
+      recentsWelcome.reopenLastRoot === false &&
+      recentsWelcome.recents.includes(R) &&
+      recentsWelcome.recentsHidden === false,
+    {
+      view: recentsWelcome.view,
+      root: recentsWelcome.root,
+      reopenLastRoot: recentsWelcome.reopenLastRoot,
+      recents: recentsWelcome.recents,
+    },
+  );
+  check(
+    `${prefix}: RKS-153 Welcome lists recents with icon, path, and relative time; bullets hidden and first recent focused`,
+    recentsWelcome.items.length === 2 &&
+      recentsWelcome.items[0].path === R &&
+      recentsWelcome.items[0].hasIcon === true &&
+      recentsWelcome.items[0].name === ROOT.name &&
+      recentsWelcome.items[0].pathText === R &&
+      recentsWelcome.items[0].time.length > 0 &&
+      recentsWelcome.items[1].path === MISSING_PATH &&
+      recentsWelcome.bulletsHidden === true &&
+      recentsWelcome.activePath === R,
+    recentsWelcome,
+  );
+  await recentsPage.keyboard.press("Tab");
+  const recentTabNext = await recentsPage.evaluate(
+    () =>
+      document.activeElement
+        ?.closest(".welcome-recent-item")
+        ?.getAttribute("data-path") ?? null,
+  );
+  await recentsPage.keyboard.press("Shift+Tab");
+  const recentTabBack = await recentsPage.evaluate(
+    () =>
+      document.activeElement
+        ?.closest(".welcome-recent-item")
+        ?.getAttribute("data-path") ?? null,
+  );
+  check(
+    `${prefix}: RKS-153 Tab cycles through Welcome recents`,
+    recentTabNext === MISSING_PATH && recentTabBack === R,
+    { recentTabNext, recentTabBack },
+  );
+  await recentsPage.evaluate((missing) => {
+    document
+      .querySelector(
+        `.welcome-recent-item[data-path="${CSS.escape(missing)}"] .welcome-recent`,
+      )
+      ?.click();
+  }, MISSING_PATH);
+  await recentsPage.waitForSelector(
+    `.welcome-recent-item[data-path="${MISSING_PATH}"] .welcome-recent__error`,
+    { timeout: 5000 },
+  );
+  const missingError = await recentsPage.evaluate((missing) => {
+    const item = document.querySelector(
+      `.welcome-recent-item[data-path="${CSS.escape(missing)}"]`,
+    );
+    const error = item?.querySelector(".welcome-recent__error");
+    const sidebarError = document.querySelector(".sidebar-recent__error");
+    return {
+      view: window.foldgraph.state.view,
+      errorText: error?.textContent ?? "",
+      removeLabel: error?.querySelector(".welcome-recent__remove")?.textContent ?? "",
+      sidebarText: sidebarError?.textContent ?? "",
+      sidebarRemove:
+        sidebarError?.querySelector(".sidebar-recent__remove")?.textContent ?? "",
+      stateError: window.foldgraph.state.recentError?.path ?? null,
+    };
+  }, MISSING_PATH);
+  check(
+    `${prefix}: RKS-153 a missing recent shows an inline error and Remove from recents in Welcome and sidebar`,
+    missingError.view === "welcome" &&
+      missingError.errorText.includes("no longer exists") &&
+      missingError.removeLabel === "Remove from recents" &&
+      missingError.sidebarText.includes("no longer exists") &&
+      missingError.sidebarRemove === "Remove from recents" &&
+      missingError.stateError === MISSING_PATH,
+    missingError,
+  );
+  await recentsPage.evaluate((missing) => {
+    document
+      .querySelector(
+        `.welcome-recent-item[data-path="${CSS.escape(missing)}"] .welcome-recent__remove`,
+      )
+      ?.click();
+  }, MISSING_PATH);
+  await recentsPage.waitForFunction(
+    (missing) =>
+      !document.querySelector(
+        `.welcome-recent-item[data-path="${CSS.escape(missing)}"]`,
+      ) && window.foldgraph.state.recents.length === 1,
+    MISSING_PATH,
+    { timeout: 5000 },
+  );
+  await recentsPage.waitForTimeout(150);
+  const removedRecent = await recentsPage.evaluate((missing) => ({
+    recents: window.foldgraph.state.recents.map((entry) => entry.path),
+    calls: window.__TAURI_CALLS__.removeRecents,
+    error: window.foldgraph.state.recentError,
+    sidebarError: Boolean(document.querySelector(".sidebar-recent__error")),
+    welcomeError: Boolean(document.querySelector(".welcome-recent__error")),
+  }), MISSING_PATH);
+  check(
+    `${prefix}: RKS-153 Remove from recents drops the entry, clears the error, and calls remove_recent`,
+    removedRecent.recents.length === 1 &&
+      removedRecent.recents[0] === R &&
+      removedRecent.calls.includes(MISSING_PATH) &&
+      removedRecent.error === null &&
+      removedRecent.sidebarError === false &&
+      removedRecent.welcomeError === false,
+    removedRecent,
+  );
+  await recentsPage.close();
+
+  // Settings -> Startup -> Reopen last folder at launch persists across reload.
+  const startupPage = await browser.newPage({
+    viewport: { width: 1600, height: 1000 },
+    deviceScaleFactor,
+  });
+  await startupPage.addInitScript(installStub, { fixture: FIXTURE, ROOT });
+  await startupPage.goto(
+    `http://127.0.0.1:${port}/index.html?welcome=1&defaults=1&persistSettings=1`,
+  );
+  await startupPage.waitForSelector("#welcome", { timeout: 10000 });
+  await startupPage.click("#btn-settings");
+  await startupPage.waitForFunction(
+    () =>
+      document.getElementById("sheet-layer")?.hidden === false &&
+      document.getElementById("sheet-title")?.textContent === "Settings",
+    undefined,
+    { timeout: 5000 },
+  );
+  const startupBefore = await startupPage.evaluate(() => {
+    const rows = [...document.querySelectorAll(".settings-row")];
+    const toggleRow = rows.find(
+      (row) =>
+        row.querySelector(".settings-row__label")?.textContent ===
+        "Reopen last folder at launch",
+    );
+    return {
+      sectionTitles: [...document.querySelectorAll(".settings-section__title")].map(
+        (heading) => heading.textContent,
+      ),
+      exists: Boolean(toggleRow),
+      note: toggleRow?.querySelector(".settings-row__note")?.textContent ?? "",
+      checked: toggleRow?.querySelector("input.settings-toggle")?.checked ?? null,
+      current: window.foldgraph.state.settings.reopenLastRoot,
+    };
+  });
+  check(
+    `${prefix}: RKS-153 Settings Startup exposes Reopen last folder at launch, default off`,
+    startupBefore.sectionTitles.includes("Startup") &&
+      startupBefore.exists === true &&
+      startupBefore.note.includes("Off by default") &&
+      startupBefore.checked === false &&
+      startupBefore.current === false,
+    startupBefore,
+  );
+  await startupPage.evaluate(() => {
+    const rows = [...document.querySelectorAll(".settings-row")];
+    const toggleRow = rows.find(
+      (row) =>
+        row.querySelector(".settings-row__label")?.textContent ===
+        "Reopen last folder at launch",
+    );
+    toggleRow?.querySelector("input.settings-toggle")?.click();
+  });
+  await startupPage.waitForFunction(
+    () =>
+      window.foldgraph.state.settings.reopenLastRoot === true &&
+      window.__TAURI_CALLS__.invoke.filter(
+        (command) => command === "update_settings",
+      ).length >= 1,
+    undefined,
+    { timeout: 5000 },
+  );
+  await startupPage.keyboard.press("Escape");
+  await startupPage.waitForFunction(
+    () => document.getElementById("sheet-layer")?.hidden === true,
+    undefined,
+    { timeout: 3000 },
+  );
+  const startupSaved = await startupPage.evaluate(async () => ({
+    settings: await window.__TAURI__.core.invoke("app_settings"),
+    calls: window.__TAURI_CALLS__.invoke.filter(
+      (command) => command === "update_settings",
+    ).length,
+  }));
+  await startupPage.reload();
+  await startupPage.waitForSelector("#welcome", { timeout: 10000 });
+  await startupPage.waitForFunction(
+    () => window.foldgraph.state.settings.reopenLastRoot === true,
+    undefined,
+    { timeout: 5000 },
+  );
+  await startupPage.click("#btn-settings");
+  await startupPage.waitForFunction(
+    () =>
+      document.getElementById("sheet-layer")?.hidden === false &&
+      document.getElementById("sheet-title")?.textContent === "Settings",
+    undefined,
+    { timeout: 5000 },
+  );
+  const startupAfter = await startupPage.evaluate(() => {
+    const rows = [...document.querySelectorAll(".settings-row")];
+    const toggleRow = rows.find(
+      (row) =>
+        row.querySelector(".settings-row__label")?.textContent ===
+        "Reopen last folder at launch",
+    );
+    return {
+      current: window.foldgraph.state.settings.reopenLastRoot,
+      checked: toggleRow?.querySelector("input.settings-toggle")?.checked ?? null,
+    };
+  });
+  check(
+    `${prefix}: RKS-153 Reopen last folder at launch persists through update_settings and reload`,
+    startupSaved.settings.reopenLastRoot === true &&
+      startupSaved.calls >= 1 &&
+      startupAfter.current === true &&
+      startupAfter.checked === true,
+    { startupSaved, startupAfter },
+  );
+  await startupPage.close();
+
+  // A profile with tipsComplete true (even if firstRunComplete is false) never
+  // sees the tips; reduced-motion and animations-off disable strip motion.
+  const tipsCompletePage = await browser.newPage({
+    viewport: { width: 1600, height: 1000 },
+    deviceScaleFactor,
+  });
+  await tipsCompletePage.addInitScript(installStub, { fixture: FIXTURE, ROOT });
+  await tipsCompletePage.goto(
+    `http://127.0.0.1:${port}/index.html?firstRun=1&tipsComplete=1`,
+  );
+  await tipsCompletePage.waitForSelector(`[data-path="${R}/Work"]`, {
+    timeout: 15000,
+  });
+  await tipsCompletePage.waitForTimeout(250);
+  const noTips = await tipsCompletePage.evaluate(() => ({
+    firstRunComplete: window.foldgraph.state.settings.firstRunComplete,
+    tipsComplete: window.foldgraph.state.settings.tipsComplete,
+    hidden: document.getElementById("coach-tips")?.hidden,
+  }));
+  check(
+    `${prefix}: RKS-153 tipsComplete profiles do not show the coach tips`,
+    noTips.firstRunComplete === false &&
+      noTips.tipsComplete === true &&
+      noTips.hidden === true,
+    noTips,
+  );
+  await tipsCompletePage.close();
+
+  const reducedPage = await browser.newPage({
+    viewport: { width: 1600, height: 1000 },
+    deviceScaleFactor,
+  });
+  await reducedPage.emulateMedia({ reducedMotion: "reduce" });
+  await reducedPage.addInitScript(installStub, { fixture: FIXTURE, ROOT });
+  await reducedPage.goto(
+    `http://127.0.0.1:${port}/index.html?firstRun=1&defaults=1`,
+  );
+  await reducedPage.waitForSelector(`.dir-group[data-path="${R}"]`, {
+    timeout: 15000,
+  });
+  await reducedPage.waitForFunction(
+    () => document.getElementById("coach-tips")?.hidden === false,
+    undefined,
+    { timeout: 5000 },
+  );
+  const reducedMotion = await reducedPage.evaluate(() => {
+    const strip = document.getElementById("coach-tips");
+    return {
+      reduce: getComputedStyle(strip).animationName,
+      visible: !strip.hidden,
+      text: document.getElementById("coach-tips-text")?.textContent ?? "",
+    };
+  });
+  await reducedPage.emulateMedia({ reducedMotion: "no-preference" });
+  await reducedPage.waitForTimeout(60);
+  const tipMotion = await reducedPage.evaluate(async () => {
+    const strip = document.getElementById("coach-tips");
+    const normal = getComputedStyle(strip).animationName;
+    document.documentElement.dataset.animations = "off";
+    await new Promise((resolve) => requestAnimationFrame(resolve));
+    const animationsOff = getComputedStyle(strip).animationName;
+    document.documentElement.dataset.animations = "on";
+    await new Promise((resolve) => requestAnimationFrame(resolve));
+    return { normal, animationsOff };
+  });
+  check(
+    `${prefix}: RKS-153 coach tip appears for a fresh root open and respects reduced motion and animations off`,
+    reducedMotion.visible === true &&
+      reducedMotion.text ===
+        "Click a folder to open it — cards show 5 rows until selected." &&
+      reducedMotion.reduce === "none" &&
+      tipMotion.normal === "foldgraph-coach-in" &&
+      tipMotion.animationsOff === "none",
+    { ...reducedMotion, ...tipMotion },
+  );
+  await reducedPage.close();
+
+  // Directory permission note has a labeled Retry action that re-lists the
+  // folder once the permission failure is cleared.
+  const permNotePage = await browser.newPage({
+    viewport: { width: 1600, height: 1000 },
+    deviceScaleFactor,
+  });
+  await permNotePage.addInitScript(installStub, { fixture: FIXTURE, ROOT });
+  await permNotePage.goto(`http://127.0.0.1:${port}/index.html?defaults=1`);
+  await permNotePage.waitForSelector(`.file-row[data-path="${R}/Work"]`, {
+    timeout: 15000,
+  });
+  await permNotePage.evaluate((dir) => {
+    window.__FAKE__.setFailure(
+      dir,
+      `list_children: cannot read ${dir}: Permission denied (os error 13)`,
+    );
+    document.querySelector(`.file-row[data-path="${dir}"]`)?.click();
+  }, `${R}/Work`);
+  await permNotePage.waitForSelector(
+    `.dir-group[data-path="${R}/Work"] .group-note--permission`,
+    { timeout: 8000 },
+  );
+  const permNote = await permNotePage.evaluate((dir) => {
+    const note = document.querySelector(
+      `.dir-group[data-path="${dir}"] .group-note--permission`,
+    );
+    const retry = note?.querySelector(".group-note__retry");
+    return {
+      text: note?.querySelector(".group-note__text")?.textContent ?? "",
+      retryLabel: retry?.textContent ?? "",
+      retryAria: retry?.getAttribute("aria-label") ?? "",
+      lists: window.__TAURI_CALLS__.lists.filter((call) => call.dir === dir)
+        .length,
+    };
+  }, `${R}/Work`);
+  await permNotePage.evaluate((dir) => window.__FAKE__.setFailure(dir, null), `${R}/Work`);
+  await permNotePage.evaluate((dir) => {
+    document
+      .querySelector(
+        `.dir-group[data-path="${dir}"] .group-note__retry`,
+      )
+      ?.click();
+  }, `${R}/Work`);
+  await permNotePage.waitForSelector(`.file-row[data-path="${R}/Work/Deep"]`, {
+    timeout: 8000,
+  });
+  await permNotePage.waitForFunction(
+    (dir) =>
+      !document.querySelector(
+        `.dir-group[data-path="${dir}"] .group-note--permission`,
+      ),
+    `${R}/Work`,
+    { timeout: 5000 },
+  );
+  const permRetried = await permNotePage.evaluate((dir) => ({
+    noteGone: !document.querySelector(
+      `.dir-group[data-path="${dir}"] .group-note--permission`,
+    ),
+    lists: window.__TAURI_CALLS__.lists.filter((call) => call.dir === dir)
+      .length,
+    row: Boolean(document.querySelector(`.file-row[data-path="${dir}/Deep"]`)),
+  }), `${R}/Work`);
+  check(
+    `${prefix}: RKS-153 permission/error note has a labeled Retry button that reloads the folder`,
+    permNote.text === "Permission denied" &&
+      permNote.retryLabel === "Retry" &&
+      permNote.retryAria.startsWith("Retry loading") &&
+      permRetried.noteGone === true &&
+      permRetried.lists > permNote.lists &&
+      permRetried.row === true,
+    { permNote, permRetried },
+  );
+  await permNotePage.close();
 
   // Defaults: a fresh profile shows files without toggling, loads the tree to
   // the configured depth, and reports that depth in the load HUD.
