@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a security vulnerability
+    url: https://github.com/rahulkodes/foldgraph/security/advisories/new
+    about: Report vulnerabilities privately through GitHub Security Advisories — please do not open a public issue.
+  - name: Contributing guide
+    url: https://github.com/rahulkodes/foldgraph/blob/main/CONTRIBUTING.md
+    about: Setup, verification commands, commit conventions, and the pull request checklist.
+  - name: Governance and roles
+    url: https://github.com/rahulkodes/foldgraph/blob/main/GOVERNANCE.md
+    about: How contributor, triage, write, and maintain roles map to GitHub permissions.
