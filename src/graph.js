@@ -203,14 +203,36 @@ export function planSafeFrameCamera(
     current.height <= safeHeight + 0.001;
 
   if (fitsSafe) {
-    const delta = minimalPanDelta(current, viewportSize, safeFrame);
+    // Pan directly against the safe-frame bounds on both axes. This shares the
+    // fitted-axis logic with the zoom-out path, so a target that fits only
+    // within float epsilon (size slightly above the safe area) still lands
+    // fully inside the frame instead of hitting the oversized edge path.
+    const nextPan = {
+      x: axisSafeFramePan(
+        box.x,
+        box.width,
+        pan.x,
+        scale,
+        viewportSize.width,
+        safeFrame,
+      ),
+      y: axisSafeFramePan(
+        box.y,
+        box.height,
+        pan.y,
+        scale,
+        viewportSize.height,
+        safeFrame,
+      ),
+    };
+    const delta = { x: nextPan.x - pan.x, y: nextPan.y - pan.y };
     const moved =
       Math.abs(delta.x) >= 0.5 || Math.abs(delta.y) >= 0.5;
     if (!moved) {
       return { pan: { ...pan }, scale, moved: false, delta: { x: 0, y: 0 } };
     }
     return {
-      pan: { x: pan.x + delta.x, y: pan.y + delta.y },
+      pan: nextPan,
       scale,
       moved: true,
       delta,

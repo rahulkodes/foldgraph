@@ -663,7 +663,24 @@ test("RKS-150 oversized zoom-out aligns a fitted axis inside the safe frame", ()
   assert.ok(scaled.y >= SAFE_FRAME - 0.001);
   assert.ok(scaled.y + scaled.height <= viewport.height - SAFE_FRAME + 0.001);
   assert.equal(plan.pan.x, pan.x, "already-inside x axis does not move");
-  close(scaled.y, SAFE_FRAME, "bottom edge aligns to the safe frame");
+  close(scaled.y, SAFE_FRAME, "top edge aligns to the safe frame");
+});
+
+test("RKS-150 exact-fit target outside the safe frame still pans inside it", () => {
+  const viewport = { width: 1200, height: 603 };
+  const box = { x: 100, y: 100, width: 204, height: 1082 };
+  const scale = (viewport.height - SAFE_FRAME * 2) / box.height;
+  const pan = { x: 100, y: 400 };
+  const plan = planSafeFrameCamera(box, pan, scale, viewport);
+  assert.equal(plan.moved, true);
+  assert.equal(plan.scale, scale, "fitsSafe path keeps the current scale");
+  const scaled = worldBoxToViewport(box, plan.pan, plan.scale);
+  assert.ok(scaled.x >= SAFE_FRAME - 0.001);
+  assert.ok(scaled.x + scaled.width <= viewport.width - SAFE_FRAME + 0.001);
+  assert.ok(scaled.y >= SAFE_FRAME - 0.001);
+  assert.ok(scaled.y + scaled.height <= viewport.height - SAFE_FRAME + 0.001);
+  assert.equal(plan.pan.x, pan.x, "already-inside x axis does not move");
+  close(scaled.y, SAFE_FRAME, "top edge aligns to the safe frame");
 });
 
 test("RKS-150 clampPan keeps the graph visible at any content size", () => {
