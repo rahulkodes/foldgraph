@@ -3986,9 +3986,16 @@ async function runPass(deviceScaleFactor) {
   const reflow = await reflowPage.evaluate(async ({ few, many }) => {
     const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
     const world = document.querySelector(".world");
-    const fewBefore = document
-      .querySelector(`.dir-group[data-path="${few}"]`)
-      ?.getBoundingClientRect();
+    const fewBeforeEl = document.querySelector(
+      `.dir-group[data-path="${few}"]`,
+    );
+    const fewBefore = fewBeforeEl?.getBoundingClientRect();
+    const fewBeforeWorld = fewBeforeEl
+      ? {
+          x: parseFloat(fewBeforeEl.style.left),
+          y: parseFloat(fewBeforeEl.style.top),
+        }
+      : null;
     const edgeBefore = document
       .querySelector(`.edge[data-child-path="${few}"]`)
       ?.getAttribute("d");
@@ -4003,6 +4010,16 @@ async function runPass(deviceScaleFactor) {
     await sleep(55);
     const fewDuringEl = document.querySelector(`.dir-group[data-path="${few}"]`);
     const fewDuring = fewDuringEl?.getBoundingClientRect();
+    const fewDuringTranslation = fewDuringEl
+      ? new DOMMatrixReadOnly(getComputedStyle(fewDuringEl).transform)
+      : null;
+    const fewDuringWorld =
+      fewDuringEl && fewDuringTranslation
+        ? {
+            x: parseFloat(fewDuringEl.style.left) + fewDuringTranslation.m41,
+            y: parseFloat(fewDuringEl.style.top) + fewDuringTranslation.m42,
+          }
+        : null;
     const edgeDuring = document
       .querySelector(`.edge[data-child-path="${few}"]`)
       ?.getAttribute("d");
@@ -4014,6 +4031,12 @@ async function runPass(deviceScaleFactor) {
     Element.prototype.animate = original;
     const fewAfterEl = document.querySelector(`.dir-group[data-path="${few}"]`);
     const fewAfter = fewAfterEl?.getBoundingClientRect();
+    const fewAfterWorld = fewAfterEl
+      ? {
+          x: parseFloat(fewAfterEl.style.left),
+          y: parseFloat(fewAfterEl.style.top),
+        }
+      : null;
     const edgeAfter = document
       .querySelector(`.edge[data-child-path="${few}"]`)
       ?.getAttribute("d");
@@ -4030,6 +4053,9 @@ async function runPass(deviceScaleFactor) {
       fewBeforeTop: fewBefore?.top ?? null,
       fewDuringTop: fewDuring?.top ?? null,
       fewAfterTop: fewAfter?.top ?? null,
+      fewBeforeWorld,
+      fewDuringWorld,
+      fewAfterWorld,
       edgeBefore,
       edgeDuring,
       edgeAfter,
@@ -4069,6 +4095,17 @@ async function runPass(deviceScaleFactor) {
     reflow.fewBeforeTop != null &&
     reflow.fewAfterTop != null &&
     reflow.fewAfterTop - reflow.fewBeforeTop > 100;
+  // RKS-150: assert the FLIP offset in world space, not viewport space, so
+  // the concurrent camera zoom-out does not mask a missing mid-flight tween.
+  const reflowWorldMoved =
+    Boolean(
+      reflow.fewBeforeWorld &&
+        reflow.fewDuringWorld &&
+        reflow.fewAfterWorld,
+    ) &&
+    reflow.fewAfterWorld.y > reflow.fewBeforeWorld.y + 100 &&
+    reflow.fewDuringWorld.y > reflow.fewBeforeWorld.y + 1 &&
+    reflow.fewDuringWorld.y < reflow.fewAfterWorld.y - 1;
   const edgeMidway =
     Boolean(reflow.edgeDuring) &&
     reflow.edgeDuring !== reflow.edgeBefore &&
@@ -4093,12 +4130,14 @@ async function runPass(deviceScaleFactor) {
       (reflow.animationsDuring ?? []).some((duration) => duration === 180) &&
       reflow.transformBefore !== reflow.transformAfter &&
       reflowMoved &&
+      reflowWorldMoved &&
       edgeMidway &&
       edgeAttached &&
       reflowSafe,
     {
       ...reflow,
       reflowMoved,
+      reflowWorldMoved,
       edgeMidway,
       edgeAttached,
       reflowSafe,

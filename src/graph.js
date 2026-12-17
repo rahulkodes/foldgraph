@@ -177,8 +177,9 @@ export function minimalPanDeltaForWorldRect(
  * returns the current camera unchanged. A target that fits the safe area but
  * sits partly outside translates by only the missing edge delta (never
  * centred). A target larger than the safe area zooms out just enough to fit
- * it, down to `REVEAL_MIN_ZOOM`, and centres only axes that still overflow at
- * that floor. The full target bounds are used; callers pass cards or rows.
+ * it, never zooming in and never going below `REVEAL_MIN_ZOOM`, and centres
+ * only axes that still overflow at that floor. The full target bounds are
+ * used; callers pass cards or rows.
  *
  * @param {{ x: number, y: number, width: number, height: number }} box
  * @param {{ x: number, y: number }} pan
@@ -217,15 +218,14 @@ export function planSafeFrameCamera(
   }
 
   // The target is larger than the safe area at this zoom: zoom out to fit it,
-  // but never below the reveal floor (0.5×).
-  const nextScale = Math.max(
-    REVEAL_MIN_ZOOM,
-    Math.min(
-      scale,
-      safeWidth / Math.max(box.width, 1e-6),
-      safeHeight / Math.max(box.height, 1e-6),
-    ),
+  // but never below the reveal floor (0.5×) and never zoom in when the user
+  // is already below that floor.
+  const fitScale = Math.min(
+    scale,
+    safeWidth / Math.max(box.width, 1e-6),
+    safeHeight / Math.max(box.height, 1e-6),
   );
+  const nextScale = Math.min(scale, Math.max(REVEAL_MIN_ZOOM, fitScale));
   const nextPan = {
     x: axisSafeFramePan(
       box.x,
@@ -274,8 +274,16 @@ function axisSafeFramePan(
     // this overflowing axis rather than pinning the content past an edge.
     return viewportExtent / 2 - (worldStart + worldExtent / 2) * scale;
   }
+  // The target fits at this scale (possibly within float epsilon). Pan only by
+  // the missing edge delta directly against the safe-frame bounds, so a fitted
+  // axis can never fall into the oversized leading-edge path.
   const start = currentPan + worldStart * scale;
-  return currentPan + axisPanDelta(start, size, viewportExtent, safeFrame);
+  const end = start + size;
+  const minStart = safeFrame;
+  const maxEnd = viewportExtent - safeFrame;
+  if (start < minStart) return currentPan + (minStart - start);
+  if (end > maxEnd) return currentPan + (maxEnd - end);
+  return currentPan;
 }
 
 /**

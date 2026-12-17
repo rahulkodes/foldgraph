@@ -634,6 +634,38 @@ test("RKS-150 oversized target zooms out to fit and centres only overflow axes",
   close(centred.y + centred.height / 2, viewport.height / 2, "centred y");
 });
 
+test("RKS-150 oversized reveal never zooms in below the 0.5× floor", () => {
+  const viewport = { width: 1200, height: 800 };
+  const huge = { x: 0, y: 0, width: COLUMN_WIDTH, height: 5000 };
+  const plan = planSafeFrameCamera(huge, { x: 0, y: 0 }, 0.25, viewport);
+  assert.equal(plan.moved, true);
+  assert.equal(plan.scale, 0.25, "keeps the user's 0.25× zoom");
+  const scaled = worldBoxToViewport(huge, plan.pan, plan.scale);
+  close(scaled.y + scaled.height / 2, viewport.height / 2, "centred y");
+  assert.ok(scaled.x >= SAFE_FRAME - 0.001);
+  assert.ok(scaled.x + scaled.width <= viewport.width - SAFE_FRAME + 0.001);
+});
+
+test("RKS-150 oversized zoom-out aligns a fitted axis inside the safe frame", () => {
+  const viewport = { width: 1200, height: 603 };
+  const box = { x: 100, y: 100, width: 204, height: 1082 };
+  const pan = { x: 100, y: 400 };
+  const plan = planSafeFrameCamera(box, pan, 2, viewport);
+  assert.equal(plan.moved, true);
+  close(
+    plan.scale,
+    (viewport.height - SAFE_FRAME * 2) / box.height,
+    "fit-out scale",
+  );
+  const scaled = worldBoxToViewport(box, plan.pan, plan.scale);
+  assert.ok(scaled.x >= SAFE_FRAME - 0.001);
+  assert.ok(scaled.x + scaled.width <= viewport.width - SAFE_FRAME + 0.001);
+  assert.ok(scaled.y >= SAFE_FRAME - 0.001);
+  assert.ok(scaled.y + scaled.height <= viewport.height - SAFE_FRAME + 0.001);
+  assert.equal(plan.pan.x, pan.x, "already-inside x axis does not move");
+  close(scaled.y, SAFE_FRAME, "bottom edge aligns to the safe frame");
+});
+
 test("RKS-150 clampPan keeps the graph visible at any content size", () => {
   const viewport = { width: 1200, height: 800 };
   const bounds = { x: 0, y: 0, width: 2000, height: 1200 };
