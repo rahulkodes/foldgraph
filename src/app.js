@@ -911,6 +911,7 @@ function applySelectionChange(mutate, options = {}) {
       animate: true,
       anchorPath,
       revealPaths: options.revealPaths ?? [],
+      revealNewGroups: options.revealNewGroups !== false,
     });
   }
 }
@@ -980,6 +981,7 @@ function handleRowSelect(path, event = {}, { header = false } = {}) {
       animate: true,
       anchorPath,
       revealPaths: [revealTarget],
+      revealNewGroups: true,
     });
   } else renderSelection();
   if (state.selected) loadDetails(state.selected);
@@ -1969,23 +1971,30 @@ async function loadAllHeavy(path) {
   const id = rootId();
   const node = store.nodeFor(path);
   if (!id || !node) return;
+  const anchorPath = ownerCardOf(path);
+  const revealOptions = {
+    animate: true,
+    anchorPath,
+    revealPaths: [{ path, preferGroup: true }],
+    revealNewGroups: true,
+  };
   store.markDeepLoaded(path);
   store.setExpanded(path, true);
   if (state.listings.get(path)?.loaded) {
     loadedDepth = Math.max(loadedDepth, deepestLoadedDepth());
     refreshLoadComplete();
-    renderStructure();
+    renderStructure(revealOptions);
     return;
   }
   store.setLoading(path, true);
   state.status = "Scanning…";
-  renderStructure();
+  renderStructure(revealOptions);
   await loadListing(path);
   if (!state.root || state.root.rootId !== id) return;
   loadedDepth = Math.max(loadedDepth, deepestLoadedDepth());
   refreshLoadComplete();
   state.status = state.banner ? "Folder unavailable" : "Ready";
-  renderStructure();
+  renderStructure(revealOptions);
   if (state.selected) void loadDetails(state.selected);
 }
 

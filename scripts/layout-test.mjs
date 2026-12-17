@@ -568,8 +568,10 @@ test("reconcileLayout pins the anchor when a new child card appears", () => {
   });
   const groups = groupsByPath(reconciled);
   assert.equal(groups.get("/root").y, 64);
-  assert.equal(groups.get("/A").y, groupsByPath(next).get("/A").y);
-  assert.equal(groups.get("/B").y, groupsByPath(next).get("/B").y);
+  // New child cards align with their parent rows in the reconciled root card.
+  const rowA = 64 + HEADER_HEIGHT + GROUP_PADDING;
+  assert.equal(groups.get("/A").y, rowA);
+  assert.equal(groups.get("/B").y, rowA + groups.get("/A").height);
   assertLayoutConsistent(reconciled);
 });
 
@@ -585,6 +587,188 @@ test("reconcileLayout preserves previous card positions across unrelated renders
     assert.equal(newGroup.height, oldGroup.height, `${oldGroup.path} height`);
   }
   assertLayoutConsistent(reconciled);
+});
+
+function singleRowCard(path, depth = 1) {
+  return group(path, depth, [row(`${path}/item.txt`, "file")]);
+}
+
+test("reconcileLayout places a new card level with its row in free column space", () => {
+  const rootRows = (aExpanded, cExpanded) => [
+    row("/A", "folder", aExpanded),
+    row("/one.txt", "file"),
+    row("/two.txt", "file"),
+    row("/three.txt", "file"),
+    row("/four.txt", "file"),
+    row("/C", "folder", cExpanded),
+  ];
+  const collapsed = group("/root", 0, rootRows(false, false), []);
+  const initial = reconcileLayout(
+    null,
+    computeLayout(collapsed),
+    {},
+  );
+  const previousTree = group("/root", 0, rootRows(true, false), [
+    singleRowCard("/A"),
+  ]);
+  const previous = reconcileLayout(
+    initial,
+    computeLayout(previousTree),
+    { anchorPath: "/root" },
+  );
+  const previousGroups = groupsByPath(previous);
+  const nextTree = group("/root", 0, rootRows(true, true), [
+    singleRowCard("/A"),
+    singleRowCard("/C"),
+  ]);
+  const next = computeLayout(nextTree);
+  const computedC = groupsByPath(next).get("/C");
+  const reconciled = reconcileLayout(previous, next, {
+    anchorPath: "/root",
+  });
+  const groups = groupsByPath(reconciled);
+  const expectedC =
+    groups.get("/root").y +
+    HEADER_HEIGHT +
+    GROUP_PADDING +
+    5 * ROW_HEIGHT;
+  assert.equal(groups.get("/root").y, previousGroups.get("/root").y);
+  assert.equal(groups.get("/A").y, previousGroups.get("/A").y);
+  assert.equal(groups.get("/A").y, HEADER_HEIGHT + GROUP_PADDING);
+  assert.equal(groups.get("/C").y, expectedC);
+  assert.notEqual(groups.get("/C").y, computedC.y);
+  const cEdge = reconciled.edges.find((edge) => edge.childPath === "/C");
+  assert.ok(cEdge, "new card keeps its edge");
+  close(cEdge.y2, groups.get("/C").y + HEADER_HEIGHT / 2, "new card edge y2");
+  assertLayoutConsistent(reconciled);
+});
+
+test("reconcileLayout packs a blocked new card below and compacts it when the blocker is removed", () => {
+  const rootRows = (expanded) => [
+    row("/A", "folder", expanded.includes("/A")),
+    row("/B", "folder", expanded.includes("/B")),
+    row("/C", "folder", expanded.includes("/C")),
+  ];
+  const initial = reconcileLayout(
+    null,
+    computeLayout(group("/root", 0, rootRows([]), [])),
+    {},
+  );
+  const previous = reconcileLayout(
+    initial,
+    computeLayout(
+      group("/root", 0, rootRows(["/A", "/B"]), [
+        singleRowCard("/A"),
+        singleRowCard("/B"),
+      ]),
+    ),
+    { anchorPath: "/root" },
+  );
+  const previousGroups = groupsByPath(previous);
+  const midTree = group("/root", 0, rootRows(["/A", "/B", "/C"]), [
+    singleRowCard("/A"),
+    singleRowCard("/B"),
+    singleRowCard("/C"),
+  ]);
+  const midComputed = computeLayout(midTree);
+  const mid = reconcileLayout(previous, midComputed, { anchorPath: "/root" });
+  const midGroups = groupsByPath(mid);
+  const aY = previousGroups.get("/A").y;
+  const bY = previousGroups.get("/B").y;
+  assert.equal(midGroups.get("/root").y, previousGroups.get("/root").y);
+  assert.equal(midGroups.get("/A").y, aY, "existing A stays put");
+  assert.equal(midGroups.get("/B").y, bY, "existing B stays put");
+  const alignedC =
+    midGroups.get("/root").y + HEADER_HEIGHT + GROUP_PADDING + 2 * ROW_HEIGHT;
+  assert.ok(
+    midGroups.get("/C").y >= bY + midGroups.get("/B").height - 0.001,
+    "blocked C lands below the occupied aligned interval",
+  );
+  assert.notEqual(midGroups.get("/C").y, alignedC);
+  assertLayoutConsistent(mid);
+
+  const afterTree = group("/root", 0, rootRows(["/A", "/C"]), [
+    singleRowCard("/A"),
+    singleRowCard("/C"),
+  ]);
+  const afterComputed = computeLayout(afterTree);
+  const compacted = reconcileLayout(mid, afterComputed, {
+    anchorPath: "/root",
+  });
+  const compactedGroups = groupsByPath(compacted);
+  assert.equal(compactedGroups.get("/root").y, midGroups.get("/root").y);
+  assert.equal(compactedGroups.get("/A").y, aY, "A remains unmoved");
+  assert.ok(
+    compactedGroups.get("/C").y < midGroups.get("/C").y,
+    "C compacts upward into the freed B interval",
+  );
+  assert.ok(
+    compactedGroups.get("/C").y >= aY + compactedGroups.get("/A").height - 0.001,
+    "C stops at the occupied card above",
+  );
+  assertLayoutConsistent(compacted);
+
+  const anchored = reconcileLayout(mid, afterComputed, { anchorPath: "/C" });
+  assert.equal(
+    groupsByPath(anchored).get("/C").y,
+    midGroups.get("/C").y,
+    "a non-anchor card never moves during compaction",
+  );
+  assertLayoutConsistent(anchored);
+});
+
+test("reconcileLayout packs multiple new cards and a newly placed descendant deterministically", () => {
+  const rootRows = (expanded) => [
+    row("/A", "folder", expanded),
+    row("/B", "folder", expanded),
+    row("/tail.txt", "file"),
+  ];
+  const initial = reconcileLayout(
+    null,
+    computeLayout(group("/root", 0, rootRows(false), [])),
+    {},
+  );
+  const a1 = group("/A/A1", 2, [row("/A/A1/deep.txt", "file")]);
+  const a = group(
+    "/A",
+    1,
+    [row("/A/A1", "folder", true), row("/A/notes.txt", "file")],
+    [a1],
+  );
+  const b = group("/B", 1, [row("/B/notes.txt", "file")]);
+  const nextTree = group("/root", 0, rootRows(true), [a, b]);
+  const next = computeLayout(nextTree);
+  const reconciled = reconcileLayout(initial, next, {
+    anchorPath: "/root",
+  });
+  const groups = groupsByPath(reconciled);
+  assert.equal(groups.get("/root").y, 0);
+  assert.equal(groups.get("/A").y, HEADER_HEIGHT + GROUP_PADDING);
+  assert.equal(
+    groups.get("/B").y,
+    groups.get("/A").y + groups.get("/A").height,
+    "B packs below A's occupied interval",
+  );
+  assert.equal(
+    groups.get("/A/A1").y,
+    groups.get("/A").y + HEADER_HEIGHT + GROUP_PADDING,
+    "A1 aligns with its row inside the newly placed A card",
+  );
+  assertLayoutConsistent(reconciled);
+
+  const shuffled = reconcileLayout(
+    initial,
+    { ...next, groups: [...next.groups].reverse() },
+    { anchorPath: "/root" },
+  );
+  const shuffledGroups = groupsByPath(shuffled);
+  for (const groupEntry of reconciled.groups) {
+    assert.equal(
+      shuffledGroups.get(groupEntry.path).y,
+      groupEntry.y,
+      `${groupEntry.path} placement is deterministic`,
+    );
+  }
 });
 
 /* ------------------------------------------------------- store preview rules */

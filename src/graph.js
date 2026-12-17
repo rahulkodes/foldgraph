@@ -202,10 +202,17 @@ export function computeLayout(tree, editing = null) {
  * Stabilize a freshly computed layout against the previous one.
  *
  * Existing cards keep their previous world y unless another card in the same
- * column forces them down; new cards start at their computed y and are pushed
- * down only to clear a collision. The anchor card (when both layouts contain
- * it) is pinned to its previous y. Rows, edges, and bounds are rebuilt from the
- * reconciled card positions so every endpoint stays attached.
+ * column forces them down; the anchor card (when both layouts contain it) is
+ * pinned to its previous y. When a previous card disappears, remaining
+ * non-anchor cards below the freed interval may compact upward toward their
+ * preferred (parent-row aligned, else computed) y without crossing an occupied
+ * card or the anchor.
+ *
+ * Newly added cards then pack into the first free interval of their column
+ * starting at the vertical position of their parent row in the reconciled
+ * layout (or their computed y when the parent row is missing). They never push
+ * settled cards. Rows, edges, and bounds are rebuilt from the reconciled card
+ * positions so every endpoint stays attached.
  *
  * @param {{ groups: any[], rows?: any[], edges?: any[], width?: number, height?: number } | null} previous
  * @param {ReturnType<typeof computeLayout>} next
@@ -215,9 +222,29 @@ export function reconcileLayout(previous, next, { anchorPath = null } = {}) {
   if (!next || next.groups.length === 0) {
     return { width: 0, height: 0, groups: [], rows: [], edges: [] };
   }
+  const EPSILON = 0.001;
   const previousGroups = new Map(
     (previous?.groups ?? []).map((group) => [group.path, group]),
   );
+  const nextByPath = new Map(next.groups.map((group) => [group.path, group]));
+  const removedGroups = (previous?.groups ?? []).filter(
+    (group) => !nextByPath.has(group.path),
+  );
+  // Parent row relation for each rendered child card, straight from the
+  // layout's edges so a child without an anchor row falls back to its computed y.
+  /** @type {Map<string, { parentPath: string, rowIndex: number }>} */
+  const parentRows = new Map();
+  for (const edge of next.edges ?? []) {
+    const parent = nextByPath.get(edge.from);
+    if (!parent) continue;
+    const rowIndex = parent.rows.findIndex(
+      (row) => row.node.path === edge.childPath,
+    );
+    if (rowIndex >= 0) {
+      parentRows.set(edge.childPath, { parentPath: edge.from, rowIndex });
+    }
+  }
+
   /** @type {Map<number, any[]>} */
   const columns = new Map();
   for (const group of next.groups) {
@@ -227,76 +254,164 @@ export function reconcileLayout(previous, next, { anchorPath = null } = {}) {
   }
   /** @type {Map<string, number>} */
   const placedY = new Map();
-  const desiredY = (group) => {
-    const old = previousGroups.get(group.path);
-    return old ? old.y : group.y;
+  const byComputedOrder = (left, right) =>
+    left.y - right.y || left.path.localeCompare(right.path);
+  const belowRemovedInterval = (y) =>
+    removedGroups.some(
+      (removed) => y >= removed.y + removed.height - EPSILON,
+    );
+  // Preferred y follows the parent row in the reconciled layout. Columns are
+  // processed left to right, so the parent's card is already settled here.
+  const preferredY = (group) => {
+    let preferred = group.y;
+    const relation = parentRows.get(group.path);
+    if (relation) {
+      const parentY = placedY.get(relation.parentPath);
+      if (parentY != null) {
+        const rowTop =
+          parentY +
+          HEADER_HEIGHT +
+          GROUP_PADDING +
+          relation.rowIndex * ROW_HEIGHT;
+        preferred = rowTop + ROW_HEIGHT / 2 - HEADER_HEIGHT / 2;
+      }
+    }
+    return Math.max(0, preferred);
   };
 
-  for (const column of columns.values()) {
-    column.sort(
-      (left, right) =>
-        left.y - right.y || left.path.localeCompare(right.path),
-    );
+  // Columns left to right: a parent column is settled before its children's
+  // column, so a new child can align to its parent row's reconciled y.
+  for (const x of [...columns.keys()].sort((left, right) => left - right)) {
+    const column = columns.get(x);
+    const existing = column
+      .filter((group) => previousGroups.has(group.path))
+      .sort(byComputedOrder);
+    const added = column.filter((group) => !previousGroups.has(group.path));
+    const desiredOldY = (group) => previousGroups.get(group.path).y;
     const anchorIndex =
       anchorPath && previousGroups.has(anchorPath)
-        ? column.findIndex((group) => group.path === anchorPath)
+        ? existing.findIndex((group) => group.path === anchorPath)
         : -1;
 
+    /** @type {{ group: any, y: number }[]} */
+    const settled = [];
     if (anchorIndex < 0) {
       let floor = -Infinity;
-      for (const group of column) {
-        const y = Math.max(desiredY(group), floor);
-        placedY.set(group.path, y);
+      for (const group of existing) {
+        const y = Math.max(desiredOldY(group), floor);
+        settled.push({ group, y });
         floor = y + group.height;
       }
-      continue;
-    }
-
-    const anchor = column[anchorIndex];
-    const anchorY = previousGroups.get(anchor.path).y;
-    const before = [];
-    let floor = -Infinity;
-    for (let index = 0; index < anchorIndex; index += 1) {
-      const group = column[index];
-      const y = Math.max(desiredY(group), floor);
-      before.push({ group, y });
-      floor = y + group.height;
-    }
-    // Cards before the anchor in the same column never push the anchor down:
-    // if growth makes them collide, pack them back upward out of its way.
-    if (before.length > 0 && floor > anchorY) {
-      let limit = anchorY;
-      for (let index = before.length - 1; index >= 0; index -= 1) {
-        const entry = before[index];
-        entry.y = Math.min(
-          desiredY(entry.group),
-          limit - entry.group.height,
-        );
-        limit = entry.y;
+    } else {
+      const anchor = existing[anchorIndex];
+      const anchorY = desiredOldY(anchor);
+      const before = [];
+      let floor = -Infinity;
+      for (let index = 0; index < anchorIndex; index += 1) {
+        const group = existing[index];
+        const y = Math.max(desiredOldY(group), floor);
+        before.push({ group, y });
+        floor = y + group.height;
       }
-      if (before[0].y < 0) {
-        let cursor = 0;
-        for (const entry of before) {
-          entry.y = Math.max(desiredY(entry.group), cursor);
-          cursor = entry.y + entry.group.height;
+      // Cards before the anchor in the same column never push the anchor down:
+      // if growth makes them collide, pack them back upward out of its way.
+      if (before.length > 0 && floor > anchorY) {
+        let limit = anchorY;
+        for (let index = before.length - 1; index >= 0; index -= 1) {
+          const entry = before[index];
+          entry.y = Math.min(
+            desiredOldY(entry.group),
+            limit - entry.group.height,
+          );
+          limit = entry.y;
+        }
+        if (before[0].y < 0) {
+          let cursor = 0;
+          for (const entry of before) {
+            entry.y = Math.max(desiredOldY(entry.group), cursor);
+            cursor = entry.y + entry.group.height;
+          }
         }
       }
+      for (const entry of before) settled.push(entry);
+      const placedAnchorY = Math.max(
+        anchorY,
+        before.length > 0
+          ? before[before.length - 1].y +
+              before[before.length - 1].group.height
+          : anchorY,
+      );
+      settled.push({ group: anchor, y: placedAnchorY });
+      let cursor = placedAnchorY + anchor.height;
+      for (let index = anchorIndex + 1; index < existing.length; index += 1) {
+        const group = existing[index];
+        const y = Math.max(desiredOldY(group), cursor);
+        settled.push({ group, y });
+        cursor = y + group.height;
+      }
     }
-    for (const entry of before) placedY.set(entry.group.path, entry.y);
-    const placedAnchorY = Math.max(
-      anchorY,
-      before.length > 0
-        ? before[before.length - 1].y +
-            before[before.length - 1].group.height
-        : anchorY,
-    );
-    placedY.set(anchor.path, placedAnchorY);
-    let cursor = placedAnchorY + anchor.height;
-    for (let index = anchorIndex + 1; index < column.length; index += 1) {
-      const group = column[index];
-      const y = Math.max(desiredY(group), cursor);
+
+    // Collapse compaction: only when a previous card actually disappeared,
+    // cards under its freed interval may move up toward their preferred y.
+    // The anchor never moves, and no card crosses a settled one.
+    /** @type {{ group: any, y: number }[]} */
+    const compacted = [];
+    let topLimit = 0;
+    for (const entry of settled) {
+      const group = entry.group;
+      const isAnchor = anchorIndex >= 0 && group.path === anchorPath;
+      let y = entry.y;
+      if (
+        !isAnchor &&
+        removedGroups.length > 0 &&
+        belowRemovedInterval(entry.y)
+      ) {
+        const preferred = preferredY(group);
+        if (preferred < entry.y - EPSILON) {
+          const candidate = Math.max(topLimit, preferred);
+          if (candidate < entry.y) y = candidate;
+        }
+      }
+      compacted.push({ group, y });
       placedY.set(group.path, y);
-      cursor = y + group.height;
+      topLimit = y + group.height;
+    }
+
+    /** @type {{ start: number, end: number }[]} */
+    const occupied = compacted
+      .map(({ group, y }) => ({ start: y, end: y + group.height }))
+      .sort((left, right) => left.start - right.start || left.end - right.end);
+
+    const addedEntries = added
+      .map((group) => ({ group, preferred: preferredY(group) }))
+      .sort(
+        (left, right) =>
+          left.preferred - right.preferred ||
+          left.group.path.localeCompare(right.group.path),
+      );
+
+    for (const { group, preferred } of addedEntries) {
+      let y = preferred;
+      // Walk down through occupied intervals until this card's full height fits.
+      for (;;) {
+        let blockerEnd = -Infinity;
+        for (const interval of occupied) {
+          if (
+            interval.start < y + group.height - EPSILON &&
+            interval.end > y + EPSILON &&
+            interval.end > blockerEnd
+          ) {
+            blockerEnd = interval.end;
+          }
+        }
+        if (!Number.isFinite(blockerEnd)) break;
+        y = blockerEnd;
+      }
+      placedY.set(group.path, y);
+      occupied.push({ start: y, end: y + group.height });
+      occupied.sort(
+        (left, right) => left.start - right.start || left.end - right.end,
+      );
     }
   }
 

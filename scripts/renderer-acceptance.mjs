@@ -245,6 +245,111 @@ const ANCHOR_FIXTURE = {
   ],
 };
 
+/**
+ * RKS-144 screenshot shape: Documents has several expanded siblings whose
+ * nested Library cards make the band layout's computed y much lower than the
+ * RK-photos row, while RK-photos' own column interval is free.
+ */
+const DOCS_ROOT = {
+  rootId: "root-docs",
+  path: "/Users/tester/Documents",
+  name: "Documents",
+  lastOpenedAt: 1765000000,
+};
+const DOCS = DOCS_ROOT.path;
+const DOCS_SIBLINGS = ["Adobe", "Codex", "Obsidian Vault"];
+function docsLibrary(dir) {
+  return Array.from({ length: 6 }, (_, index) =>
+    node({
+      parentId: dir,
+      name: `asset-${String(index + 1).padStart(2, "0")}.png`,
+      path: `${dir}/asset-${String(index + 1).padStart(2, "0")}.png`,
+      size: 2048,
+    }),
+  );
+}
+const DOCS_FIXTURE = (() => {
+  const fixture = {};
+  fixture[DOCS] = [
+    ...DOCS_SIBLINGS.map((name) =>
+      node({
+        parentId: DOCS,
+        name,
+        path: `${DOCS}/${name}`,
+        kind: "folder",
+        hasChildren: true,
+        childCount: 1,
+        size: null,
+      }),
+    ),
+    ...Array.from({ length: 4 }, (_, index) =>
+      node({
+        parentId: DOCS,
+        name: `photo-${String(index + 1).padStart(2, "0")}.jpg`,
+        path: `${DOCS}/photo-${String(index + 1).padStart(2, "0")}.jpg`,
+        size: 4096,
+      }),
+    ),
+    node({
+      parentId: DOCS,
+      name: "RK-photos",
+      path: `${DOCS}/RK-photos`,
+      kind: "folder",
+      hasChildren: true,
+      childCount: 2,
+      size: null,
+    }),
+    node({
+      parentId: DOCS,
+      name: "TeamsFinalShots",
+      path: `${DOCS}/TeamsFinalShots`,
+      kind: "folder",
+      hasChildren: true,
+      childCount: 1,
+      size: null,
+    }),
+  ];
+  for (const name of DOCS_SIBLINGS) {
+    const dir = `${DOCS}/${name}`;
+    const library = `${dir}/Library`;
+    fixture[dir] = [
+      node({
+        parentId: dir,
+        name: "Library",
+        path: library,
+        kind: "folder",
+        hasChildren: true,
+        childCount: 6,
+        size: null,
+      }),
+    ];
+    fixture[library] = docsLibrary(library);
+  }
+  fixture[`${DOCS}/RK-photos`] = [
+    node({
+      parentId: `${DOCS}/RK-photos`,
+      name: "beach.png",
+      path: `${DOCS}/RK-photos/beach.png`,
+      size: 2048,
+    }),
+    node({
+      parentId: `${DOCS}/RK-photos`,
+      name: "sunset.png",
+      path: `${DOCS}/RK-photos/sunset.png`,
+      size: 2048,
+    }),
+  ];
+  fixture[`${DOCS}/TeamsFinalShots`] = [
+    node({
+      parentId: `${DOCS}/TeamsFinalShots`,
+      name: "final.png",
+      path: `${DOCS}/TeamsFinalShots/final.png`,
+      size: 2048,
+    }),
+  ];
+  return fixture;
+})();
+
 /** A 24-level chain so Load more batches and the 20-level cap are exercised. */
 const DEEP_FIXTURE = (() => {
   const fixture = {};
@@ -4611,6 +4716,376 @@ async function runPass(deviceScaleFactor) {
     allView,
   );
   await allPage.close();
+
+  // RKS-144: newly revealed child cards pack into the first free vertical
+  // interval beside their parent row; settled cards stay put, edges follow,
+  // and a later collapse compacts cards upward into the freed interval.
+  const docsPage = await browser.newPage({
+    viewport: { width: 1600, height: 1000 },
+    deviceScaleFactor,
+  });
+  await docsPage.addInitScript(installStub, {
+    fixture: DOCS_FIXTURE,
+    ROOT: DOCS_ROOT,
+  });
+  await docsPage.goto(`http://127.0.0.1:${port}/index.html?defaults=1`);
+  await docsPage.waitForSelector(`.dir-group[data-path="${DOCS}"] .group-more`, {
+    timeout: 15000,
+  });
+  await docsPage.evaluate((root) => {
+    document
+      .querySelector(`.dir-group[data-path="${root}"] .group-more`)
+      ?.click();
+  }, DOCS);
+  await docsPage.waitForSelector(`.file-row[data-path="${DOCS}/RK-photos"]`, {
+    timeout: 5000,
+  });
+  await docsPage.waitForTimeout(280);
+
+  async function expandDocsFolder(path, rowPath) {
+    await docsPage.evaluate((target) => {
+      document
+        .querySelector(`.file-row[data-path="${target}"] .file-row__chevron`)
+        ?.click();
+    }, path);
+    await docsPage.waitForSelector(`.dir-group[data-path="${path}"]`, {
+      timeout: 5000,
+    });
+    await docsPage.waitForSelector(`.file-row[data-path="${rowPath}"]`, {
+      timeout: 5000,
+    });
+    await docsPage.waitForTimeout(380);
+  }
+  for (const name of DOCS_SIBLINGS) {
+    const dir = `${DOCS}/${name}`;
+    await expandDocsFolder(dir, `${dir}/Library`);
+    await expandDocsFolder(`${dir}/Library`, `${dir}/Library/asset-05.png`);
+  }
+
+  const DOCS_RK = `${DOCS}/RK-photos`;
+  const DOCS_ADOBE = `${DOCS}/Adobe`;
+  const DOCS_CODEX = `${DOCS}/Codex`;
+  const DOCS_OBSIDIAN = `${DOCS}/Obsidian Vault`;
+  const snapDocs = () =>
+    docsPage.evaluate(() => {
+      const world = document.querySelector(".world");
+      const scaleMatch = /scale\(([-0-9.]+)\)/.exec(world.style.transform);
+      const scale = scaleMatch ? Number(scaleMatch[1]) : 1;
+      const cards = {};
+      for (const element of document.querySelectorAll(".dir-group")) {
+        const rect = element.getBoundingClientRect();
+        cards[element.dataset.path] = {
+          x: parseFloat(element.style.left),
+          y: parseFloat(element.style.top),
+          height: rect.height / scale,
+          screenTop: rect.top,
+          screenBottom: rect.bottom,
+        };
+      }
+      const rows = {};
+      for (const element of document.querySelectorAll(".file-row")) {
+        const rect = element.getBoundingClientRect();
+        rows[element.dataset.path] = {
+          top: rect.top,
+          bottom: rect.bottom,
+          left: rect.left,
+          right: rect.right,
+        };
+      }
+      const edges = {};
+      for (const element of document.querySelectorAll("#edge-layer .edge")) {
+        const match = /([-0-9.]+)\s+([-0-9.]+)\s*$/.exec(
+          element.getAttribute("d") ?? "",
+        );
+        if (!match) continue;
+        edges[element.dataset.childPath] = {
+          x: Number(match[1]),
+          y: Number(match[2]),
+        };
+      }
+      return {
+        transform: world.style.transform,
+        cards,
+        rows,
+        edges,
+        viewport: { width: window.innerWidth, height: window.innerHeight },
+      };
+    });
+
+  const findCardOverlap = (cards) => {
+    const columns = new Map();
+    for (const [cardPath, card] of Object.entries(cards)) {
+      const key = String(card.x);
+      const column = columns.get(key) ?? [];
+      column.push({ path: cardPath, ...card });
+      columns.set(key, column);
+    }
+    for (const column of columns.values()) {
+      column.sort((left, right) => left.y - right.y);
+      for (let index = 1; index < column.length; index += 1) {
+        const previous = column[index - 1];
+        const current = column[index];
+        if (current.y < previous.y + previous.height - 0.5) {
+          return { previous: previous.path, current: current.path };
+        }
+      }
+    }
+    return null;
+  };
+  const edgesAttached = (snapshot) =>
+    Object.entries(snapshot.cards)
+      .filter(([cardPath]) => cardPath !== DOCS)
+      .every(([cardPath, card]) => {
+        const edge = snapshot.edges[cardPath];
+        return (
+          Boolean(edge) &&
+          Math.abs(edge.x - card.x) <= 0.5 &&
+          Math.abs(edge.y - (card.y + 14)) <= 0.5
+        );
+      });
+
+  const beforeRk = await snapDocs();
+  const adobeCard = beforeRk.cards[DOCS_ADOBE];
+  const codexCard = beforeRk.cards[DOCS_CODEX];
+  const obsidianCard = beforeRk.cards[DOCS_OBSIDIAN];
+  const adobeLibrary = beforeRk.cards[`${DOCS_ADOBE}/Library`];
+  const codexLibrary = beforeRk.cards[`${DOCS_CODEX}/Library`];
+  const obsidianLibrary = beforeRk.cards[`${DOCS_OBSIDIAN}/Library`];
+  check(
+    `${prefix}: RKS-144 chevron expansion aligns free cards and packs blocked ones below without overlap`,
+    Boolean(adobeCard && codexCard && obsidianCard) &&
+      Boolean(adobeLibrary && codexLibrary && obsidianLibrary) &&
+      Math.abs(adobeCard.screenTop - beforeRk.rows[DOCS_ADOBE].top) <= 1.5 &&
+      Math.abs(
+        adobeLibrary.screenTop - beforeRk.rows[`${DOCS_ADOBE}/Library`].top,
+      ) <= 1.5 &&
+      codexCard.y >= adobeCard.y + adobeCard.height - 0.5 &&
+      obsidianCard.y >= codexCard.y + codexCard.height - 0.5 &&
+      codexLibrary.y >= adobeLibrary.y + adobeLibrary.height - 0.5 &&
+      obsidianLibrary.y >= codexLibrary.y + codexLibrary.height - 0.5 &&
+      findCardOverlap(beforeRk.cards) === null,
+    {
+      adobeCard,
+      codexCard,
+      obsidianCard,
+      adobeLibrary,
+      codexLibrary,
+      obsidianLibrary,
+      adobeRow: beforeRk.rows[DOCS_ADOBE],
+      adobeLibraryRow: beforeRk.rows[`${DOCS_ADOBE}/Library`],
+      overlap: findCardOverlap(beforeRk.cards),
+    },
+  );
+
+  await docsPage.evaluate((target) => {
+    document.querySelector(`.file-row[data-path="${target}"]`)?.click();
+  }, DOCS_RK);
+  await docsPage.waitForSelector(`.dir-group[data-path="${DOCS_RK}"]`, {
+    timeout: 5000,
+  });
+  await docsPage.waitForSelector(`.file-row[data-path="${DOCS_RK}/beach.png"]`, {
+    timeout: 5000,
+  });
+  await docsPage.waitForTimeout(440);
+  const afterRk = await snapDocs();
+  const rkCard = afterRk.cards[DOCS_RK];
+  const existingCardsHeld = Object.entries(beforeRk.cards).every(
+    ([cardPath, card]) => {
+      const after = afterRk.cards[cardPath];
+      return (
+        Boolean(after) &&
+        Math.abs(after.x - card.x) <= 0.5 &&
+        Math.abs(after.y - card.y) <= 0.5
+      );
+    },
+  );
+  check(
+    `${prefix}: RKS-144 selecting RK-photos opens its card level with the row in free space without moving cards or camera`,
+    Boolean(rkCard) &&
+      afterRk.rows[DOCS_RK] &&
+      Math.abs(rkCard.screenTop - afterRk.rows[DOCS_RK].top) <= 1.5 &&
+      rkCard.screenTop >= 0 &&
+      rkCard.screenBottom <= afterRk.viewport.height &&
+      afterRk.transform === beforeRk.transform &&
+      existingCardsHeld &&
+      findCardOverlap(afterRk.cards) === null &&
+      edgesAttached(afterRk),
+    {
+      transformBefore: beforeRk.transform,
+      transformAfter: afterRk.transform,
+      rkCard,
+      rkRow: afterRk.rows[DOCS_RK],
+      existingCardsHeld,
+      overlap: findCardOverlap(afterRk.cards),
+      edgesAttached: edgesAttached(afterRk),
+      rkEdge: afterRk.edges[DOCS_RK],
+    },
+  );
+
+  const beforeCollapse = await snapDocs();
+  const collapseCalls = await docsPage.evaluate(async (target) => {
+    const calls = [];
+    const original = Element.prototype.animate;
+    Element.prototype.animate = function (...args) {
+      calls.push(Number(args[1]?.duration) || 0);
+      return original.apply(this, args);
+    };
+    document
+      .querySelector(`.file-row[data-path="${target}"] .file-row__chevron`)
+      ?.click();
+    await new Promise((resolve) => setTimeout(resolve, 440));
+    Element.prototype.animate = original;
+    return calls;
+  }, DOCS_CODEX);
+  const afterCollapse = await snapDocs();
+  const obsidianCardAfter = afterCollapse.cards[DOCS_OBSIDIAN];
+  const obsidianLibraryAfter = afterCollapse.cards[`${DOCS_OBSIDIAN}/Library`];
+  const collapseKeptSettled = [
+    DOCS,
+    DOCS_ADOBE,
+    `${DOCS_ADOBE}/Library`,
+    DOCS_RK,
+  ].every((cardPath) => {
+    const before = beforeCollapse.cards[cardPath];
+    const after = afterCollapse.cards[cardPath];
+    return (
+      Boolean(before && after) &&
+      Math.abs(after.x - before.x) <= 0.5 &&
+      Math.abs(after.y - before.y) <= 0.5
+    );
+  });
+  check(
+    `${prefix}: RKS-144 collapsing an expanded sibling compacts lower cards upward smoothly with no overlap`,
+    !afterCollapse.cards[DOCS_CODEX] &&
+      !afterCollapse.cards[`${DOCS_CODEX}/Library`] &&
+      Boolean(obsidianCardAfter && obsidianLibraryAfter) &&
+      obsidianCardAfter.y < beforeCollapse.cards[DOCS_OBSIDIAN].y &&
+      obsidianLibraryAfter.y <
+        beforeCollapse.cards[`${DOCS_OBSIDIAN}/Library`].y &&
+      afterCollapse.transform === beforeCollapse.transform &&
+      collapseKeptSettled &&
+      findCardOverlap(afterCollapse.cards) === null &&
+      edgesAttached(afterCollapse) &&
+      collapseCalls.some((duration) => duration === 180),
+    {
+      transformBefore: beforeCollapse.transform,
+      transformAfter: afterCollapse.transform,
+      obsidianBefore: beforeCollapse.cards[DOCS_OBSIDIAN],
+      obsidianAfter: obsidianCardAfter,
+      obsidianLibraryBefore:
+        beforeCollapse.cards[`${DOCS_OBSIDIAN}/Library`],
+      obsidianLibraryAfter,
+      collapseKeptSettled,
+      overlap: findCardOverlap(afterCollapse.cards),
+      edgesAttached: edgesAttached(afterCollapse),
+      collapseCalls,
+    },
+  );
+  await docsPage.close();
+
+  // RKS-144: heavy-folder Load all reveals the grown card through the same
+  // row-aligned placement and minimal-pan path, keeping the owner card still.
+  const heavyAlignPage = await browser.newPage({
+    viewport: { width: 1600, height: 1400 },
+    deviceScaleFactor,
+  });
+  await heavyAlignPage.addInitScript(installStub, {
+    fixture: FIXTURE,
+    ROOT,
+  });
+  await heavyAlignPage.goto(`http://127.0.0.1:${port}/index.html?defaults=1`);
+  await heavyAlignPage.waitForSelector(`.dir-group[data-path="${R}"] .group-more`, {
+    timeout: 15000,
+  });
+  await heavyAlignPage.evaluate((root) => {
+    document
+      .querySelector(`.dir-group[data-path="${root}"] .group-more`)
+      ?.click();
+  }, R);
+  await heavyAlignPage.waitForSelector(`.file-row[data-path="${HEAVY_PATH}"]`, {
+    timeout: 5000,
+  });
+  await heavyAlignPage.waitForTimeout(280);
+  const snapHeavy = () =>
+    heavyAlignPage.evaluate(({ root, heavy }) => {
+      const world = document.querySelector(".world");
+      const scaleMatch = /scale\(([-0-9.]+)\)/.exec(world.style.transform);
+      const scale = scaleMatch ? Number(scaleMatch[1]) : 1;
+      const cardOf = (path) => {
+        const element = document.querySelector(`.dir-group[data-path="${path}"]`);
+        if (!element) return null;
+        const rect = element.getBoundingClientRect();
+        return {
+          x: parseFloat(element.style.left),
+          y: parseFloat(element.style.top),
+          height: rect.height / scale,
+          screenTop: rect.top,
+          screenBottom: rect.bottom,
+        };
+      };
+      const row = document.querySelector(`.file-row[data-path="${heavy}"]`);
+      const rowRect = row?.getBoundingClientRect();
+      return {
+        transform: world.style.transform,
+        root: cardOf(root),
+        heavy: cardOf(heavy),
+        heavyRowTop: rowRect?.top ?? null,
+        viewport: { width: window.innerWidth, height: window.innerHeight },
+        rows: document.querySelectorAll(
+          `.dir-group[data-path="${heavy}"] .dir-group__body > .file-row`,
+        ).length,
+      };
+    }, { root: R, heavy: HEAVY_PATH });
+
+  const heavyBefore = await snapHeavy();
+  await heavyAlignPage.evaluate((path) => {
+    document.querySelector(`.file-row[data-path="${path}"]`)?.click();
+  }, HEAVY_PATH);
+  await heavyAlignPage.waitForSelector(`.dir-group[data-path="${HEAVY_PATH}"]`, {
+    timeout: 5000,
+  });
+  await heavyAlignPage.waitForTimeout(380);
+  const heavyWarning = await snapHeavy();
+  await heavyAlignPage.evaluate((path) => {
+    document
+      .querySelector(
+        `.dir-group[data-path="${path}"] .group-note__action`,
+      )
+      ?.click();
+  }, HEAVY_PATH);
+  await heavyAlignPage.waitForFunction(
+    (path) =>
+      document.querySelectorAll(
+        `.dir-group[data-path="${path}"] .dir-group__body > .file-row`,
+      ).length === 12,
+    HEAVY_PATH,
+    { timeout: 8000 },
+  );
+  await heavyAlignPage.waitForTimeout(460);
+  const heavyLoadedAlign = await snapHeavy();
+  check(
+    `${prefix}: RKS-144 Load all keeps the heavy card aligned with its row and reveals it without moving the owner card or camera`,
+    Boolean(heavyWarning.heavy && heavyLoadedAlign.heavy) &&
+      heavyWarning.rows === 0 &&
+      heavyLoadedAlign.rows === 12 &&
+      Math.abs(heavyWarning.heavy.screenTop - heavyWarning.heavyRowTop) <= 1.5 &&
+      Math.abs(
+        heavyLoadedAlign.heavy.y -
+          heavyWarning.heavy.y,
+      ) <= 0.5 &&
+      heavyLoadedAlign.root.y === heavyBefore.root.y &&
+      heavyLoadedAlign.root.x === heavyBefore.root.x &&
+      heavyLoadedAlign.transform === heavyBefore.transform &&
+      heavyLoadedAlign.heavy.screenTop >= 0 &&
+      heavyLoadedAlign.heavy.screenBottom <=
+        heavyLoadedAlign.viewport.height - 8 + 0.5,
+    {
+      before: heavyBefore,
+      warning: heavyWarning,
+      loaded: heavyLoadedAlign,
+    },
+  );
+  await heavyAlignPage.close();
 
   check(`${prefix}: no console errors`, consoleErrors.length === 0, consoleErrors);
 

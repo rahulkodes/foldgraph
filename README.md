@@ -688,6 +688,15 @@ folders near the viewport edges that unfolding a card can extend past the right/
    their reconciled positions instead of snapping back. Open a different root: the reconciled
    layout resets for the fresh graph.
 
+### New-card placement QA (RKS-144)
+
+Open `Documents` with `Adobe`, `Codex`, and `Obsidian Vault` expanded, then select `RK-photos`. Its
+card opens in the first free vertical interval beside its parent row (level with the row when that
+space is free), existing cards stay put, edges re-route to the card header, and the camera does not
+pan when both fit. If the aligned space is occupied, the new card packs below the blocker and later
+compacts upward into the freed interval when that blocker is collapsed. Repeat for a chevron
+expand, an unfolded card, and **Load all** on a heavy folder.
+
 ### Packaged-app QA (T9)
 
 Run on the build machine (macOS 27.2.1, Apple silicon, no Developer ID identity). The app was
@@ -782,6 +791,12 @@ their edge paths/dots smoothly; overflow unfolds pan only by the missing 8 px-ma
 250–350 ms eased tween and end fully inside; pan/zoom/Fit during that tween cancels it cleanly;
 reduced motion or Animations off applies the final pan and layout instantly with no `animate()`
 calls; and folding the root keeps its own card and camera still.
+
+The RKS-144 checks cover new-card placement in partially occupied columns: chevron expansion aligns
+free cards with their parent rows and packs blocked ones below without overlap, selecting
+`RK-photos` opens its card level with its row with existing cards and camera still, edges stay
+attached, collapsing a sibling compacts cards upward smoothly with no overlap, and heavy-folder
+**Load all** keeps the grown card row-aligned without moving the owner card or camera.
 
 ## Security baseline
 
