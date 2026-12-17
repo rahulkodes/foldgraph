@@ -8,8 +8,11 @@
 
 import { createGraphView, STRUCTURE_CAMERA_DURATION } from "./graph.js";
 import { createDragController } from "./drag.js";
+import { createMinimapController } from "./minimap.js";
 import { createOperations } from "./ops.js";
+import { createPalette } from "./palette.js";
 import * as format from "./format.js";
+import * as shortcuts from "./shortcuts.js";
 import * as store from "./store.js";
 import * as ui from "./ui.js";
 
@@ -47,6 +50,17 @@ let watchSignature = "";
 let focusTimer = 0;
 let lastFocusRescan = 0;
 let grantPending = false;
+
+/** Navigation layer: minimap, HUD, command palette. */
+let palette = null;
+let minimap = null;
+let navigationResizeObserver = null;
+let lastHudKey = "";
+let lastMinimapKey = "";
+let paletteIndexCache = { key: "", places: null };
+let paletteRootRevision = 0;
+const MAX_PALETTE_PLACES_INDEX = 5000;
+const MINIMAP_MIN_CANVAS_WIDTH = 640;
 
 /**
  * Progressive-loading state. Kept apart from the global `busy` flag so
@@ -95,7 +109,13 @@ async function boot() {
   document.documentElement.dataset.platform = ui.platformKey();
   ui.hydrateIcons();
   ui.renderInspectorActions();
+  try {
+    await shortcuts.loadShortcutRegistry();
+  } catch {
+    // The DOM's legacy accelerators still work without the shared registry.
+  }
   createGraph();
+  createNavigation();
   createFileManagement();
   wireEvents();
   applyTheme(readTheme(), false);
@@ -104,6 +124,7 @@ async function boot() {
 
   renderChrome();
   renderWelcomeState();
+  syncNavigationChrome(true);
   void listenExternalDrag();
   void listenFsChanges();
   void listenMenuActions();
@@ -173,7 +194,320 @@ function createGraph() {
     onNewFolderCancel: () => cancelEditing(),
     onContextMenu: (path, event) => openContextMenu(path, event),
     onZoomChange: (percent) => ui.renderZoom(percent),
+    onCameraChange: () => syncNavigationChrome(),
+    onSceneChange: () => syncNavigationChrome(),
   });
+}
+
+/* ---------------------------------------------------------- navigation UI */
+
+function createNavigation() {
+  const paletteLayer = document.getElementById("palette-layer");
+  const paletteInput = document.getElementById("palette-input");
+  const paletteResults = document.getElementById("palette-results");
+  if (paletteLayer && paletteInput && paletteResults) {
+    palette = createPalette({
+      layer: paletteLayer,
+      input: paletteInput,
+      results: paletteResults,
+      onRun: (item) => runPaletteItem(item),
+      onClose: () => syncMenuState(),
+    });
+  }
+
+  const minimapPanel = document.getElementById("minimap");
+  const minimapCanvas = document.getElementById("minimap-canvas");
+  if (minimapPanel && minimapCanvas) {
+    minimap = createMinimapController({
+      panel: minimapPanel,
+      canvas: minimapCanvas,
+      getSnapshot: () => {
+        if (!graph) return null;
+        const layout = graph.getLayout();
+        const viewport = document.getElementById("viewport");
+        const selection = new Set();
+        for (const path of state.selection) {
+          selection.add(path);
+          const owner = ownerCardOf(path);
+          if (owner) selection.add(owner);
+        }
+        const matches = new Set();
+        for (const path of state.root ? searchSet() : []) {
+          matches.add(path);
+          const owner = ownerCardOf(path);
+          if (owner) matches.add(owner);
+        }
+        const current = store.currentSearchMatch()?.path ?? null;
+        return {
+          bounds: { x: 0, y: 0, width: layout.width, height: layout.height },
+          groups: layout.groups,
+          selection,
+          primary: state.selected,
+          matches,
+          currentMatch: current ? ownerCardOf(current) : null,
+          camera: graph.getCamera(),
+          viewport: {
+            width: viewport?.clientWidth ?? 0,
+            height: viewport?.clientHeight ?? 0,
+          },
+        };
+      },
+      onJump: (worldPoint, { animate }) => {
+        if (!graph || !state.root) return;
+        graph.centerOnWorldPoint(worldPoint, { animate, duration: 200 });
+      },
+    });
+  }
+
+  const viewport = document.getElementById("viewport");
+  if (viewport && typeof ResizeObserver === "function") {
+    navigationResizeObserver = new ResizeObserver(() => {
+      syncNavigationChrome(true);
+    });
+    navigationResizeObserver.observe(viewport);
+  } else {
+    window.addEventListener("resize", () => syncNavigationChrome(true));
+  }
+}
+
+/** The tri-state minimap preference resolved against the current graph size. */
+function effectiveMinimapVisibility() {
+  const preference = state.settings.minimapVisible;
+  if (preference === true || preference === false) return preference;
+  return (graph?.getLayout()?.groups?.length ?? 0) > 20;
+}
+
+function minimapCanvasWideEnough() {
+  const viewport = document.getElementById("viewport");
+  return (viewport?.clientWidth ?? 0) >= MINIMAP_MIN_CANVAS_WIDTH;
+}
+
+/**
+ * Keep the HUD and minimap chrome in sync with selection, layout, and camera.
+ * Cheap on camera frames: DOM state only changes when a signature flips.
+ */
+function syncNavigationChrome(force = false) {
+  const root = state.root;
+  const layout = graph?.getLayout?.();
+  const hasLayout = Boolean(layout && layout.groups.length > 0);
+  const recenterVisible = Boolean(
+    root &&
+      hasLayout &&
+      graph &&
+      !graph.isPathInViewport(root.path, { preferGroup: true }),
+  );
+  const hudKey = `${Boolean(root)}|${state.selection.size > 0}|${recenterVisible}`;
+  if (force || hudKey !== lastHudKey) {
+    lastHudKey = hudKey;
+    ui.renderNavigationHud({
+      hasRoot: Boolean(root),
+      hasSelection: state.selection.size > 0,
+      recenterVisible,
+    });
+  }
+  const shellVisible = Boolean(root) && minimapCanvasWideEnough();
+  const panelVisible = shellVisible && effectiveMinimapVisibility();
+  const minimapKey = `${shellVisible}|${panelVisible}`;
+  if (force || minimapKey !== lastMinimapKey) {
+    lastMinimapKey = minimapKey;
+    ui.renderMinimap({
+      shellVisible,
+      panelVisible,
+      pressed: panelVisible,
+    });
+    if (panelVisible) minimap?.invalidate({ immediate: true });
+  } else if (panelVisible) {
+    minimap?.invalidate();
+  }
+}
+
+function toggleMinimap() {
+  if (!state.root) return;
+  void updateAppSettings({ minimapVisible: !effectiveMinimapVisibility() });
+}
+
+function openCommandPalette() {
+  if (!palette || palette.isOpen()) return;
+  palette.open(buildPaletteIndex());
+}
+
+function openShortcutSheet() {
+  const registry = shortcuts.getShortcutRegistry();
+  if (!registry) return;
+  ui.showShortcutSheet({ registry, platform: ui.platformKey() });
+}
+
+function paletteIndexKey() {
+  if (!state.root) return "none";
+  return [
+    state.root.rootId,
+    state.root.path,
+    paletteRootRevision,
+    state.nodes.size,
+    state.listings.size,
+    state.filters.showFiles ? "f" : "-",
+    state.filters.showHidden ? "h" : "-",
+  ].join("|");
+}
+
+function buildPlaceIndex() {
+  if (!state.root) return [];
+  const key = paletteIndexKey();
+  if (paletteIndexCache.key === key && paletteIndexCache.places) {
+    return paletteIndexCache.places;
+  }
+  const rootPath = state.root.path;
+  const places = [];
+  const rootNode = store.rootNode();
+  if (rootNode) {
+    places.push({
+      path: rootPath,
+      name: rootNode.name,
+      pathLabel: rootNode.name,
+      kind: "folder",
+    });
+  }
+  store.walkLoaded((node) => {
+    if (places.length >= MAX_PALETTE_PLACES_INDEX) return;
+    const segments = format.pathSegments(node.path, rootPath);
+    const relative = segments
+      .slice(1)
+      .map((segment) => segment.name)
+      .join(" / ");
+    places.push({
+      path: node.path,
+      name: node.name,
+      pathLabel: relative || node.path,
+      kind: node.kind,
+    });
+  });
+  paletteIndexCache = { key, places };
+  return places;
+}
+
+function paletteActionAvailability(entry, menuState) {
+  const root = state.root;
+  const selectedCount = state.selection.size;
+  const selectedPaths = store.selectedPaths();
+  const node = state.selected ? store.nodeFor(state.selected) : null;
+  switch (entry.precondition) {
+    case "hasRoot":
+      return root
+        ? { disabled: false, reason: "" }
+        : { disabled: true, reason: "Open a folder first" };
+    case "selection":
+      if (selectedCount > 0 && root) return { disabled: false, reason: "" };
+      return {
+        disabled: true,
+        reason: root ? "Select an item first" : "Open a folder first",
+      };
+    case "rename": {
+      if (!root) return { disabled: true, reason: "Open a folder first" };
+      const isRoot = Boolean(node && node.path === root.path);
+      const canRename = Boolean(node && !isRoot && selectedPaths.length === 1);
+      return {
+        disabled: !canRename,
+        reason: canRename
+          ? ""
+          : isRoot
+            ? "The open folder can’t be renamed"
+            : selectedPaths.length > 1
+              ? "Select one item to rename"
+              : "Select a file or folder to rename",
+      };
+    }
+    case "trash": {
+      if (!root) return { disabled: true, reason: "Open a folder first" };
+      const includesRoot = selectedPaths.includes(root.path);
+      const canTrash = selectedCount > 0 && !includesRoot;
+      return {
+        disabled: !canTrash,
+        reason: canTrash
+          ? ""
+          : includesRoot
+            ? "The open folder can’t be moved to Trash"
+            : "Select an item to move to Trash",
+      };
+    }
+    case "undo":
+      return historyState.canUndo
+        ? { disabled: false, reason: "" }
+        : { disabled: true, reason: "Nothing to undo" };
+    case "redo":
+      return historyState.canRedo
+        ? { disabled: false, reason: "" }
+        : { disabled: true, reason: "Nothing to redo" };
+    case "goUp":
+      return menuState.canGoUp
+        ? { disabled: false, reason: "" }
+        : { disabled: true, reason: "Already at the top folder" };
+    case "goRoot":
+      return menuState.canGoRoot
+        ? { disabled: false, reason: "" }
+        : { disabled: true, reason: "Already at the root folder" };
+    default:
+      return { disabled: false, reason: "" };
+  }
+}
+
+function buildPaletteIndex() {
+  const menuState = currentMenuState({ ignoreTyping: true });
+  const registry = shortcuts.getShortcutRegistry();
+  const platform = ui.platformKey();
+  const actions = shortcuts.paletteActions(registry).map((entry) => {
+    const availability = paletteActionAvailability(entry, menuState);
+    return {
+      id: entry.id,
+      label: shortcuts.paletteLabel(entry),
+      aliases: entry.aliases ?? [],
+      shortcut: shortcuts.formatAccelerator(entry.accelerator, platform),
+      top: Boolean(entry.paletteTop),
+      disabled: availability.disabled,
+      reason: availability.reason,
+    };
+  });
+  const recents = state.recents.slice(0, 10).map((entry) => ({
+    path: entry.path,
+    name: entry.name || format.baseName(entry.path),
+    pathLabel: entry.path,
+  }));
+  return { places: buildPlaceIndex(), actions, recents };
+}
+
+function runPaletteItem(item) {
+  if (!item) return;
+  if (item.type === "action") {
+    dispatchMenuAction(item.id, "palette");
+    return;
+  }
+  if (item.type === "place") {
+    void revealPalettePlace(item.path);
+    return;
+  }
+  if (item.type === "recent") {
+    void openRecent({ path: item.path, name: item.name ?? "" });
+  }
+}
+
+async function revealPalettePlace(path) {
+  const root = state.root;
+  if (!root) return;
+  const id = root.rootId;
+  if (!store.nodeFor(path)) return;
+  const chain = format
+    .pathSegments(path, root.path)
+    .slice(0, -1)
+    .map((segment) => segment.path);
+  for (const dir of chain) {
+    if (!state.root || state.root.rootId !== id) return;
+    if (state.listings.get(dir)?.loaded) continue;
+    const outcome = await loadListing(dir);
+    if (!outcome.ok) return;
+  }
+  if (!state.root || state.root.rootId !== id) return;
+  loadedDepth = Math.max(loadedDepth, deepestLoadedDepth());
+  refreshLoadComplete();
+  selectPath(path, { focus: true, announce: true });
 }
 
 function createFileManagement() {
@@ -272,6 +606,7 @@ function renderStructure(options = {}) {
     renderChrome();
     return;
   }
+  paletteRootRevision += 1;
   const matches = searchSet();
   const primary = state.selected;
   const tree = store.buildTree();
@@ -393,6 +728,7 @@ function renderChrome() {
   });
   ui.setView(state.view);
   ui.setDocumentTitle(root?.name ?? null);
+  syncNavigationChrome();
   syncMenuState();
 }
 
@@ -591,6 +927,9 @@ function runMenuAction(id) {
     case "file.open":
       void openViaPicker();
       break;
+    case "file.reload":
+      void reloadCurrentRoot();
+      break;
     case "file.newFolder":
       void startNewFolder();
       break;
@@ -622,6 +961,41 @@ function runMenuAction(id) {
       break;
     case "view.fit":
       if (state.root) graph?.fit();
+      break;
+    case "view.fitSelection":
+      if (state.root) {
+        graph?.fitSelection(store.selectedPaths(), {
+          animate: true,
+          duration: STRUCTURE_CAMERA_DURATION,
+        });
+      }
+      break;
+    case "view.toggleMinimap":
+      toggleMinimap();
+      break;
+    case "view.commandPalette":
+      openCommandPalette();
+      break;
+    case "help.shortcuts":
+      openShortcutSheet();
+      break;
+    case "search.focus": {
+      const input = document.getElementById("search-input");
+      input?.focus();
+      input?.select?.();
+      break;
+    }
+    case "journal.open":
+      openJournal();
+      break;
+    case "edit.copyPath":
+      void copySelectedPath();
+      break;
+    case "edit.reveal":
+      void revealSelected();
+      break;
+    case "app.toggleTheme":
+      cycleTheme();
       break;
     case "view.showFiles":
       void updateAppSettings(
@@ -660,7 +1034,7 @@ function syncMenuState() {
   }, 20);
 }
 
-function currentMenuState() {
+function currentMenuState({ ignoreTyping = false } = {}) {
   const root = state.root;
   const node = selectedNode();
   const paths = store.selectedPaths();
@@ -668,9 +1042,11 @@ function currentMenuState() {
   const atRoot = Boolean(node && root && node.path === root.path);
   // While a text field or the inline editor owns the keyboard, app-level
   // Undo/Redo/Rename/Trash must be disabled so the native menu accelerator
-  // does not steal Cmd/Ctrl+Z from the field.
-  const typing =
-    Boolean(state.editing) || isTypingTarget(document.activeElement);
+  // does not steal Cmd/Ctrl+Z from the field. The command palette asks for the
+  // state behind its own input, so it opts out of the typing guard.
+  const typing = ignoreTyping
+    ? Boolean(state.editing)
+    : Boolean(state.editing) || isTypingTarget(document.activeElement);
   return {
     hasRoot: Boolean(root),
     canRename: Boolean(
@@ -679,8 +1055,10 @@ function currentMenuState() {
     canTrash: Boolean(!typing && root && paths.length > 0 && !includesRoot),
     canUndo: Boolean(!typing && historyState.canUndo),
     canRedo: Boolean(!typing && historyState.canRedo),
+    canFitSelection: Boolean(root && paths.length > 0),
     showFiles: Boolean(state.filters.showFiles),
     showHidden: Boolean(state.filters.showHidden),
+    minimapVisible: Boolean(effectiveMinimapVisibility()),
     inspectorOpen: ui.isInspectorOpen(),
     canGoUp: Boolean(node && root && !atRoot),
     canGoRoot: Boolean(root && !atRoot),
@@ -690,7 +1068,8 @@ function currentMenuState() {
 function modalOpen() {
   return (
     document.getElementById("sheet-layer")?.hidden === false ||
-    document.getElementById("progress-layer")?.hidden === false
+    document.getElementById("progress-layer")?.hidden === false ||
+    document.getElementById("palette-layer")?.hidden === false
   );
 }
 
@@ -1679,6 +2058,7 @@ async function activateRoot(root) {
   loadWarning = "";
   loadComplete = false;
   store.setRoot(root);
+  paletteIndexCache = { key: "", places: null };
   store.setLoading(root.path, true);
   ops?.resetHistory();
   drag?.cancel();
@@ -1715,6 +2095,44 @@ async function activateRoot(root) {
 
   if (previous && previous.rootId !== root.rootId) {
     invoke("close_root", { rootId: previous.rootId }).catch(() => {});
+  }
+}
+
+async function reloadCurrentRoot() {
+  if (!state.root || busy) return;
+  const id = state.root.rootId;
+  busy = true;
+  ui.setBusy(true);
+  state.status = "Reloading…";
+  renderChrome();
+  try {
+    await loadListing(state.root.path, { force: true });
+    if (!state.root || state.root.rootId !== id) return;
+    const expanded = [...state.expanded].filter(
+      (dir) => dir !== state.root.path && !store.isHeavyGuarded(dir),
+    );
+    await mapLimit(expanded, 8, async (dir) => {
+      const outcome = await loadListing(dir, { force: true });
+      if (!outcome.ok && !state.nodes.has(dir)) {
+        store.setExpanded(dir, false);
+        store.setLoading(dir, false);
+      }
+    });
+    if (!state.root || state.root.rootId !== id) return;
+    store.pruneSelection();
+    loadedDepth = deepestLoadedDepth();
+    refreshLoadComplete();
+    state.status = state.banner ? "Folder unavailable" : "Ready";
+    renderStructure();
+    if (state.search) applySearch();
+    if (state.selected) void loadDetails(state.selected);
+    ui.announce("Reloaded folder");
+  } catch (error) {
+    toastError(error);
+  } finally {
+    busy = false;
+    ui.setBusy(false);
+    renderChrome();
   }
 }
 
@@ -1775,6 +2193,7 @@ async function closeCurrentRoot() {
     // Closing is best-effort; the registry may already be gone.
   }
   store.clearRoot();
+  paletteIndexCache = { key: "", places: null };
   graph?.clear();
   ops?.resetHistory();
   drag?.cancel();
@@ -2591,6 +3010,19 @@ function wireEvents() {
     .getElementById("btn-zoom-out")
     ?.addEventListener("click", () => graph?.zoomBy(1 / 1.2));
   document.getElementById("btn-fit")?.addEventListener("click", () => graph?.fit());
+  document.getElementById("btn-fit-selection")?.addEventListener("click", () => {
+    dispatchMenuAction("view.fitSelection", "ui");
+  });
+  document.getElementById("btn-recenter-root")?.addEventListener("click", () => {
+    if (!state.root) return;
+    graph?.revealPathsMinimally(
+      [{ path: state.root.path, preferGroup: true }],
+      { animate: true, duration: STRUCTURE_CAMERA_DURATION },
+    );
+  });
+  document
+    .getElementById("btn-minimap-toggle")
+    ?.addEventListener("click", () => toggleMinimap());
   document
     .getElementById("btn-load-more")
     ?.addEventListener("click", () => void loadMoreLevels());
@@ -2675,6 +3107,21 @@ function onKeyDown(event) {
       clientX: rect.left + 16,
       clientY: rect.bottom,
     });
+    return;
+  }
+
+  // Registry-driven accelerators. Labels, menu accelerators, the palette, and
+  // the shortcut sheet all read src/shortcuts.json, so one match covers every
+  // listed shortcut. The legacy branch below remains as a fallback when the
+  // registry could not load.
+  const registryAction = shortcuts.resolveActionForKey(
+    shortcuts.getShortcutRegistry(),
+    event,
+    ui.platformKey(),
+  );
+  if (registryAction) {
+    event.preventDefault();
+    dispatchMenuAction(registryAction, "keyboard");
     return;
   }
 
@@ -2842,6 +3289,12 @@ window.foldgraph = {
   store,
   get graph() {
     return graph;
+  },
+  get minimap() {
+    return minimap;
+  },
+  get palette() {
+    return palette;
   },
   tree: () => store.buildTree(),
 };

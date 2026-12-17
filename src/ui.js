@@ -6,6 +6,7 @@
  */
 
 import { iconSvg } from "./icons.js";
+import { sheetSections } from "./shortcuts.js";
 import {
   baseName,
   formatBytes,
@@ -467,6 +468,47 @@ export function isInspectorOpen() {
 export function renderZoom(percent) {
   const label = document.getElementById("zoom-label");
   if (label) label.textContent = `${percent}%`;
+}
+
+/**
+ * Update the navigation HUD: Fit to Selection availability and the
+ * "Recentre on root" control shown only when the root card is off-screen.
+ * @param {{ hasRoot: boolean, hasSelection: boolean, recenterVisible: boolean }} options
+ */
+export function renderNavigationHud({ hasRoot, hasSelection, recenterVisible }) {
+  const fitSelection = document.getElementById("btn-fit-selection");
+  if (fitSelection) {
+    const enabled = Boolean(hasRoot && hasSelection);
+    fitSelection.disabled = !enabled;
+    const label = enabled
+      ? "Fit to Selection (⇧⌘0)"
+      : "Select a card or row to fit (⇧⌘0)";
+    fitSelection.title = label;
+    fitSelection.setAttribute("aria-label", label);
+  }
+  const recenter = document.getElementById("btn-recenter-root");
+  if (recenter) {
+    recenter.hidden = !(hasRoot && recenterVisible);
+  }
+}
+
+/**
+ * Show, hide, and update the collapsed state of the minimap shell. The
+ * preference is stored separately; this only reflects the effective UI state.
+ * @param {{ shellVisible: boolean, panelVisible: boolean, pressed: boolean }} options
+ */
+export function renderMinimap({ shellVisible, panelVisible, pressed }) {
+  const shell = document.getElementById("minimap-shell");
+  const panel = document.getElementById("minimap");
+  const toggle = document.getElementById("btn-minimap-toggle");
+  if (shell) shell.hidden = !shellVisible;
+  if (panel) panel.hidden = !panelVisible;
+  if (toggle) {
+    toggle.setAttribute("aria-pressed", String(Boolean(pressed)));
+    toggle.classList.toggle("is-active", Boolean(pressed));
+    toggle.title = pressed ? "Hide minimap (⇧⌘M)" : "Show minimap (⇧⌘M)";
+    toggle.setAttribute("aria-label", "Toggle minimap");
+  }
 }
 
 /**
@@ -1641,6 +1683,63 @@ export function showFirstRunSheet({ onComplete }) {
     dismissible: true,
     onDismiss: finish,
   });
+}
+
+/* -------------------------------------------------------- shortcut sheet */
+
+/**
+ * Modal keyboard shortcut sheet built from the shared action registry.
+ * Uses the generic sheet shell so focus trapping, Escape, and focus restore
+ * behave identically to every other sheet.
+ * @param {{ registry: any, platform?: string }} options
+ */
+export function showShortcutSheet({ registry, platform = platformKey() }) {
+  const body = document.createElement("div");
+  body.className = "shortcut-sheet";
+  const sections = sheetSections(registry, platform);
+  let rowCount = 0;
+  for (const section of sections) {
+    if (!section.rows.length) continue;
+    const group = document.createElement("section");
+    group.className = "shortcut-group";
+    group.dataset.group = section.title;
+    const heading = document.createElement("h3");
+    heading.className = "shortcut-group__title";
+    heading.textContent = section.title;
+    group.append(heading);
+    const list = document.createElement("div");
+    list.className = "shortcut-group__rows";
+    for (const row of section.rows) {
+      rowCount += 1;
+      const item = document.createElement("div");
+      item.className = "shortcut-row";
+      item.dataset.shortcutId = row.id;
+      const label = document.createElement("span");
+      label.className = "shortcut-row__label";
+      label.textContent = row.label;
+      const keys = document.createElement("kbd");
+      keys.className = "shortcut-row__keys";
+      keys.textContent = row.keys;
+      item.append(label, keys);
+      list.append(item);
+    }
+    group.append(list);
+    body.append(group);
+  }
+  const note = document.createElement("p");
+  note.className = "shortcut-sheet__note";
+  note.textContent = "Menu items show these shortcuts too.";
+  body.append(note);
+
+  openSheet({
+    title: "Keyboard Shortcuts",
+    body,
+    footer: [
+      sheetButton("Close", { primary: true, onClick: () => closeSheet() }),
+    ],
+    dismissible: true,
+  });
+  return { groups: sections.length, rows: rowCount };
 }
 
 /* --------------------------------------------------------------- progress */

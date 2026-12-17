@@ -125,6 +125,7 @@ fn app_preferences_have_safe_defaults() {
             confirm_trash: true,
             animations: true,
             first_run_complete: false,
+            minimap_visible: None,
         }
     );
     assert_eq!(DEFAULT_DEPTH, 10);
@@ -150,6 +151,7 @@ fn a_legacy_file_with_only_automation_roots_still_loads() {
     assert!(settings.confirm_trash);
     assert!(settings.animations);
     assert!(!settings.first_run_complete);
+    assert_eq!(settings.minimap_visible, None);
     assert_eq!(store.automation_roots(), vec!["/tmp/example".to_owned()]);
 }
 
@@ -241,6 +243,7 @@ fn preferences_round_trip_through_the_file() {
             confirm_trash: Some(false),
             animations: Some(false),
             first_run_complete: Some(true),
+            minimap_visible: Some(true),
         })
         .expect("update settings");
     save(&mut store);
@@ -257,8 +260,10 @@ fn preferences_round_trip_through_the_file() {
             confirm_trash: false,
             animations: false,
             first_run_complete: true,
+            minimap_visible: Some(true),
         }
     );
+    assert_eq!(loaded.app_settings().minimap_visible, Some(true));
 }
 
 #[test]
@@ -347,4 +352,58 @@ fn an_out_of_range_depth_in_the_file_is_normalized() {
     assert_eq!(store.app_settings().default_depth, MAX_DEFAULT_DEPTH);
     assert_eq!(store.app_settings().focus_depth, MIN_FOCUS_DEPTH);
     assert_eq!(store.app_settings().load_batch_size, MAX_LOAD_BATCH_SIZE);
+}
+
+#[test]
+fn minimap_visibility_is_tri_state_and_persists() {
+    let data = TestDir::new("settings-minimap");
+    let mut store = SettingsStore::load(data.path());
+    // Automatic by default: the renderer picks on/off from the graph size.
+    assert_eq!(store.app_settings().minimap_visible, None);
+
+    // Missing field in an older profile reads as automatic.
+    fs::write(data.path().join(SETTINGS_FILE), br#"{"showFiles":true}"#).expect("legacy settings");
+    let legacy = SettingsStore::load(data.path());
+    assert_eq!(legacy.app_settings().minimap_visible, None);
+
+    store
+        .update(&SettingsPatch {
+            minimap_visible: Some(false),
+            ..SettingsPatch::default()
+        })
+        .expect("hide minimap");
+    save(&mut store);
+    assert_eq!(
+        SettingsStore::load(data.path())
+            .app_settings()
+            .minimap_visible,
+        Some(false)
+    );
+
+    store
+        .update(&SettingsPatch {
+            minimap_visible: Some(true),
+            ..SettingsPatch::default()
+        })
+        .expect("show minimap");
+    save(&mut store);
+    assert_eq!(
+        SettingsStore::load(data.path())
+            .app_settings()
+            .minimap_visible,
+        Some(true)
+    );
+
+    // An unrelated patch keeps the explicit preference.
+    store
+        .update(&SettingsPatch {
+            animations: Some(false),
+            ..SettingsPatch::default()
+        })
+        .expect("unrelated update");
+    assert_eq!(store.app_settings().minimap_visible, Some(true));
+    let raw: SettingsData =
+        serde_json::from_slice(&fs::read(data.path().join(SETTINGS_FILE)).expect("read settings"))
+            .expect("settings JSON");
+    assert_eq!(raw.minimap_visible, Some(true));
 }

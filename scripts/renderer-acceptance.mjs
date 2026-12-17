@@ -46,6 +46,11 @@ const SRC = path.resolve(HERE, "..", "src");
 const SCREENSHOT_DIR = process.env.SCREENSHOT_DIR
   ? path.resolve(process.env.SCREENSHOT_DIR)
   : "";
+// Optional: when set, the RKS-152 navigation flow records a short WebM of
+// palette → deep-file reveal + minimap drag here (nothing is written otherwise).
+const RECORDING_DIR = process.env.RECORDING_DIR
+  ? path.resolve(process.env.RECORDING_DIR)
+  : "";
 const TYPES = {
   ".html": "text/html; charset=utf-8",
   ".js": "text/javascript; charset=utf-8",
@@ -215,6 +220,34 @@ const CAP_FIXTURE = {
     }),
   ),
 };
+
+/** 22 expandable folders so the automatic minimap threshold (>20 cards) trips. */
+const NAV_ROOT = {
+  rootId: "root-nav",
+  path: "/Users/tester/nav",
+  name: "nav",
+  lastOpenedAt: 1765000000,
+};
+const NR = NAV_ROOT.path;
+const NAV_FIXTURE = (() => {
+  const fixture = {};
+  fixture[NR] = Array.from({ length: 22 }, (_, index) => {
+    const name = `Folder-${String(index + 1).padStart(2, "0")}`;
+    return node({
+      parentId: NR,
+      name,
+      path: `${NR}/${name}`,
+      kind: "folder",
+      hasChildren: true,
+      childCount: 0,
+      size: null,
+    });
+  });
+  for (let index = 1; index <= 22; index += 1) {
+    fixture[`${NR}/Folder-${String(index).padStart(2, "0")}`] = [];
+  }
+  return fixture;
+})();
 
 /**
  * RKS-64 selection-only disclosure: the folder that opens a child sits past
@@ -416,6 +449,18 @@ function installStub({ fixture, ROOT }) {
   const params = new URLSearchParams(window.location.search);
   const defaultsProfile = params.has("defaults");
   const deepProfile = params.has("batch") || params.has("all");
+  const persistSettings = params.has("persistSettings");
+  const settingsStorageKey = `foldgraph-test-settings-${ROOT.rootId}`;
+  let restoredSettings = null;
+  if (persistSettings) {
+    try {
+      restoredSettings = JSON.parse(
+        window.localStorage.getItem(settingsStorageKey) ?? "null",
+      );
+    } catch {
+      restoredSettings = null;
+    }
+  }
   const settings = {
     defaultDepth: defaultsProfile ? 10 : deepProfile ? 5 : 2,
     focusDepth: 4,
@@ -424,9 +469,12 @@ function installStub({ fixture, ROOT }) {
     showHidden: false,
     confirmTrash: true,
     animations: true,
+    // Tri-state minimap preference: null = automatic (on for >20 cards).
+    minimapVisible: null,
     // The main passes simulate a returning user; `?firstRun=1` exercises the
     // clean-profile sheet and its dismissal.
     firstRunComplete: !params.has("firstRun"),
+    ...(restoredSettings ?? {}),
   };
   let permissionHint = null;
   let planSequence = 0;
@@ -894,6 +942,16 @@ function installStub({ fixture, ROOT }) {
         return { ...settings };
       case "update_settings":
         Object.assign(settings, args.patch ?? {});
+        if (persistSettings) {
+          try {
+            window.localStorage.setItem(
+              settingsStorageKey,
+              JSON.stringify(settings),
+            );
+          } catch {
+            // Storage can be unavailable in hardened contexts.
+          }
+        }
         return { ...settings };
       case "reset_recents":
         return null;
@@ -5452,6 +5510,1288 @@ async function runPass(deviceScaleFactor) {
     },
   );
   await heavyAlignPage.close();
+
+  // RKS-152 navigation layer: command palette, minimap, zoom/fit HUD, and
+  // the shared-registry shortcut sheet.
+  function watchPageErrors(label, targetPage) {
+    targetPage.on("console", (message) => {
+      if (message.type() === "error") consoleErrors.push(`${label}: ${message.text()}`);
+    });
+    targetPage.on("pageerror", (error) =>
+      consoleErrors.push(`${label} pageerror: ${error.message}`),
+    );
+  }
+
+  const navPage = await browser.newPage({
+    viewport: { width: 1600, height: 1000 },
+    deviceScaleFactor,
+  });
+  watchPageErrors("nav", navPage);
+  await navPage.addInitScript(installStub, { fixture: FIXTURE, ROOT });
+  await navPage.goto(`http://127.0.0.1:${port}/index.html?defaults=1`);
+  await navPage.waitForSelector(`.file-row[data-path="${R}/Work"]`, {
+    timeout: 15000,
+  });
+  await navPage.waitForTimeout(350);
+
+  const navInitial = await navPage.evaluate(() => {
+    const canvas = document.getElementById("minimap-canvas");
+    const minimap = document.getElementById("minimap");
+    return {
+      selected: window.foldgraph.state.selected,
+      fitDisabled: document.getElementById("btn-fit-selection").disabled,
+      fitTitle: document.getElementById("btn-fit-selection").title,
+      recenterHidden: document.getElementById("btn-recenter-root").hidden,
+      zoomLabel: document.getElementById("zoom-label").textContent,
+      zoom: Math.round(window.foldgraph.graph.getZoom() * 100),
+      shellHidden: document.getElementById("minimap-shell").hidden,
+      panelHidden: minimap.hidden,
+      pressed: document
+        .getElementById("btn-minimap-toggle")
+        .getAttribute("aria-pressed"),
+      toggleLabel: document
+        .getElementById("btn-minimap-toggle")
+        .getAttribute("aria-label"),
+      canvasAttributeWidth: canvas.getAttribute("width"),
+      canvasAttributeHeight: canvas.getAttribute("height"),
+      preference: window.foldgraph.state.settings.minimapVisible,
+    };
+  });
+  check(
+    `${prefix}: RKS-152 HUD starts with Fit to Selection disabled and recenter hidden`,
+    navInitial.fitDisabled === true &&
+      navInitial.fitTitle.includes("Select a card") &&
+      navInitial.recenterHidden === true &&
+      navInitial.zoomLabel === `${navInitial.zoom}%`,
+    navInitial,
+  );
+  check(
+    `${prefix}: RKS-152 minimap defaults off for tiny trees and stays accessible`,
+    navInitial.shellHidden === false &&
+      navInitial.panelHidden === true &&
+      navInitial.pressed === "false" &&
+      navInitial.toggleLabel === "Toggle minimap" &&
+      navInitial.preference === null &&
+      navInitial.canvasAttributeWidth === "168" &&
+      navInitial.canvasAttributeHeight === "108",
+    navInitial,
+  );
+
+  // Cmd+K opens the palette, empty query shows top actions + recents, arrows
+  // move the active row, Escape restores focus to the opener.
+  await navPage.evaluate((path) => {
+    document
+      .querySelector(`.file-row[data-path="${path}"]`)
+      ?.focus({ preventScroll: true });
+  }, `${R}/Work`);
+  await navPage.keyboard.press("Meta+k");
+  await navPage.waitForFunction(
+    () => document.getElementById("palette-layer")?.hidden === false,
+    undefined,
+    { timeout: 3000 },
+  );
+  await navPage.waitForTimeout(80);
+  const paletteOpen = await navPage.evaluate(() => ({
+    hidden: document.getElementById("palette-layer").hidden,
+    inputFocused: document.activeElement?.id === "palette-input",
+    groups: [...document.querySelectorAll(".palette__group")].map(
+      (group) => group.dataset.group,
+    ),
+    activeId: document
+      .getElementById("palette-input")
+      .getAttribute("aria-activedescendant"),
+    activeLabel:
+      document.querySelector(".palette__item.is-active .palette__name")
+        ?.textContent ?? "",
+    activeActionId:
+      document.querySelector(".palette__item.is-active")?.dataset.actionId ??
+      null,
+    resultCount: document.querySelectorAll(".palette__item").length,
+  }));
+  check(
+    `${prefix}: RKS-152 Cmd+K opens the focused palette with Actions and Recents only`,
+    paletteOpen.hidden === false &&
+      paletteOpen.inputFocused &&
+      paletteOpen.groups.includes("actions") &&
+      paletteOpen.groups.includes("recents") &&
+      !paletteOpen.groups.includes("places") &&
+      paletteOpen.resultCount > 0 &&
+      Boolean(paletteOpen.activeId),
+    paletteOpen,
+  );
+
+  await navPage.keyboard.press("ArrowDown");
+  await navPage.waitForTimeout(40);
+  const paletteArrow = await navPage.evaluate(() => ({
+    activeId: document
+      .getElementById("palette-input")
+      .getAttribute("aria-activedescendant"),
+    activeActionId:
+      document.querySelector(".palette__item.is-active")?.dataset.actionId ??
+      null,
+  }));
+  await navPage.keyboard.press("ArrowUp");
+  await navPage.keyboard.press("Tab");
+  const paletteTrap = await navPage.evaluate(() => ({
+    activeId: document
+      .getElementById("palette-input")
+      .getAttribute("aria-activedescendant"),
+    focused: document.activeElement?.id,
+  }));
+  check(
+    `${prefix}: RKS-152 palette arrows move the active option and Tab stays trapped`,
+    paletteArrow.activeId !== paletteOpen.activeId &&
+      paletteArrow.activeActionId !== paletteOpen.activeActionId &&
+      paletteTrap.activeId === paletteOpen.activeId &&
+      paletteTrap.focused === "palette-input",
+    { paletteOpen, paletteArrow, paletteTrap },
+  );
+
+  const hoverPoint = await navPage.evaluate(() => {
+    const item = document.querySelector(
+      '.palette__item[data-action-id="view.showFiles"]',
+    );
+    const rect = item?.getBoundingClientRect();
+    return rect
+      ? { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 }
+      : null;
+  });
+  if (hoverPoint) await navPage.mouse.move(hoverPoint.x, hoverPoint.y);
+  await navPage.waitForTimeout(40);
+  const paletteHover = await navPage.evaluate(() => ({
+    activeActionId:
+      document.querySelector(".palette__item.is-active")?.dataset.actionId ??
+      null,
+  }));
+  check(
+    `${prefix}: RKS-152 palette mouse hover selects the hovered option`,
+    Boolean(hoverPoint) && paletteHover.activeActionId === "view.showFiles",
+    paletteHover,
+  );
+
+  await navPage.keyboard.type("undo");
+  await navPage.waitForTimeout(80);
+  const paletteUndo = await navPage.evaluate(() => {
+    const item = document.querySelector(
+      '.palette__item[data-action-id="edit.undo"]',
+    );
+    return {
+      exists: Boolean(item),
+      disabled: item?.getAttribute("aria-disabled") ?? null,
+      text: item?.textContent ?? "",
+    };
+  });
+  check(
+    `${prefix}: RKS-152 palette shows disabled actions with a plain reason`,
+    paletteUndo.exists &&
+      paletteUndo.disabled === "true" &&
+      paletteUndo.text.includes("Nothing to undo"),
+    paletteUndo,
+  );
+  await navPage.keyboard.press("Escape");
+  await navPage.waitForFunction(
+    () => document.getElementById("palette-layer")?.hidden === true,
+    undefined,
+    { timeout: 2000 },
+  );
+  const paletteEsc = await navPage.evaluate(() => ({
+    hidden: document.getElementById("palette-layer").hidden,
+    focusedPath: document.activeElement?.dataset?.path ?? null,
+  }));
+  check(
+    `${prefix}: RKS-152 Esc closes the palette and restores focus`,
+    paletteEsc.hidden === true && paletteEsc.focusedPath === `${R}/Work`,
+    paletteEsc,
+  );
+
+  // Typing "new folder" runs the existing inline new-folder flow.
+  await navPage.keyboard.press("Meta+k");
+  await navPage.waitForFunction(
+    () => document.getElementById("palette-layer")?.hidden === false,
+    undefined,
+    { timeout: 3000 },
+  );
+  await navPage.keyboard.type("new folder");
+  await navPage.waitForTimeout(80);
+  const newFolderPalette = await navPage.evaluate(() => ({
+    activeActionId:
+      document.querySelector(".palette__item.is-active")?.dataset.actionId ??
+      null,
+    activeLabel:
+      document.querySelector(".palette__item.is-active .palette__name")
+        ?.textContent ?? "",
+  }));
+  await navPage.keyboard.press("Enter");
+  await navPage.waitForSelector(".file-row--editor .inline-editor", {
+    timeout: 3000,
+  });
+  await navPage.waitForFunction(
+    () => document.activeElement?.classList.contains("inline-editor"),
+    undefined,
+    { timeout: 2000 },
+  );
+  const newFolderFlow = await navPage.evaluate(() => ({
+    editingKind: window.foldgraph.state.editing?.kind ?? null,
+    editorFocused: document.activeElement?.classList.contains("inline-editor"),
+    paletteHidden: document.getElementById("palette-layer").hidden,
+  }));
+  check(
+    `${prefix}: RKS-152 palette "new folder" runs the inline new-folder flow`,
+    newFolderPalette.activeActionId === "file.newFolder" &&
+      newFolderFlow.editingKind === "new" &&
+      newFolderFlow.editorFocused === true &&
+      newFolderFlow.paletteHidden === true,
+    { newFolderPalette, newFolderFlow },
+  );
+  await navPage.keyboard.press("Escape");
+  await navPage.waitForTimeout(120);
+
+  // Load the deep chain, hide it by folding Work, then reveal target.txt from
+  // the palette. Assert the camera tweens and lands the row inside 24 px.
+  for (const path of [
+    `${R}/Work`,
+    `${R}/Work/Deep`,
+    `${R}/Work/Deep/Level2`,
+  ]) {
+    await navPage.evaluate((target) => {
+      document.querySelector(`.file-row[data-path="${target}"]`)?.click();
+    }, path);
+    await navPage.waitForSelector(`.dir-group[data-path="${path}"]`, {
+      timeout: 5000,
+    });
+    await navPage.waitForTimeout(100);
+  }
+  await navPage.waitForSelector(`.file-row[data-path="${DEEP_TARGET}"]`, {
+    timeout: 5000,
+  });
+  await navPage.evaluate((path) => {
+    document
+      .querySelector(`.dir-group[data-path="${path}"] .dir-group__fold`)
+      ?.click();
+  }, `${R}/Work`);
+  await navPage.waitForFunction(
+    (target) => !document.querySelector(`.file-row[data-path="${target}"]`),
+    DEEP_TARGET,
+    { timeout: 3000 },
+  );
+  await navPage.evaluate(() => {
+    window.foldgraph.graph.fit();
+    window.__navSamples = [];
+    const started = performance.now();
+    const sample = () => {
+      window.__navSamples.push({
+        t: Math.round(performance.now() - started),
+        transform: document.getElementById("world").style.transform,
+      });
+      if (performance.now() - started < 950) requestAnimationFrame(sample);
+    };
+    requestAnimationFrame(sample);
+  });
+  await navPage.waitForTimeout(420);
+  await navPage.keyboard.press("Meta+k");
+  await navPage.waitForFunction(
+    () => document.getElementById("palette-layer")?.hidden === false,
+    undefined,
+    { timeout: 3000 },
+  );
+  await navPage.keyboard.type("target");
+  await navPage.waitForTimeout(100);
+  const paletteTarget = await navPage.evaluate((target) => {
+    const item = document.querySelector(
+      `.palette__item[data-path="${target}"]`,
+    );
+    return {
+      exists: Boolean(item),
+      name: item?.querySelector(".palette__name")?.textContent ?? "",
+      meta: item?.querySelector(".palette__meta")?.textContent ?? "",
+      groups: [...document.querySelectorAll(".palette__group")].map(
+        (group) => group.dataset.group,
+      ),
+    };
+  }, DEEP_TARGET);
+  check(
+    `${prefix}: RKS-152 palette finds a loaded deep file by name with path`,
+    paletteTarget.exists &&
+      paletteTarget.name === "target.txt" &&
+      paletteTarget.meta.includes("target.txt") &&
+      paletteTarget.groups[0] === "places",
+    paletteTarget,
+  );
+  await navPage.keyboard.press("Enter");
+  await navPage.waitForFunction(
+    (target) =>
+      window.foldgraph.state.selected === target &&
+      Boolean(document.querySelector(`.file-row[data-path="${target}"]`)),
+    DEEP_TARGET,
+    { timeout: 5000 },
+  );
+  await navPage.waitForTimeout(950);
+  const paletteDeepReveal = await navPage.evaluate((target) => {
+    const row = document.querySelector(`.file-row[data-path="${target}"]`);
+    const viewport = document.getElementById("viewport");
+    const rowRect = row.getBoundingClientRect();
+    const vpRect = viewport.getBoundingClientRect();
+    const samples = window.__navSamples ?? [];
+    const transforms = [...new Set(samples.map((entry) => entry.transform))];
+    const finalTransform = document.getElementById("world").style.transform;
+    return {
+      selected: window.foldgraph.state.selected,
+      paletteHidden: document.getElementById("palette-layer").hidden,
+      rowRect: {
+        left: rowRect.left,
+        top: rowRect.top,
+        right: rowRect.right,
+        bottom: rowRect.bottom,
+      },
+      viewport: {
+        left: vpRect.left,
+        top: vpRect.top,
+        right: vpRect.right,
+        bottom: vpRect.bottom,
+      },
+      insideSafe:
+        rowRect.left >= vpRect.left + 24 - 1.5 &&
+        rowRect.right <= vpRect.right - 24 + 1.5 &&
+        rowRect.top >= vpRect.top + 24 - 1.5 &&
+        rowRect.bottom <= vpRect.bottom - 24 + 1.5,
+      distinctTransforms: transforms.length,
+      animated:
+        transforms.length >= 3 &&
+        samples.some(
+          (entry) =>
+            entry.transform && entry.transform !== finalTransform,
+        ),
+      sampleCount: samples.length,
+      workFolded: window.foldgraph.state.folded.has(
+        `${window.foldgraph.state.root.path}/Work`,
+      ),
+      workExpanded: window.foldgraph.state.expanded.has(
+        `${window.foldgraph.state.root.path}/Work`,
+      ),
+    };
+  }, DEEP_TARGET);
+  check(
+    `${prefix}: RKS-152 palette Enter reveals and selects the deep file with camera animation`,
+    paletteDeepReveal.selected === DEEP_TARGET &&
+      paletteDeepReveal.paletteHidden === true &&
+      paletteDeepReveal.insideSafe === true &&
+      paletteDeepReveal.animated === true &&
+      paletteDeepReveal.workFolded === false &&
+      paletteDeepReveal.workExpanded === true,
+    paletteDeepReveal,
+  );
+
+  // Zoom HUD and Fit to Selection (Cmd+Shift+0) frame the selected row.
+  const hudBeforeFit = await navPage.evaluate(() => {
+    const graph = window.foldgraph.graph;
+    return {
+      fitDisabled: document.getElementById("btn-fit-selection").disabled,
+      zoom: graph.getZoom(),
+      zoomLabel: document.getElementById("zoom-label").textContent,
+      hasSelection: window.foldgraph.state.selection.size > 0,
+    };
+  });
+  check(
+    `${prefix}: RKS-152 HUD enables Fit to Selection for a selection and tracks zoom`,
+    hudBeforeFit.fitDisabled === false &&
+      hudBeforeFit.hasSelection === true &&
+      hudBeforeFit.zoomLabel === `${Math.round(hudBeforeFit.zoom * 100)}%`,
+    hudBeforeFit,
+  );
+  await navPage.keyboard.press("Meta+Shift+0");
+  await navPage.waitForTimeout(520);
+  const fitSelectionState = await navPage.evaluate((target) => {
+    const graph = window.foldgraph.graph;
+    const row = document.querySelector(`.file-row[data-path="${target}"]`);
+    const viewport = document.getElementById("viewport");
+    const rowRect = row.getBoundingClientRect();
+    const vpRect = viewport.getBoundingClientRect();
+    const zoom = graph.getZoom();
+    return {
+      zoom,
+      zoomLabel: document.getElementById("zoom-label").textContent,
+      centerOffset: {
+        x: Math.abs(
+          (rowRect.left + rowRect.right) / 2 - (vpRect.left + vpRect.right) / 2,
+        ),
+        y: Math.abs(
+          (rowRect.top + rowRect.bottom) / 2 - (vpRect.top + vpRect.bottom) / 2,
+        ),
+      },
+      withinZoom: zoom >= 0.5 - 1e-6 && zoom <= 1.5 + 1e-6,
+      selected: window.foldgraph.state.selected,
+    };
+  }, DEEP_TARGET);
+  check(
+    `${prefix}: RKS-152 Cmd+Shift+0 frames and centres the selection within 0.5x–1.5x`,
+    fitSelectionState.selected === DEEP_TARGET &&
+      fitSelectionState.withinZoom &&
+      fitSelectionState.centerOffset.x <= 2 &&
+      fitSelectionState.centerOffset.y <= 2 &&
+      fitSelectionState.zoomLabel ===
+        `${Math.round(fitSelectionState.zoom * 100)}%`,
+    fitSelectionState,
+  );
+
+  const zoomBefore = await navPage.evaluate(
+    () => window.foldgraph.graph.getZoom(),
+  );
+  await navPage.keyboard.press("Meta+=");
+  await navPage.waitForTimeout(100);
+  const zoomInState = await navPage.evaluate((before) => {
+    const zoom = window.foldgraph.graph.getZoom();
+    return {
+      before,
+      after: zoom,
+      changed: Math.abs(zoom - before) > 0.001,
+      label: document.getElementById("zoom-label").textContent,
+    };
+  }, zoomBefore);
+  check(
+    `${prefix}: RKS-152 zoom HUD updates live for keyboard zoom`,
+    zoomInState.changed &&
+      zoomInState.label === `${Math.round(zoomInState.after * 100)}%`,
+    zoomInState,
+  );
+
+  const recenterSetup = await navPage.evaluate(() => {
+    const graph = window.foldgraph.graph;
+    graph.zoomBy(2);
+    const layout = graph.getLayout();
+    graph.centerOnWorldPoint(
+      { x: layout.width + 50, y: layout.height + 50 },
+      { animate: false },
+    );
+    return {
+      root: window.foldgraph.state.root.path,
+      recenterHidden: document.getElementById("btn-recenter-root").hidden,
+      rootVisible: graph.isPathInViewport(window.foldgraph.state.root.path, {
+        preferGroup: true,
+      }),
+      layout: { width: layout.width, height: layout.height },
+      zoom: graph.getZoom(),
+    };
+  });
+  check(
+    `${prefix}: RKS-152 Recentre on root appears when the root card leaves the viewport`,
+    recenterSetup.rootVisible === false && recenterSetup.recenterHidden === false,
+    recenterSetup,
+  );
+  await navPage.click("#btn-recenter-root");
+  await navPage.waitForTimeout(520);
+  const recentered = await navPage.evaluate(() => ({
+    rootVisible: window.foldgraph.graph.isPathInViewport(
+      window.foldgraph.state.root.path,
+      { preferGroup: true },
+    ),
+    recenterHidden: document.getElementById("btn-recenter-root").hidden,
+  }));
+  check(
+    `${prefix}: RKS-152 Recentre on root brings the root card back into view`,
+    recentered.rootVisible === true && recentered.recenterHidden === true,
+    recentered,
+  );
+
+  // Minimap toggle (Cmd+Shift+M), canvas drawing, click jump, drag pan, and
+  // wheel scoping.
+  await navPage.evaluate(() => window.foldgraph.graph.fit());
+  await navPage.waitForTimeout(450);
+  const miniBefore = await navPage.evaluate(() => ({
+    hidden: document.getElementById("minimap").hidden,
+    pressed: document
+      .getElementById("btn-minimap-toggle")
+      .getAttribute("aria-pressed"),
+    preference: window.foldgraph.state.settings.minimapVisible,
+  }));
+  await navPage.keyboard.press("Meta+Shift+m");
+  await navPage.waitForFunction(
+    () => document.getElementById("minimap")?.hidden === false,
+    undefined,
+    { timeout: 3000 },
+  );
+  await navPage.waitForTimeout(180);
+  const miniOn = await navPage.evaluate(() => {
+    const panel = document.getElementById("minimap");
+    const canvas = document.getElementById("minimap-canvas");
+    const rect = panel.getBoundingClientRect();
+    const data = canvas
+      .getContext("2d")
+      .getImageData(0, 0, canvas.width, canvas.height).data;
+    let painted = 0;
+    for (let index = 3; index < data.length; index += 4) {
+      if (data[index] > 0) painted += 1;
+    }
+    return {
+      hidden: panel.hidden,
+      pressed: document
+        .getElementById("btn-minimap-toggle")
+        .getAttribute("aria-pressed"),
+      preference: window.foldgraph.state.settings.minimapVisible,
+      width: rect.width,
+      height: rect.height,
+      canvasWidth: canvas.width,
+      canvasHeight: canvas.height,
+      childElements: panel.querySelectorAll("*").length,
+      painted,
+      toggleLabel: document
+        .getElementById("btn-minimap-toggle")
+        .getAttribute("aria-label"),
+      menuState: window.__TAURI_CALLS__.menuStates.at(-1) ?? null,
+    };
+  });
+  check(
+    `${prefix}: RKS-152 Cmd+Shift+M shows the 168x108 canvas minimap and persists the preference`,
+    miniBefore.hidden === true &&
+      miniBefore.preference === null &&
+      miniOn.hidden === false &&
+      miniOn.pressed === "true" &&
+      miniOn.preference === true &&
+      miniOn.width === 168 &&
+      miniOn.height === 108 &&
+      miniOn.canvasWidth === Math.round(168 * deviceScaleFactor) &&
+      miniOn.canvasHeight === Math.round(108 * deviceScaleFactor) &&
+      miniOn.childElements === 1 &&
+      miniOn.painted > 100 &&
+      miniOn.toggleLabel === "Toggle minimap",
+    { miniBefore, miniOn },
+  );
+  const minimapRectMath = await navPage.evaluate(() => {
+    const graph = window.foldgraph.graph;
+    const camera = graph.getCamera();
+    const viewport = document.getElementById("viewport");
+    const metrics = window.foldgraph.minimap.getMetrics();
+    const transform = metrics.transform;
+    const world = {
+      x: -camera.pan.x / camera.scale,
+      y: -camera.pan.y / camera.scale,
+      width: viewport.clientWidth / camera.scale,
+      height: viewport.clientHeight / camera.scale,
+    };
+    const expected = {
+      x: transform.offsetX + (world.x - transform.originX) * transform.scale,
+      y: transform.offsetY + (world.y - transform.originY) * transform.scale,
+      width: world.width * transform.scale,
+      height: world.height * transform.scale,
+    };
+    return {
+      metrics,
+      expected,
+      error: {
+        x: Math.abs(metrics.viewportRect.x - expected.x),
+        y: Math.abs(metrics.viewportRect.y - expected.y),
+        width: Math.abs(metrics.viewportRect.width - expected.width),
+        height: Math.abs(metrics.viewportRect.height - expected.height),
+      },
+    };
+  });
+  check(
+    `${prefix}: RKS-152 minimap viewport-rect math matches the live camera`,
+    Boolean(minimapRectMath.metrics.transform) &&
+      Boolean(minimapRectMath.metrics.viewportRect) &&
+      minimapRectMath.error.x < 1e-6 &&
+      minimapRectMath.error.y < 1e-6 &&
+      minimapRectMath.error.width < 1e-6 &&
+      minimapRectMath.error.height < 1e-6,
+    minimapRectMath,
+  );
+  check(
+    `${prefix}: RKS-152 menu state reflects minimap visibility and selection fit`,
+    miniOn.menuState?.minimapVisible === true &&
+      miniOn.menuState?.canFitSelection === true,
+    miniOn.menuState,
+  );
+
+  await navPage.evaluate(() => window.foldgraph.graph.fit());
+  await navPage.waitForTimeout(450);
+  const miniClickBefore = await navPage.evaluate(() => {
+    const rect = document
+      .getElementById("minimap-canvas")
+      .getBoundingClientRect();
+    return {
+      rect: {
+        left: rect.left,
+        top: rect.top,
+        width: rect.width,
+        height: rect.height,
+      },
+      camera: window.foldgraph.graph.getCamera(),
+    };
+  });
+  await navPage.mouse.click(
+    miniClickBefore.rect.left + miniClickBefore.rect.width * 0.82,
+    miniClickBefore.rect.top + miniClickBefore.rect.height * 0.82,
+  );
+  await navPage.waitForTimeout(450);
+  const miniClickAfter = await navPage.evaluate(
+    () => window.foldgraph.graph.getCamera(),
+  );
+  check(
+    `${prefix}: RKS-152 clicking the minimap moves the camera there without changing zoom`,
+    Math.abs(miniClickAfter.pan.x - miniClickBefore.camera.pan.x) +
+      Math.abs(miniClickAfter.pan.y - miniClickBefore.camera.pan.y) >
+      5 &&
+      Math.abs(miniClickAfter.scale - miniClickBefore.camera.scale) < 0.0005,
+    { before: miniClickBefore.camera, after: miniClickAfter },
+  );
+
+  await navPage.evaluate(() => window.foldgraph.graph.fit());
+  await navPage.waitForTimeout(450);
+  const dragRect = await navPage.evaluate(() => {
+    const rect = document
+      .getElementById("minimap-canvas")
+      .getBoundingClientRect();
+    return {
+      left: rect.left,
+      top: rect.top,
+      width: rect.width,
+      height: rect.height,
+      startCamera: window.foldgraph.graph.getCamera(),
+    };
+  });
+  await navPage.mouse.move(
+    dragRect.left + dragRect.width * 0.25,
+    dragRect.top + dragRect.height * 0.5,
+  );
+  await navPage.mouse.down();
+  const dragTransforms = [];
+  for (const ratio of [0.35, 0.5, 0.65, 0.8]) {
+    await navPage.mouse.move(
+      dragRect.left + dragRect.width * ratio,
+      dragRect.top + dragRect.height * 0.5,
+    );
+    await navPage.waitForTimeout(40);
+    dragTransforms.push(
+      await navPage.evaluate(
+        () => document.getElementById("world").style.transform,
+      ),
+    );
+  }
+  const duringDrag = await navPage.evaluate(() => ({
+    panning: document
+      .getElementById("viewport")
+      .classList.contains("is-panning"),
+    camera: window.foldgraph.graph.getCamera(),
+  }));
+  await navPage.mouse.up();
+  await navPage.waitForTimeout(100);
+  check(
+    `${prefix}: RKS-152 dragging the minimap pans the camera continuously without starting a graph pan`,
+    new Set(dragTransforms).size >= 2 &&
+      duringDrag.panning === false &&
+      Math.abs(duringDrag.camera.pan.x - dragRect.startCamera.pan.x) +
+        Math.abs(duringDrag.camera.pan.y - dragRect.startCamera.pan.y) >
+        5,
+    {
+      distinct: new Set(dragTransforms).size,
+      during: duringDrag,
+      start: dragRect.startCamera,
+      transforms: dragTransforms,
+    },
+  );
+
+  await navPage.evaluate(() => window.foldgraph.graph.fit());
+  await navPage.waitForTimeout(450);
+  const wheelBefore = await navPage.evaluate(
+    () => window.foldgraph.graph.getCamera(),
+  );
+  const minimapCenter = await navPage.evaluate(() => {
+    const rect = document
+      .getElementById("minimap-canvas")
+      .getBoundingClientRect();
+    return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+  });
+  await navPage.mouse.move(minimapCenter.x, minimapCenter.y);
+  await navPage.mouse.wheel(0, -120);
+  await navPage.waitForTimeout(120);
+  const wheelInside = await navPage.evaluate(
+    () => window.foldgraph.graph.getCamera(),
+  );
+  const viewportPoint = await navPage.evaluate(() => {
+    const rect = document.getElementById("viewport").getBoundingClientRect();
+    return {
+      x: rect.left + rect.width * 0.45,
+      y: rect.top + rect.height * 0.35,
+    };
+  });
+  await navPage.mouse.move(viewportPoint.x, viewportPoint.y);
+  await navPage.mouse.wheel(0, -120);
+  await navPage.waitForTimeout(120);
+  const wheelOutside = await navPage.evaluate(
+    () => window.foldgraph.graph.getCamera(),
+  );
+  check(
+    `${prefix}: RKS-152 wheel inside the minimap is scoped; wheel outside still reaches the graph`,
+    Math.abs(wheelInside.pan.x - wheelBefore.pan.x) < 0.001 &&
+      Math.abs(wheelInside.pan.y - wheelBefore.pan.y) < 0.001 &&
+      Math.abs(wheelInside.scale - wheelBefore.scale) < 0.0001 &&
+      (Math.abs(wheelOutside.pan.x - wheelBefore.pan.x) > 0.001 ||
+        Math.abs(wheelOutside.pan.y - wheelBefore.pan.y) > 0.001),
+    { before: wheelBefore, inside: wheelInside, outside: wheelOutside },
+  );
+
+  // Narrow canvas (<640 px) hides the minimap without changing the preference.
+  const narrowPage = await browser.newPage({
+    viewport: { width: 900, height: 800 },
+    deviceScaleFactor,
+  });
+  watchPageErrors("nav-narrow", narrowPage);
+  await narrowPage.addInitScript(installStub, { fixture: FIXTURE, ROOT });
+  await narrowPage.goto(`http://127.0.0.1:${port}/index.html?defaults=1`);
+  await narrowPage.waitForSelector(`.file-row[data-path="${R}/Work"]`, {
+    timeout: 15000,
+  });
+  await narrowPage.waitForTimeout(300);
+  await narrowPage.keyboard.press("Meta+Shift+m");
+  await narrowPage.waitForFunction(
+    () => document.getElementById("minimap")?.hidden === false,
+    undefined,
+    { timeout: 3000 },
+  );
+  await narrowPage.evaluate(() =>
+    document.getElementById("btn-inspector").click(),
+  );
+  await narrowPage.waitForFunction(
+    () => document.getElementById("minimap-shell")?.hidden === true,
+    undefined,
+    { timeout: 3000 },
+  );
+  const narrowState = await narrowPage.evaluate(() => ({
+    shellHidden: document.getElementById("minimap-shell").hidden,
+    panelHidden: document.getElementById("minimap").hidden,
+    preference: window.foldgraph.state.settings.minimapVisible,
+    inspector: document.getElementById("app").dataset.inspector,
+    viewportWidth: document.getElementById("viewport").clientWidth,
+  }));
+  await narrowPage.evaluate(() =>
+    document.getElementById("btn-inspector").click(),
+  );
+  await narrowPage.waitForFunction(
+    () => document.getElementById("minimap-shell")?.hidden === false,
+    undefined,
+    { timeout: 3000 },
+  );
+  const narrowRestored = await narrowPage.evaluate(() => ({
+    shellHidden: document.getElementById("minimap-shell").hidden,
+    panelHidden: document.getElementById("minimap").hidden,
+    preference: window.foldgraph.state.settings.minimapVisible,
+  }));
+  check(
+    `${prefix}: RKS-152 minimap hides when the inspector narrows the canvas below 640 px`,
+    narrowState.shellHidden === true &&
+      narrowState.panelHidden === true &&
+      narrowState.preference === true &&
+      narrowState.inspector === "open" &&
+      narrowState.viewportWidth < 640 &&
+      narrowRestored.shellHidden === false &&
+      narrowRestored.panelHidden === false &&
+      narrowRestored.preference === true,
+    { narrowState, narrowRestored },
+  );
+  await narrowPage.close();
+
+  // The explicit minimap preference survives a reload/restart.
+  const persistPage = await browser.newPage({
+    viewport: { width: 1600, height: 1000 },
+    deviceScaleFactor,
+  });
+  watchPageErrors("nav-persist", persistPage);
+  await persistPage.addInitScript(installStub, { fixture: FIXTURE, ROOT });
+  await persistPage.goto(
+    `http://127.0.0.1:${port}/index.html?defaults=1&persistSettings=1`,
+  );
+  await persistPage.waitForSelector(`.file-row[data-path="${R}/Work"]`, {
+    timeout: 15000,
+  });
+  await persistPage.waitForTimeout(300);
+  await persistPage.keyboard.press("Meta+Shift+m");
+  await persistPage.waitForFunction(
+    () => document.getElementById("minimap")?.hidden === false,
+    undefined,
+    { timeout: 3000 },
+  );
+  const persistBefore = await persistPage.evaluate(() => ({
+    preference: window.foldgraph.state.settings.minimapVisible,
+    pressed: document
+      .getElementById("btn-minimap-toggle")
+      .getAttribute("aria-pressed"),
+    updates: window.__TAURI_CALLS__.invoke.filter(
+      (command) => command === "update_settings",
+    ).length,
+  }));
+  await persistPage.reload();
+  await persistPage.waitForSelector(`.file-row[data-path="${R}/Work"]`, {
+    timeout: 15000,
+  });
+  await persistPage.waitForTimeout(350);
+  const persistAfter = await persistPage.evaluate(() => ({
+    preference: window.foldgraph.state.settings.minimapVisible,
+    panelHidden: document.getElementById("minimap").hidden,
+    pressed: document
+      .getElementById("btn-minimap-toggle")
+      .getAttribute("aria-pressed"),
+  }));
+  check(
+    `${prefix}: RKS-152 minimapVisible setting persists across reload`,
+    persistBefore.preference === true &&
+      persistBefore.pressed === "true" &&
+      persistBefore.updates >= 1 &&
+      persistAfter.preference === true &&
+      persistAfter.panelHidden === false &&
+      persistAfter.pressed === "true",
+    { persistBefore, persistAfter },
+  );
+  await persistPage.close();
+
+  // Automatic default: off for tiny trees above, on once >20 cards exist.
+  const navLargePage = await browser.newPage({
+    viewport: { width: 1600, height: 1000 },
+    deviceScaleFactor,
+  });
+  watchPageErrors("nav-large", navLargePage);
+  await navLargePage.addInitScript(installStub, {
+    fixture: NAV_FIXTURE,
+    ROOT: NAV_ROOT,
+  });
+  await navLargePage.goto(`http://127.0.0.1:${port}/index.html?defaults=1`);
+  await navLargePage.waitForSelector(
+    `.file-row[data-path="${NR}/Folder-01"]`,
+    { timeout: 15000 },
+  );
+  await navLargePage.waitForTimeout(300);
+  const autoBefore = await navLargePage.evaluate(() => ({
+    panelHidden: document.getElementById("minimap").hidden,
+    preference: window.foldgraph.state.settings.minimapVisible,
+    groups: window.foldgraph.graph.getLayout().groups.length,
+  }));
+  await navLargePage.evaluate(async ({ root }) => {
+    const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    for (let index = 1; index <= 21; index += 1) {
+      const name = `Folder-${String(index).padStart(2, "0")}`;
+      const path = `${root}/${name}`;
+      const row = document.querySelector(`.file-row[data-path="${path}"]`);
+      if (!row) continue;
+      row.click();
+      for (let tries = 0; tries < 100; tries += 1) {
+        await sleep(10);
+        if (document.querySelector(`.dir-group[data-path="${path}"]`)) break;
+      }
+    }
+  }, { root: NR });
+  await navLargePage.waitForFunction(
+    () => window.foldgraph.graph.getLayout().groups.length > 20,
+    undefined,
+    { timeout: 8000 },
+  );
+  await navLargePage.waitForTimeout(300);
+  const autoAfter = await navLargePage.evaluate(() => ({
+    groups: window.foldgraph.graph.getLayout().groups.length,
+    panelHidden: document.getElementById("minimap").hidden,
+    pressed: document
+      .getElementById("btn-minimap-toggle")
+      .getAttribute("aria-pressed"),
+    preference: window.foldgraph.state.settings.minimapVisible,
+  }));
+  check(
+    `${prefix}: RKS-152 minimap defaults on once a root has more than 20 cards`,
+    autoBefore.panelHidden === true &&
+      autoBefore.preference === null &&
+      autoAfter.groups > 20 &&
+      autoAfter.panelHidden === false &&
+      autoAfter.pressed === "true" &&
+      autoAfter.preference === null,
+    { autoBefore, autoAfter },
+  );
+  await navLargePage.close();
+
+  // Shortcut sheet (Cmd+/ or ?) lists the shared registry and representative
+  // shortcuts actually run.
+  const shortcutPage = await browser.newPage({
+    viewport: { width: 1600, height: 1000 },
+    deviceScaleFactor,
+  });
+  watchPageErrors("nav-shortcuts", shortcutPage);
+  await shortcutPage.addInitScript(installStub, { fixture: FIXTURE, ROOT });
+  await shortcutPage.goto(`http://127.0.0.1:${port}/index.html?defaults=1`);
+  await shortcutPage.waitForSelector(`.file-row[data-path="${R}/Work"]`, {
+    timeout: 15000,
+  });
+  await shortcutPage.waitForTimeout(300);
+  await shortcutPage.evaluate((path) => {
+    document
+      .querySelector(`.file-row[data-path="${path}"]`)
+      ?.focus({ preventScroll: true });
+  }, `${R}/Work`);
+  await shortcutPage.keyboard.press("Meta+/");
+  await shortcutPage.waitForFunction(
+    () =>
+      document.getElementById("sheet-layer")?.hidden === false &&
+      document.getElementById("sheet-title")?.textContent ===
+        "Keyboard Shortcuts",
+    undefined,
+    { timeout: 3000 },
+  );
+  const sheetView = await shortcutPage.evaluate(() => {
+    const groups = [...document.querySelectorAll(".shortcut-group")].map(
+      (group) => ({
+        title: group.querySelector(".shortcut-group__title")?.textContent ?? "",
+        rows: [...group.querySelectorAll(".shortcut-row")].map((row) => ({
+          id: row.dataset.shortcutId,
+          label:
+            row.querySelector(".shortcut-row__label")?.textContent ?? "",
+          keys: row.querySelector(".shortcut-row__keys")?.textContent ?? "",
+        })),
+      }),
+    );
+    return {
+      title: document.getElementById("sheet-title").textContent,
+      groups,
+      note:
+        document.querySelector(".shortcut-sheet__note")?.textContent ?? "",
+      rows: document.querySelectorAll(".shortcut-row").length,
+      platform: document.documentElement.dataset.platform,
+    };
+  });
+  const sheetTitles = sheetView.groups.map((group) => group.title);
+  const sheetRows = sheetView.groups.flatMap((group) => group.rows);
+  check(
+    `${prefix}: RKS-152 Cmd+/ opens the shortcut sheet with all five groups and the menu note`,
+    sheetView.title === "Keyboard Shortcuts" &&
+      JSON.stringify(sheetTitles) ===
+        JSON.stringify(["Navigation", "Selection", "Edit", "Search", "View"]) &&
+      sheetView.rows >= 20 &&
+      sheetView.note === "Menu items show these shortcuts too.",
+    {
+      title: sheetView.title,
+      groups: sheetTitles,
+      rows: sheetView.rows,
+      note: sheetView.note,
+    },
+  );
+  const sheetFit = sheetRows.find((row) => row.id === "view.fit");
+  const sheetFitSelection = sheetRows.find(
+    (row) => row.id === "view.fitSelection",
+  );
+  const sheetMinimap = sheetRows.find(
+    (row) => row.id === "view.toggleMinimap",
+  );
+  const sheetDragCopy = sheetRows.find(
+    (row) => row.id === "gesture.dragCopy",
+  );
+  const macSheet = sheetView.platform === "macos";
+  check(
+    `${prefix}: RKS-152 shortcut sheet rows use registry menu labels and platform keys`,
+    sheetFit?.label === "Fit to View" &&
+      sheetFit?.keys === (macSheet ? "⌘0" : "Ctrl+0") &&
+      sheetFitSelection?.keys === (macSheet ? "⇧⌘0" : "Ctrl+Shift+0") &&
+      sheetMinimap?.keys === (macSheet ? "⇧⌘M" : "Ctrl+Shift+M") &&
+      sheetDragCopy?.keys === (macSheet ? "⌥-drag" : "Alt-drag"),
+    {
+      platform: sheetView.platform,
+      sheetFit,
+      sheetFitSelection,
+      sheetMinimap,
+      sheetDragCopy,
+    },
+  );
+  await shortcutPage.keyboard.press("Escape");
+  await shortcutPage.waitForFunction(
+    () => document.getElementById("sheet-layer")?.hidden === true,
+    undefined,
+    { timeout: 3000 },
+  );
+  const sheetFocusRestored = await shortcutPage.evaluate(
+    () => document.activeElement?.dataset?.path ?? null,
+  );
+  check(
+    `${prefix}: RKS-152 closing the shortcut sheet restores focus`,
+    sheetFocusRestored === `${R}/Work`,
+    sheetFocusRestored,
+  );
+
+  await shortcutPage.keyboard.press("Shift+/");
+  await shortcutPage.waitForFunction(
+    () =>
+      document.getElementById("sheet-layer")?.hidden === false &&
+      document.getElementById("sheet-title")?.textContent ===
+        "Keyboard Shortcuts",
+    undefined,
+    { timeout: 3000 },
+  );
+  const questionOpened = await shortcutPage.evaluate(
+    () => document.getElementById("sheet-layer").hidden === false,
+  );
+  await shortcutPage.keyboard.press("Escape");
+  await shortcutPage.waitForFunction(
+    () => document.getElementById("sheet-layer")?.hidden === true,
+    undefined,
+    { timeout: 3000 },
+  );
+  check(`${prefix}: RKS-152 ? opens the shortcut sheet too`, questionOpened === true);
+
+  await shortcutPage.keyboard.press("Meta+f");
+  await shortcutPage.waitForTimeout(60);
+  const searchShortcutFocused = await shortcutPage.evaluate(
+    () => document.activeElement?.id === "search-input",
+  );
+  await shortcutPage.keyboard.type("two");
+  await shortcutPage.waitForFunction(
+    () => window.foldgraph.state.search === "two",
+    undefined,
+    { timeout: 3000 },
+  );
+  await shortcutPage.keyboard.press("Escape");
+  await shortcutPage.waitForFunction(
+    () => window.foldgraph.state.search === "",
+    undefined,
+    { timeout: 3000 },
+  );
+  check(
+    `${prefix}: RKS-152 Cmd+F focuses search and Esc clears it`,
+    searchShortcutFocused === true,
+  );
+
+  await shortcutPage.keyboard.press("Meta+,");
+  await shortcutPage.waitForFunction(
+    () =>
+      document.getElementById("sheet-layer")?.hidden === false &&
+      document.getElementById("sheet-title")?.textContent === "Settings",
+    undefined,
+    { timeout: 3000 },
+  );
+  const settingsShortcut = await shortcutPage.evaluate(
+    () => document.getElementById("sheet-title").textContent === "Settings",
+  );
+  await shortcutPage.keyboard.press("Escape");
+  await shortcutPage.waitForFunction(
+    () => document.getElementById("sheet-layer")?.hidden === true,
+    undefined,
+    { timeout: 3000 },
+  );
+  check(`${prefix}: RKS-152 Cmd+, opens Settings`, settingsShortcut === true);
+
+  await shortcutPage.keyboard.press("Meta+i");
+  await shortcutPage.waitForTimeout(120);
+  const inspectorShortcutOpen = await shortcutPage.evaluate(
+    () => document.getElementById("app").dataset.inspector === "open",
+  );
+  await shortcutPage.keyboard.press("Meta+i");
+  await shortcutPage.waitForTimeout(120);
+  const inspectorShortcutClosed = await shortcutPage.evaluate(
+    () => document.getElementById("app").dataset.inspector === "closed",
+  );
+  check(
+    `${prefix}: RKS-152 Cmd+I toggles the inspector`,
+    inspectorShortcutOpen === true && inspectorShortcutClosed === true,
+  );
+
+  const listCallsBeforeReload = await shortcutPage.evaluate(
+    () =>
+      window.__TAURI_CALLS__.invoke.filter(
+        (command) => command === "list_children",
+      ).length,
+  );
+  await shortcutPage.keyboard.press("Meta+r");
+  await shortcutPage.waitForFunction(
+    (before) =>
+      window.__TAURI_CALLS__.invoke.filter(
+        (command) => command === "list_children",
+      ).length > before && window.foldgraph.state.status === "Ready",
+    listCallsBeforeReload,
+    { timeout: 4000 },
+  );
+  check(
+    `${prefix}: RKS-152 Cmd+R reloads the open root`,
+    (await shortcutPage.evaluate(
+      () =>
+        window.__TAURI_CALLS__.invoke.filter(
+          (command) => command === "list_children",
+        ).length,
+    )) > listCallsBeforeReload,
+  );
+
+  await shortcutPage.keyboard.press("Meta+Shift+n");
+  await shortcutPage.waitForSelector(".file-row--editor .inline-editor", {
+    timeout: 3000,
+  });
+  await shortcutPage.waitForFunction(
+    () => document.activeElement?.classList.contains("inline-editor"),
+    undefined,
+    { timeout: 2000 },
+  );
+  const newFolderShortcut = await shortcutPage.evaluate(
+    () => window.foldgraph.state.editing?.kind === "new",
+  );
+  await shortcutPage.keyboard.press("Escape");
+  await shortcutPage.waitForFunction(
+    () => window.foldgraph.state.editing === null,
+    undefined,
+    { timeout: 2000 },
+  );
+  await shortcutPage.waitForTimeout(80);
+  check(
+    `${prefix}: RKS-152 Cmd+Shift+N starts the new-folder editor`,
+    newFolderShortcut === true,
+  );
+
+  await shortcutPage.evaluate((path) => {
+    document.querySelector(`.file-row[data-path="${path}"]`)?.click();
+  }, `${R}/Work`);
+  await shortcutPage.waitForSelector(`.dir-group[data-path="${R}/Work"]`, {
+    timeout: 5000,
+  });
+  await shortcutPage.waitForTimeout(120);
+  await shortcutPage.keyboard.press("F2");
+  await shortcutPage.waitForSelector(".inline-editor", { timeout: 3000 });
+  await shortcutPage.waitForFunction(
+    () => document.activeElement?.classList.contains("inline-editor"),
+    undefined,
+    { timeout: 2000 },
+  );
+  const renameShortcut = await shortcutPage.evaluate(
+    () =>
+      window.foldgraph.state.editing?.kind === "rename" &&
+      window.foldgraph.state.editing?.path ===
+        `${window.foldgraph.state.root.path}/Work`,
+  );
+  await shortcutPage.keyboard.press("Escape");
+  await shortcutPage.waitForFunction(
+    () => window.foldgraph.state.editing === null,
+    undefined,
+    { timeout: 2000 },
+  );
+  await shortcutPage.waitForTimeout(80);
+  check(
+    `${prefix}: RKS-152 F2 starts renaming the selected item`,
+    renameShortcut === true,
+  );
+
+  await shortcutPage.keyboard.press("Meta+w");
+  await shortcutPage.waitForFunction(
+    () =>
+      window.foldgraph.state.root === null &&
+      window.foldgraph.state.view === "welcome",
+    undefined,
+    { timeout: 4000 },
+  );
+  check(
+    `${prefix}: RKS-152 Cmd+W closes the open folder`,
+    await shortcutPage.evaluate(
+      () =>
+        window.foldgraph.state.root === null &&
+        window.foldgraph.state.view === "welcome",
+    ),
+  );
+  await shortcutPage.close();
+
+  if (RECORDING_DIR && deviceScaleFactor === 1) {
+    fs.mkdirSync(RECORDING_DIR, { recursive: true });
+    const recordContext = await browser.newContext({
+      viewport: { width: 1280, height: 800 },
+      deviceScaleFactor,
+      recordVideo: {
+        dir: RECORDING_DIR,
+        size: { width: 1280, height: 800 },
+      },
+    });
+    const recordPage = await recordContext.newPage();
+    await recordPage.addInitScript(installStub, { fixture: FIXTURE, ROOT });
+    await recordPage.goto(`http://127.0.0.1:${port}/index.html?defaults=1`);
+    await recordPage.waitForSelector(`.file-row[data-path="${R}/Work"]`, {
+      timeout: 15000,
+    });
+    await recordPage.waitForTimeout(400);
+    for (const path of [
+      `${R}/Work`,
+      `${R}/Work/Deep`,
+      `${R}/Work/Deep/Level2`,
+    ]) {
+      await recordPage.evaluate((target) => {
+        document.querySelector(`.file-row[data-path="${target}"]`)?.click();
+      }, path);
+      await recordPage.waitForSelector(`.dir-group[data-path="${path}"]`, {
+        timeout: 5000,
+      });
+      await recordPage.waitForTimeout(120);
+    }
+    await recordPage.waitForSelector(`.file-row[data-path="${DEEP_TARGET}"]`, {
+      timeout: 5000,
+    });
+    await recordPage.evaluate((path) => {
+      document
+        .querySelector(`.dir-group[data-path="${path}"] .dir-group__fold`)
+        ?.click();
+    }, `${R}/Work`);
+    await recordPage.waitForFunction(
+      (target) => !document.querySelector(`.file-row[data-path="${target}"]`),
+      DEEP_TARGET,
+      { timeout: 3000 },
+    );
+    await recordPage.evaluate(() => window.foldgraph.graph.fit());
+    await recordPage.waitForTimeout(500);
+    await recordPage.keyboard.press("Meta+k");
+    await recordPage.waitForFunction(
+      () => document.getElementById("palette-layer")?.hidden === false,
+      undefined,
+      { timeout: 3000 },
+    );
+    await recordPage.waitForTimeout(250);
+    await recordPage.keyboard.type("target", { delay: 55 });
+    await recordPage.waitForTimeout(350);
+    await recordPage.keyboard.press("Enter");
+    await recordPage.waitForFunction(
+      (target) => window.foldgraph.state.selected === target,
+      DEEP_TARGET,
+      { timeout: 5000 },
+    );
+    await recordPage.waitForTimeout(800);
+    await recordPage.keyboard.press("Meta+Shift+m");
+    await recordPage.waitForFunction(
+      () => document.getElementById("minimap")?.hidden === false,
+      undefined,
+      { timeout: 3000 },
+    );
+    await recordPage.waitForTimeout(350);
+    const recCanvas = await recordPage.evaluate(() => {
+      const rect = document
+        .getElementById("minimap-canvas")
+        .getBoundingClientRect();
+      return {
+        left: rect.left,
+        top: rect.top,
+        width: rect.width,
+        height: rect.height,
+      };
+    });
+    await recordPage.mouse.move(
+      recCanvas.left + recCanvas.width * 0.3,
+      recCanvas.top + recCanvas.height * 0.5,
+    );
+    await recordPage.mouse.down();
+    await recordPage.mouse.move(
+      recCanvas.left + recCanvas.width * 0.7,
+      recCanvas.top + recCanvas.height * 0.55,
+      { steps: 12 },
+    );
+    await recordPage.mouse.up();
+    await recordPage.waitForTimeout(700);
+    const video = recordPage.video();
+    await recordPage.close();
+    await recordContext.close();
+    const rawPath = await video.path();
+    const targetPath = path.join(
+      RECORDING_DIR,
+      "rks-152-palette-reveal-minimap-drag.webm",
+    );
+    fs.copyFileSync(rawPath, targetPath);
+    try {
+      fs.unlinkSync(rawPath);
+    } catch {
+      // The raw recording is optional cleanup.
+    }
+    console.log(`Recorded navigation demo: ${targetPath}`);
+  }
+
+  await navPage.close();
 
   check(`${prefix}: no console errors`, consoleErrors.length === 0, consoleErrors);
 
