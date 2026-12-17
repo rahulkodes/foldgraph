@@ -2496,6 +2496,14 @@ async function runPass(deviceScaleFactor) {
   // or the animations setting turns those calls off.
   async function collectGroupAnimations(path) {
     return defaultsPage.evaluate(async (togglePath) => {
+      const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+      // Start from a collapsed row so the click under test opens the card and
+      // creates a group whose arrival actually animates.
+      let existing = document.querySelector(`.file-row[data-path="${togglePath}"]`);
+      if (existing?.classList.contains("is-expanded")) {
+        existing.click();
+        await sleep(260);
+      }
       const calls = [];
       const original = Element.prototype.animate;
       Element.prototype.animate = function (...args) {
@@ -3048,24 +3056,58 @@ async function runPass(deviceScaleFactor) {
   );
   await heavyPage.close();
 
-  // RKS-75: collapse keeps the parent card under the camera, moves selection
-  // out of the disappearing subtree, and eases instead of jumping. The fixture
-  // already carries the Work → Deep → Level2 chain.
-  const collapsePage = await browser.newPage({
-    viewport: { width: 1600, height: 1000 },
-    deviceScaleFactor,
-  });
-  await collapsePage.addInitScript(installStub, { fixture: FIXTURE, ROOT });
-  await collapsePage.goto(`http://127.0.0.1:${port}/index.html?defaults=1`);
-  await collapsePage.waitForSelector(`.file-row[data-path="${WORK_PATH}"]`, {
-    timeout: 15000,
-  });
+  // RKS-75 + RKS-121: collapse keeps selection/inspector semantics intact while
+  // the visual-stability rule keeps the camera and anchored cards still.
+  function parseTransform(value) {
+    const match =
+      /translate\(([-0-9.]+)px,\s*([-0-9.]+)px\)\s*scale\(([-0-9.]+)\)/.exec(
+        value ?? "",
+      );
+    return match
+      ? { x: Number(match[1]), y: Number(match[2]), scale: Number(match[3]) }
+      : null;
+  }
+
+  function axisPanDeltaForTest(start, size, extent, margin = 8) {
+    const min = margin;
+    const max = Math.max(min, extent - margin);
+    if (size > max - min) {
+      if (start < min) return min - start;
+      if (start > max) return max - start;
+      return 0;
+    }
+    if (start < min) return min - start;
+    if (start + size > max) return max - (start + size);
+    return 0;
+  }
+
+  function minimalPanDeltaForTest(rect, viewport, margin = 8) {
+    return {
+      x: axisPanDeltaForTest(rect.x, rect.width, viewport.width, margin),
+      y: axisPanDeltaForTest(rect.y, rect.height, viewport.height, margin),
+    };
+  }
+
+  async function openFixturePage() {
+    const page = await browser.newPage({
+      viewport: { width: 1600, height: 1000 },
+      deviceScaleFactor,
+    });
+    await page.addInitScript(installStub, { fixture: FIXTURE, ROOT });
+    await page.goto(`http://127.0.0.1:${port}/index.html?defaults=1`);
+    await page.waitForSelector(`.file-row[data-path="${WORK_PATH}"]`, {
+      timeout: 15000,
+    });
+    await page.waitForTimeout(260);
+    return page;
+  }
+
+  const collapsePage = await openFixturePage();
 
   /**
-   * Reveal the shared three-level chain (or re-open it after a fold) and select
-   * the deep file. Ends with a whole-tree Fit so every gesture starts from the
-   * same, fully visible camera baseline; the collapse checks spy on Fit after
-   * this point.
+   * Reveal the shared three-level chain and select the deep file. Ends with a
+   * whole-tree Fit so every gesture starts from the same, fully visible camera
+   * baseline; the gesture checks spy on Fit after this point.
    */
   async function prepareDeepChain(page) {
     await page.evaluate(
@@ -3096,7 +3138,7 @@ async function runPass(deviceScaleFactor) {
             await sleep(340);
           }
           if (!document.querySelector(`.dir-group[data-path="${path}"]`)) {
-            throw new Error(`RKS-75: could not open ${path}`);
+            throw new Error(`RKS-121: could not open ${path}`);
           }
         }
         document.querySelector(`.file-row[data-path="${target}"]`)?.click();
@@ -3144,14 +3186,8 @@ async function runPass(deviceScaleFactor) {
     deepChain,
   );
 
-  const workCardPoint = await collapsePage.evaluate((path) => {
-    const rect = document
-      .querySelector(`.dir-group[data-path="${path}"]`)
-      ?.getBoundingClientRect();
-    return rect ? { x: rect.left + rect.width / 2, y: rect.top + 14 } : null;
-  }, WORK_PATH);
-
-  const collapseTween = await collapsePage.evaluate(async ({ path }) => {
+  const visibleCollapse = await collapsePage.evaluate(async ({ work, root, target }) => {
+    const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
     const world = document.querySelector(".world");
     const view = window.foldgraph.graph;
     let fitCalls = 0;
@@ -3162,92 +3198,94 @@ async function runPass(deviceScaleFactor) {
     };
     const samples = [];
     let last = world.style.transform;
-    const start = performance.now();
     const timer = setInterval(() => {
       const value = world.style.transform;
       if (value !== last) {
-        samples.push({ t: performance.now() - start, value });
+        samples.push({ t: performance.now(), value });
         last = value;
       }
     }, 10);
-    const before = last;
+    const pointOf = (element) => {
+      const rect = element?.getBoundingClientRect();
+      return rect
+        ? { left: rect.left, top: rect.top, width: rect.width, height: rect.height }
+        : null;
+    };
+    const rootHeaderBefore = pointOf(
+      document.querySelector(`.dir-group[data-path="${root}"]`),
+    );
+    const workRowBefore = pointOf(
+      document.querySelector(`.file-row[data-path="${work}"]`),
+    );
+    const before = world.style.transform;
     document
-      .querySelector(`.file-row[data-path="${path}"] .file-row__chevron`)
+      .querySelector(`.file-row[data-path="${work}"] .file-row__chevron`)
       ?.click();
-    const atClick = world.style.transform;
-    await new Promise((resolve) => setTimeout(resolve, 650));
+    await sleep(650);
     clearInterval(timer);
     view.fit = originalFit;
-    return { before, atClick, final: world.style.transform, fitCalls, samples };
-  }, { path: WORK_PATH });
-
-  const afterCollapse = await collapsePage.evaluate(
-    ({ work, root, target }) => {
-      const rootRect = document
-        .querySelector(`.dir-group[data-path="${root}"]`)
-        ?.getBoundingClientRect();
-      const primary = document.querySelector(
-        ".file-row.is-primary, .dir-group.is-primary",
-      );
-      return {
-        selected: window.foldgraph.state.selected,
-        selection: [...window.foldgraph.state.selection],
-        inspector: document.querySelector(".inspector__name")?.textContent ?? null,
-        primary: primary?.dataset.path ?? null,
-        primaryRendered: Boolean(document.querySelector(`[data-path="${work}"]`)),
-        rootHeader: rootRect
-          ? { x: rootRect.left + rootRect.width / 2, y: rootRect.top + 14 }
-          : null,
-        workCard: Boolean(document.querySelector(`.dir-group[data-path="${work}"]`)),
-        targetRow: Boolean(
-          document.querySelector(`.file-row[data-path="${target}"]`),
-        ),
-      };
-    },
-    { work: WORK_PATH, root: R, target: DEEP_TARGET },
-  );
-  const tweenDuration =
-    collapseTween.samples.length > 1
-      ? collapseTween.samples.at(-1).t - collapseTween.samples[0].t
-      : 0;
+    const primary = document.querySelector(
+      ".file-row.is-primary, .dir-group.is-primary",
+    );
+    return {
+      before,
+      final: world.style.transform,
+      samples: samples.length,
+      fitCalls,
+      rootHeaderBefore,
+      rootHeaderAfter: pointOf(
+        document.querySelector(`.dir-group[data-path="${root}"]`),
+      ),
+      workRowBefore,
+      workRowAfter: pointOf(
+        document.querySelector(`.file-row[data-path="${work}"]`),
+      ),
+      selected: window.foldgraph.state.selected,
+      selection: [...window.foldgraph.state.selection],
+      inspector: document.querySelector(".inspector__name")?.textContent ?? null,
+      primary: primary?.dataset.path ?? null,
+      primaryRendered: Boolean(document.querySelector(`[data-path="${work}"]`)),
+      workCard: Boolean(document.querySelector(`.dir-group[data-path="${work}"]`)),
+      targetRow: Boolean(
+        document.querySelector(`.file-row[data-path="${target}"]`),
+      ),
+    };
+  }, { work: WORK_PATH, root: R, target: DEEP_TARGET });
   check(
-    `${prefix}: RKS-75 collapse moves selection and the inspector to Work`,
-    afterCollapse.selected === WORK_PATH &&
-      afterCollapse.selection.length === 1 &&
-      afterCollapse.selection[0] === WORK_PATH &&
-      afterCollapse.inspector === "Work" &&
-      afterCollapse.primary === WORK_PATH &&
-      afterCollapse.primaryRendered &&
-      afterCollapse.workCard === false &&
-      afterCollapse.targetRow === false,
-    afterCollapse,
+    `${prefix}: RKS-75 visible collapse moves selection and the inspector to Work`,
+    visibleCollapse.selected === WORK_PATH &&
+      visibleCollapse.selection.length === 1 &&
+      visibleCollapse.selection[0] === WORK_PATH &&
+      visibleCollapse.inspector === "Work" &&
+      visibleCollapse.primary === WORK_PATH &&
+      visibleCollapse.primaryRendered &&
+      visibleCollapse.workCard === false &&
+      visibleCollapse.targetRow === false,
+    visibleCollapse,
   );
+  const sameRect = (left, right) =>
+    Boolean(left && right) &&
+    Math.abs(left.left - right.left) <= 1.5 &&
+    Math.abs(left.top - right.top) <= 1.5 &&
+    Math.abs(left.width - right.width) <= 1.5 &&
+    Math.abs(left.height - right.height) <= 1.5;
   check(
-    `${prefix}: RKS-75 collapse eases one 250–350 ms camera move and never refits`,
-    collapseTween.before === collapseTween.atClick &&
-      collapseTween.final !== collapseTween.before &&
-      collapseTween.samples.length > 5 &&
-      tweenDuration >= 250 &&
-      tweenDuration <= 350 &&
-      collapseTween.fitCalls === 0,
+    `${prefix}: RKS-121 visible collapse keeps the camera, parent card, and clicked row still`,
+    visibleCollapse.before === visibleCollapse.final &&
+      visibleCollapse.samples === 0 &&
+      visibleCollapse.fitCalls === 0 &&
+      sameRect(visibleCollapse.rootHeaderBefore, visibleCollapse.rootHeaderAfter) &&
+      sameRect(visibleCollapse.workRowBefore, visibleCollapse.workRowAfter),
     {
-      before: collapseTween.before,
-      atClick: collapseTween.atClick,
-      final: collapseTween.final,
-      sampleCount: collapseTween.samples.length,
-      tweenDuration,
-      fitCalls: collapseTween.fitCalls,
+      before: visibleCollapse.before,
+      final: visibleCollapse.final,
+      samples: visibleCollapse.samples,
+      fitCalls: visibleCollapse.fitCalls,
+      rootHeaderBefore: visibleCollapse.rootHeaderBefore,
+      rootHeaderAfter: visibleCollapse.rootHeaderAfter,
+      workRowBefore: visibleCollapse.workRowBefore,
+      workRowAfter: visibleCollapse.workRowAfter,
     },
-  );
-  const anchoredOnParent =
-    workCardPoint && afterCollapse.rootHeader
-      ? Math.abs(afterCollapse.rootHeader.x - workCardPoint.x) <= 1.5 &&
-        Math.abs(afterCollapse.rootHeader.y - workCardPoint.y) <= 1.5
-      : false;
-  check(
-    `${prefix}: RKS-75 collapse puts the parent card where the closed card was`,
-    anchoredOnParent,
-    { workCardPoint, rootHeader: afterCollapse.rootHeader },
   );
 
   const beforeReexpand = await collapsePage.evaluate(
@@ -3274,7 +3312,7 @@ async function runPass(deviceScaleFactor) {
     { work: WORK_PATH, deep: DEEP_PATH, target: DEEP_TARGET },
   );
   check(
-    `${prefix}: RKS-75 re-expanding a visible card leaves the camera untouched`,
+    `${prefix}: RKS-121 re-expanding a visible card leaves the camera untouched`,
     reexpanded.transform === beforeReexpand &&
       reexpanded.workCard &&
       reexpanded.deepCard &&
@@ -3310,7 +3348,7 @@ async function runPass(deviceScaleFactor) {
     { sibling: `${R}/Photos`, work: WORK_PATH },
   );
   check(
-    `${prefix}: RKS-75 expanding a sibling reflows cards without touching the camera`,
+    `${prefix}: RKS-121 expanding a sibling reflows smoothly without touching the camera`,
     siblingExpand.before === siblingExpand.after &&
       siblingExpand.siblingCard &&
       siblingExpand.workCard &&
@@ -3370,115 +3408,11 @@ async function runPass(deviceScaleFactor) {
     multiAfter,
   );
 
-  await prepareDeepChain(collapsePage);
-  await collapsePage.emulateMedia({ reducedMotion: "reduce" });
-  const reducedCollapse = await collapsePage.evaluate(async ({ path }) => {
-    const world = document.querySelector(".world");
-    const calls = [];
-    const original = Element.prototype.animate;
-    Element.prototype.animate = function (...args) {
-      calls.push(Number(args[1]?.duration) || 0);
-      return original.apply(this, args);
-    };
-    const before = world.style.transform;
-    document
-      .querySelector(`.file-row[data-path="${path}"] .file-row__chevron`)
-      ?.click();
-    const atClick = world.style.transform;
-    await new Promise((resolve) => setTimeout(resolve, 80));
-    const settled = world.style.transform;
-    await new Promise((resolve) => setTimeout(resolve, 400));
-    Element.prototype.animate = original;
-    return {
-      before,
-      atClick,
-      settled,
-      later: world.style.transform,
-      calls,
-      selected: window.foldgraph.state.selected,
-    };
-  }, { path: WORK_PATH });
-  await collapsePage.emulateMedia({ reducedMotion: "no-preference" });
-  check(
-    `${prefix}: RKS-75 reduced motion applies the final camera instantly`,
-    reducedCollapse.atClick !== reducedCollapse.before &&
-      reducedCollapse.atClick === reducedCollapse.settled &&
-      reducedCollapse.atClick === reducedCollapse.later &&
-      reducedCollapse.calls.length === 0 &&
-      reducedCollapse.selected === WORK_PATH,
-    reducedCollapse,
-  );
-
-  await prepareDeepChain(collapsePage);
+  // Folding the root keeps its own card anchored; no parent fallback or Fit.
   await collapsePage.evaluate(() => {
-    document.documentElement.dataset.animations = "off";
+    window.foldgraph.graph.fit();
   });
-  const motionOffCollapse = await collapsePage.evaluate(async ({ path }) => {
-    const world = document.querySelector(".world");
-    const calls = [];
-    const original = Element.prototype.animate;
-    Element.prototype.animate = function (...args) {
-      calls.push(Number(args[1]?.duration) || 0);
-      return original.apply(this, args);
-    };
-    const before = world.style.transform;
-    document
-      .querySelector(`.file-row[data-path="${path}"] .file-row__chevron`)
-      ?.click();
-    const atClick = world.style.transform;
-    await new Promise((resolve) => setTimeout(resolve, 80));
-    const settled = world.style.transform;
-    await new Promise((resolve) => setTimeout(resolve, 400));
-    Element.prototype.animate = original;
-    return {
-      before,
-      atClick,
-      settled,
-      later: world.style.transform,
-      calls,
-      selected: window.foldgraph.state.selected,
-    };
-  }, { path: WORK_PATH });
-  await collapsePage.evaluate(() => {
-    document.documentElement.dataset.animations = "on";
-  });
-  check(
-    `${prefix}: RKS-75 animations off applies the final camera instantly`,
-    motionOffCollapse.atClick !== motionOffCollapse.before &&
-      motionOffCollapse.atClick === motionOffCollapse.settled &&
-      motionOffCollapse.atClick === motionOffCollapse.later &&
-      motionOffCollapse.calls.length === 0 &&
-      motionOffCollapse.selected === WORK_PATH,
-    motionOffCollapse,
-  );
-
-  // A new gesture always wins: Fit during a collapse tween cancels it cleanly.
-  await prepareDeepChain(collapsePage);
-  const collapseInterrupt = await collapsePage.evaluate(async ({ path }) => {
-    const world = document.querySelector(".world");
-    const view = window.foldgraph.graph;
-    document
-      .querySelector(`.file-row[data-path="${path}"] .file-row__chevron`)
-      ?.click();
-    await new Promise((resolve) => requestAnimationFrame(resolve));
-    view.fit();
-    const atFit = world.style.transform;
-    await new Promise((resolve) => setTimeout(resolve, 450));
-    return {
-      atFit,
-      later: world.style.transform,
-      selected: window.foldgraph.state.selected,
-    };
-  }, { path: WORK_PATH });
-  check(
-    `${prefix}: RKS-75 Fit cancels an in-flight collapse camera move`,
-    collapseInterrupt.atFit === collapseInterrupt.later,
-    collapseInterrupt,
-  );
-
-  // The root has no parent: folding it keeps its own header at the same
-  // on-screen anchor (the world may pan because the root was centred on its
-  // children before the fold).
+  await collapsePage.waitForTimeout(240);
   const rootBeforeFold = await collapsePage.evaluate((root) => {
     const rect = document
       .querySelector(`.dir-group[data-path="${root}"]`)
@@ -3513,59 +3447,836 @@ async function runPass(deviceScaleFactor) {
         Math.abs(rootBeforeFold.point.y - rootFold.point.y) <= 1.5
       : false;
   check(
-    `${prefix}: RKS-75 folding the root keeps its own card under the camera`,
-    rootStayed && rootFold.folded && rootFold.selected === R,
+    `${prefix}: RKS-121 folding the root keeps its own card and camera still`,
+    rootStayed &&
+      rootFold.transform === rootBeforeFold.transform &&
+      rootFold.folded &&
+      rootFold.selected === R,
     { before: rootBeforeFold, after: rootFold, rootStayed },
   );
   await collapsePage.close();
 
-  // RKS-75: every collapse gesture produces the same one-tween, parent-anchored
-  // result: a single row click, the card's fold button, Left, and Backspace.
-  const gesturePage = await browser.newPage({
-    viewport: { width: 1600, height: 1000 },
-    deviceScaleFactor,
+  // RKS-121: fully visible expand, fold, unfold, selection disclosure, and
+  // collapse leave the camera transform untouched and never call Fit.
+  const stabilityPage = await openFixturePage();
+  await stabilityPage.evaluate(() => {
+    window.foldgraph.graph.fit();
   });
-  await gesturePage.addInitScript(installStub, { fixture: FIXTURE, ROOT });
-  await gesturePage.goto(`http://127.0.0.1:${port}/index.html?defaults=1`);
-  await gesturePage.waitForSelector(`.file-row[data-path="${WORK_PATH}"]`, {
-    timeout: 15000,
-  });
+  await stabilityPage.waitForTimeout(260);
+  const fitsExpand = await stabilityPage.evaluate(async ({ work }) => {
+    const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    const world = document.querySelector(".world");
+    const view = window.foldgraph.graph;
+    let fitCalls = 0;
+    const originalFit = view.fit;
+    view.fit = function (...args) {
+      fitCalls += 1;
+      return originalFit.apply(this, args);
+    };
+    const rectOf = (selector) => {
+      const rect = document.querySelector(selector)?.getBoundingClientRect();
+      return rect
+        ? {
+            left: rect.left,
+            top: rect.top,
+            right: rect.right,
+            bottom: rect.bottom,
+            width: rect.width,
+            height: rect.height,
+          }
+        : null;
+    };
+    const rootBefore = rectOf(`.dir-group[data-path="${work.split("/").slice(0, -1).join("/")}"]`);
+    const rowBefore = rectOf(`.file-row[data-path="${work}"]`);
+    const before = world.style.transform;
+    document
+      .querySelector(`.file-row[data-path="${work}"] .file-row__chevron`)
+      ?.click();
+    await sleep(520);
+    view.fit = originalFit;
+    const viewport = document.getElementById("viewport")?.getBoundingClientRect();
+    const card = rectOf(`.dir-group[data-path="${work}"]`);
+    return {
+      before,
+      final: world.style.transform,
+      fitCalls,
+      rootBefore,
+      rootAfter: rectOf(`.dir-group[data-path="${work.split("/").slice(0, -1).join("/")}"]`),
+      rowBefore,
+      rowAfter: rectOf(`.file-row[data-path="${work}"]`),
+      card,
+      viewport: viewport
+        ? { left: viewport.left, top: viewport.top, right: viewport.right, bottom: viewport.bottom }
+        : null,
+    };
+  }, { work: WORK_PATH });
+  const fitsInside =
+    fitsExpand.card && fitsExpand.viewport
+      ? fitsExpand.card.left >= fitsExpand.viewport.left &&
+        fitsExpand.card.top >= fitsExpand.viewport.top &&
+        fitsExpand.card.right <= fitsExpand.viewport.right &&
+        fitsExpand.card.bottom <= fitsExpand.viewport.bottom
+      : false;
+  check(
+    `${prefix}: RKS-121 expanding a fully visible branch keeps cards and camera still`,
+    fitsExpand.before === fitsExpand.final &&
+      fitsExpand.fitCalls === 0 &&
+      sameRect(fitsExpand.rootBefore, fitsExpand.rootAfter) &&
+      sameRect(fitsExpand.rowBefore, fitsExpand.rowAfter) &&
+      fitsInside,
+    { ...fitsExpand, fitsInside },
+  );
 
-  async function recordCollapseGesture(label, perform) {
-    await prepareDeepChain(gesturePage);
-    const pre = await gesturePage.evaluate((work) => {
-      const world = document.querySelector(".world");
-      const rect = document
-        .querySelector(`.dir-group[data-path="${work}"]`)
-        ?.getBoundingClientRect();
-      const record = {
-        before: world.style.transform,
-        point: rect
-          ? { x: rect.left + rect.width / 2, y: rect.top + 14 }
-          : null,
-        samples: [],
-        last: world.style.transform,
-        timer: 0,
+  const fitsFold = await stabilityPage.evaluate(async ({ work }) => {
+    const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    const world = document.querySelector(".world");
+    const view = window.foldgraph.graph;
+    let fitCalls = 0;
+    const originalFit = view.fit;
+    view.fit = function (...args) {
+      fitCalls += 1;
+      return originalFit.apply(this, args);
+    };
+    const cardRect = () =>
+      document.querySelector(`.dir-group[data-path="${work}"]`)?.getBoundingClientRect();
+    const start = cardRect();
+    const before = world.style.transform;
+    document
+      .querySelector(`.dir-group[data-path="${work}"] .dir-group__fold`)
+      ?.click();
+    await sleep(430);
+    const folded = document
+      .querySelector(`.dir-group[data-path="${work}"]`)
+      ?.classList.contains("is-folded") === true;
+    const foldedRect = cardRect();
+    const foldedTransform = world.style.transform;
+    document
+      .querySelector(`.dir-group[data-path="${work}"] .dir-group__fold`)
+      ?.click();
+    await sleep(520);
+    view.fit = originalFit;
+    const unfolded = document
+      .querySelector(`.dir-group[data-path="${work}"]`)
+      ?.classList.contains("is-folded") === false;
+    const unfoldedRect = cardRect();
+    return {
+      before,
+      foldedTransform,
+      final: world.style.transform,
+      fitCalls,
+      folded,
+      unfolded,
+      start: start ? { left: start.left, top: start.top } : null,
+      foldedRect: foldedRect ? { left: foldedRect.left, top: foldedRect.top } : null,
+      unfoldedRect: unfoldedRect ? { left: unfoldedRect.left, top: unfoldedRect.top } : null,
+    };
+  }, { work: WORK_PATH });
+  check(
+    `${prefix}: RKS-121 folding and unfolding a visible card keeps its header and camera still`,
+    fitsFold.folded &&
+      fitsFold.unfolded &&
+      fitsFold.before === fitsFold.foldedTransform &&
+      fitsFold.before === fitsFold.final &&
+      fitsFold.fitCalls === 0 &&
+      fitsFold.start &&
+      fitsFold.foldedRect &&
+      fitsFold.unfoldedRect &&
+      Math.abs(fitsFold.start.left - fitsFold.foldedRect.left) <= 1.5 &&
+      Math.abs(fitsFold.start.top - fitsFold.foldedRect.top) <= 1.5 &&
+      Math.abs(fitsFold.start.left - fitsFold.unfoldedRect.left) <= 1.5 &&
+      Math.abs(fitsFold.start.top - fitsFold.unfoldedRect.top) <= 1.5,
+    fitsFold,
+  );
+
+  const fitsSelect = await stabilityPage.evaluate(async ({ file, work }) => {
+    const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    const world = document.querySelector(".world");
+    const view = window.foldgraph.graph;
+    let fitCalls = 0;
+    const originalFit = view.fit;
+    view.fit = function (...args) {
+      fitCalls += 1;
+      return originalFit.apply(this, args);
+    };
+    const rowRect = () =>
+      document.querySelector(`.file-row[data-path="${file}"]`)?.getBoundingClientRect();
+    const before = rowRect();
+    const beforeTransform = world.style.transform;
+    document.querySelector(`.file-row[data-path="${file}"]`)?.click();
+    await sleep(520);
+    const after = rowRect();
+    const afterTransform = world.style.transform;
+    document
+      .querySelector(`.file-row[data-path="${work}"] .file-row__chevron`)
+      ?.click();
+    await sleep(460);
+    view.fit = originalFit;
+    const afterCollapse = rowRect();
+    const collapseTransform = world.style.transform;
+    return {
+      beforeTransform,
+      afterTransform,
+      collapseTransform,
+      fitCalls,
+      before: before ? { left: before.left, top: before.top } : null,
+      after: after ? { left: after.left, top: after.top } : null,
+      afterCollapse: afterCollapse
+        ? { left: afterCollapse.left, top: afterCollapse.top }
+        : null,
+      selected: window.foldgraph.state.selected,
+      workCard: Boolean(document.querySelector(`.dir-group[data-path="${work}"]`)),
+    };
+  }, { file: `${R}/one.txt`, work: WORK_PATH });
+  check(
+    `${prefix}: RKS-121 selection disclosure and a later visible collapse keep the clicked row and camera still`,
+    fitsSelect.beforeTransform === fitsSelect.afterTransform &&
+      fitsSelect.beforeTransform === fitsSelect.collapseTransform &&
+      fitsSelect.fitCalls === 0 &&
+      fitsSelect.selected === `${R}/one.txt` &&
+      fitsSelect.workCard === false &&
+      fitsSelect.before &&
+      fitsSelect.after &&
+      fitsSelect.afterCollapse &&
+      Math.abs(fitsSelect.before.left - fitsSelect.after.left) <= 1.5 &&
+      Math.abs(fitsSelect.before.top - fitsSelect.after.top) <= 1.5 &&
+      Math.abs(fitsSelect.before.left - fitsSelect.afterCollapse.left) <= 1.5 &&
+      Math.abs(fitsSelect.before.top - fitsSelect.afterCollapse.top) <= 1.5,
+    fitsSelect,
+  );
+  await stabilityPage.close();
+
+  // RKS-121: overflow at the right/bottom edges pans only by the missing delta
+  // with one 250–350 ms eased tween and never recentres or refits.
+  const overflowPage = await openFixturePage();
+  await overflowPage.evaluate(() => {
+    window.foldgraph.graph.fit();
+  });
+  await overflowPage.waitForTimeout(240);
+  await overflowPage.evaluate(async ({ work }) => {
+    const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    document
+      .querySelector(`.file-row[data-path="${work}"] .file-row__chevron`)
+      ?.click();
+    await sleep(440);
+    document
+      .querySelector(`.dir-group[data-path="${work}"] .dir-group__fold`)
+      ?.click();
+    await sleep(440);
+  }, { work: WORK_PATH });
+  const overflowPanned = await overflowPage.evaluate((work) => {
+    const viewport = document.getElementById("viewport");
+    const rect = viewport.getBoundingClientRect();
+    const card = document.querySelector(`.dir-group[data-path="${work}"]`);
+    const cardRect = card.getBoundingClientRect();
+    const dx = rect.right - 100 - cardRect.left;
+    const dy = rect.bottom - 70 - cardRect.top;
+    viewport.dispatchEvent(
+      new WheelEvent("wheel", {
+        deltaX: -dx,
+        deltaY: -dy,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    const after = card.getBoundingClientRect();
+    return {
+      left: after.left,
+      top: after.top,
+      viewport: {
+        left: rect.left,
+        top: rect.top,
+        right: rect.right,
+        bottom: rect.bottom,
+      },
+    };
+  }, WORK_PATH);
+  const overflowUnfold = await overflowPage.evaluate(async ({ work }) => {
+    const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    const world = document.querySelector(".world");
+    const view = window.foldgraph.graph;
+    let fitCalls = 0;
+    const originalFit = view.fit;
+    view.fit = function (...args) {
+      fitCalls += 1;
+      return originalFit.apply(this, args);
+    };
+    const samples = [];
+    let last = world.style.transform;
+    const start = performance.now();
+    const timer = setInterval(() => {
+      const value = world.style.transform;
+      if (value !== last) {
+        samples.push({ t: performance.now() - start, value });
+        last = value;
+      }
+    }, 10);
+    const before = world.style.transform;
+    document
+      .querySelector(`.dir-group[data-path="${work}"] .dir-group__fold`)
+      ?.click();
+    const atClick = world.style.transform;
+    await sleep(650);
+    clearInterval(timer);
+    view.fit = originalFit;
+    const card = document.querySelector(`.dir-group[data-path="${work}"]`);
+    const cardRect = card?.getBoundingClientRect();
+    const viewport = document.getElementById("viewport").getBoundingClientRect();
+    return {
+      before,
+      atClick,
+      final: world.style.transform,
+      fitCalls,
+      samples,
+      unfolded: card?.classList.contains("is-folded") === false,
+      card: cardRect
+        ? { left: cardRect.left, top: cardRect.top, right: cardRect.right, bottom: cardRect.bottom }
+        : null,
+      viewport: { left: viewport.left, top: viewport.top, right: viewport.right, bottom: viewport.bottom },
+    };
+  }, { work: WORK_PATH });
+  const overflowBeforePan = parseTransform(overflowUnfold.before);
+  const overflowFinalPan = parseTransform(overflowUnfold.final);
+  const overflowPanDelta =
+    overflowBeforePan && overflowFinalPan
+      ? {
+          x: overflowFinalPan.x - overflowBeforePan.x,
+          y: overflowFinalPan.y - overflowBeforePan.y,
+        }
+      : null;
+  const overflowInitialCard =
+    overflowUnfold.card && overflowPanDelta
+      ? {
+          left: overflowUnfold.card.left - overflowPanDelta.x,
+          top: overflowUnfold.card.top - overflowPanDelta.y,
+          right: overflowUnfold.card.right - overflowPanDelta.x,
+          bottom: overflowUnfold.card.bottom - overflowPanDelta.y,
+        }
+      : null;
+  const overflowExpected =
+    overflowInitialCard && overflowUnfold.viewport
+      ? minimalPanDeltaForTest(
+          {
+            x: overflowInitialCard.left - overflowUnfold.viewport.left,
+            y: overflowInitialCard.top - overflowUnfold.viewport.top,
+            width: overflowInitialCard.right - overflowInitialCard.left,
+            height: overflowInitialCard.bottom - overflowInitialCard.top,
+          },
+          {
+            width: overflowUnfold.viewport.right - overflowUnfold.viewport.left,
+            height: overflowUnfold.viewport.bottom - overflowUnfold.viewport.top,
+          },
+          8,
+        )
+      : null;
+  const overflowTweenDuration =
+    overflowUnfold.samples.length > 1
+      ? overflowUnfold.samples.at(-1).t - overflowUnfold.samples[0].t
+      : 0;
+  const overflowInside =
+    overflowUnfold.card && overflowUnfold.viewport
+      ? overflowUnfold.card.left >= overflowUnfold.viewport.left + 8 - 0.5 &&
+        overflowUnfold.card.top >= overflowUnfold.viewport.top + 8 - 0.5 &&
+        overflowUnfold.card.right <= overflowUnfold.viewport.right - 8 + 0.5 &&
+        overflowUnfold.card.bottom <= overflowUnfold.viewport.bottom - 8 + 0.5
+      : false;
+  check(
+    `${prefix}: RKS-121 overflow unfold pans only the missing delta with one 250–350 ms tween and no fit`,
+    overflowUnfold.unfolded &&
+      overflowUnfold.before !== overflowUnfold.final &&
+      overflowUnfold.samples.length > 5 &&
+      overflowTweenDuration >= 250 &&
+      overflowTweenDuration <= 350 &&
+      overflowUnfold.fitCalls === 0 &&
+      overflowInside &&
+      overflowPanDelta &&
+      overflowExpected &&
+      overflowPanDelta.x < 0 &&
+      overflowPanDelta.y < 0 &&
+      Math.abs(overflowPanDelta.x - overflowExpected.x) <= 1.5 &&
+      Math.abs(overflowPanDelta.y - overflowExpected.y) <= 1.5,
+    {
+      panned: overflowPanned,
+      atClick: overflowUnfold.atClick,
+      before: overflowUnfold.before,
+      final: overflowUnfold.final,
+      samples: overflowUnfold.samples.length,
+      tweenDuration: overflowTweenDuration,
+      fitCalls: overflowUnfold.fitCalls,
+      panDelta: overflowPanDelta,
+      expected: overflowExpected,
+      card: overflowUnfold.card,
+      viewport: overflowUnfold.viewport,
+      overflowInside,
+    },
+  );
+  await overflowPage.close();
+
+  // RKS-121: card FLIP and edge paths/dots move smoothly together; final
+  // endpoints stay attached to their cards.
+  const reflowPage = await openFixturePage();
+  await reflowPage.evaluate(() => {
+    window.foldgraph.graph.fit();
+  });
+  await reflowPage.waitForTimeout(240);
+  await reflowPage.evaluate(async (file) => {
+    // Selecting a root file makes the root card full so the `Few` row below
+    // the five-row preview is rendered before it gets its own card.
+    document.querySelector(`.file-row[data-path="${file}"]`)?.click();
+    await new Promise((resolve) => setTimeout(resolve, 460));
+  }, `${R}/one.txt`);
+  await reflowPage.evaluate(async (few) => {
+    document
+      .querySelector(`.file-row[data-path="${few}"] .file-row__chevron`)
+      ?.click();
+    await new Promise((resolve) => setTimeout(resolve, 440));
+  }, `${R}/Few`);
+  const reflow = await reflowPage.evaluate(async ({ few, many }) => {
+    const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    const world = document.querySelector(".world");
+    const fewBefore = document
+      .querySelector(`.dir-group[data-path="${few}"]`)
+      ?.getBoundingClientRect();
+    const edgeBefore = document
+      .querySelector(`.edge[data-child-path="${few}"]`)
+      ?.getAttribute("d");
+    const transformBefore = world.style.transform;
+    const calls = [];
+    const original = Element.prototype.animate;
+    Element.prototype.animate = function (...args) {
+      calls.push(Number(args[1]?.duration) || 0);
+      return original.apply(this, args);
+    };
+    document.querySelector(`.file-row[data-path="${many}"]`)?.click();
+    await sleep(55);
+    const fewDuringEl = document.querySelector(`.dir-group[data-path="${few}"]`);
+    const fewDuring = fewDuringEl?.getBoundingClientRect();
+    const edgeDuring = document
+      .querySelector(`.edge[data-child-path="${few}"]`)
+      ?.getAttribute("d");
+    const animationsDuring = fewDuringEl?.getAnimations?.().map((animation) => {
+      const timing = animation.effect?.getTiming?.();
+      return Number(timing?.duration) || 0;
+    });
+    await sleep(320);
+    Element.prototype.animate = original;
+    const fewAfterEl = document.querySelector(`.dir-group[data-path="${few}"]`);
+    const fewAfter = fewAfterEl?.getBoundingClientRect();
+    const edgeAfter = document
+      .querySelector(`.edge[data-child-path="${few}"]`)
+      ?.getAttribute("d");
+    const endpoint = /([-0-9.]+)\s+([-0-9.]+)\s*$/.exec(edgeAfter ?? "");
+    return {
+      calls,
+      transformBefore,
+      transformAfter: world.style.transform,
+      fewBeforeTop: fewBefore?.top ?? null,
+      fewDuringTop: fewDuring?.top ?? null,
+      fewAfterTop: fewAfter?.top ?? null,
+      edgeBefore,
+      edgeDuring,
+      edgeAfter,
+      animationsDuring,
+      endpoint: endpoint
+        ? { x: Number(endpoint[1]), y: Number(endpoint[2]) }
+        : null,
+      cardWorld: fewAfterEl
+        ? {
+            x: parseFloat(fewAfterEl.style.left),
+            y: parseFloat(fewAfterEl.style.top),
+          }
+        : null,
+      manyRows: document.querySelectorAll(
+        `.dir-group[data-path="${many}"] .file-row`,
+      ).length,
+      selected: window.foldgraph.state.selected,
+    };
+  }, { few: `${R}/Few`, many: MANY_PATH });
+  const reflowMoved =
+    reflow.fewBeforeTop != null &&
+    reflow.fewAfterTop != null &&
+    reflow.fewAfterTop - reflow.fewBeforeTop > 100;
+  const reflowMidway =
+    reflow.fewDuringTop != null &&
+    reflow.fewDuringTop > reflow.fewBeforeTop &&
+    reflow.fewDuringTop < reflow.fewAfterTop;
+  const edgeMidway =
+    Boolean(reflow.edgeDuring) &&
+    reflow.edgeDuring !== reflow.edgeBefore &&
+    reflow.edgeDuring !== reflow.edgeAfter;
+  const edgeAttached =
+    Boolean(reflow.endpoint && reflow.cardWorld) &&
+    Math.abs(reflow.endpoint.x - reflow.cardWorld.x) <= 0.5 &&
+    Math.abs(reflow.endpoint.y - (reflow.cardWorld.y + 14)) <= 0.5;
+  check(
+    `${prefix}: RKS-121 reflow animates pushed cards and their edges smoothly and keeps endpoints attached`,
+    reflow.selected === MANY_PATH &&
+      reflow.manyRows > 50 &&
+      reflow.calls.some((duration) => duration === 180) &&
+      (reflow.animationsDuring ?? []).some((duration) => duration === 180) &&
+      reflow.transformBefore === reflow.transformAfter &&
+      reflowMoved &&
+      reflowMidway &&
+      edgeMidway &&
+      edgeAttached,
+    {
+      ...reflow,
+      reflowMoved,
+      reflowMidway,
+      edgeMidway,
+      edgeAttached,
+    },
+  );
+  // Watcher patches and visibility filters rerender without snapping the
+  // reconciled card positions back to a fresh layout.
+  const watcherNoSnap = await reflowPage.evaluate(async ({ watch }) => {
+    const snapshot = () =>
+      Object.fromEntries(
+        [...document.querySelectorAll(".dir-group")].map((element) => [
+          element.dataset.path,
+          parseFloat(element.style.top),
+        ]),
+      );
+    const before = snapshot();
+    const rootPath = window.foldgraph.state.root.path;
+    window.__FAKE__.addNode({
+      id: watch,
+      parentId: rootPath,
+      name: "watch-121.txt",
+      path: watch,
+      kind: "file",
+      isSymlink: false,
+      isPackage: false,
+      isHidden: false,
+      hasChildren: null,
+      childCount: null,
+      size: 10,
+      modifiedAt: 1765000000,
+      error: null,
+    });
+    window.__emit("fs-changed", {
+      rootId: "root-1",
+      dir: rootPath,
+      removed: false,
+    });
+    const start = performance.now();
+    await new Promise((resolve) => {
+      const timer = setInterval(() => {
+        if (
+          document.querySelector(`.file-row[data-path="${watch}"]`) ||
+          performance.now() - start > 4000
+        ) {
+          clearInterval(timer);
+          resolve();
+        }
+      }, 20);
+    });
+    return { before, after: snapshot() };
+  }, { watch: `${R}/watch-121.txt` });
+  const watcherNoSnapOk =
+    Object.keys(watcherNoSnap.before).length > 0 &&
+    Object.keys(watcherNoSnap.before).every(
+      (path) =>
+        Object.prototype.hasOwnProperty.call(watcherNoSnap.after, path) &&
+        Math.abs(watcherNoSnap.after[path] - watcherNoSnap.before[path]) <= 0.5,
+    );
+  check(
+    `${prefix}: RKS-121 watcher patches do not snap reconciled cards back`,
+    watcherNoSnapOk,
+    watcherNoSnap,
+  );
+
+  const filterNoSnap = await reflowPage.evaluate(async () => {
+    const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    const snapshot = () =>
+      Object.fromEntries(
+        [...document.querySelectorAll(".dir-group")].map((element) => [
+          element.dataset.path,
+          parseFloat(element.style.top),
+        ]),
+      );
+    const before = snapshot();
+    window.__emit("menu-action", { id: "view.showFiles" });
+    await sleep(220);
+    const filtered = snapshot();
+    window.__emit("menu-action", { id: "view.showFiles" });
+    await sleep(220);
+    const restored = snapshot();
+    return {
+      before,
+      filtered,
+      restored,
+      showFiles: window.foldgraph.state.filters.showFiles,
+    };
+  });
+  const filterNoSnapOk =
+    filterNoSnap.showFiles === true &&
+    Object.keys(filterNoSnap.before).every(
+      (path) =>
+        Object.prototype.hasOwnProperty.call(filterNoSnap.filtered, path) &&
+        Object.prototype.hasOwnProperty.call(filterNoSnap.restored, path) &&
+        Math.abs(filterNoSnap.filtered[path] - filterNoSnap.before[path]) <= 0.5 &&
+        Math.abs(filterNoSnap.restored[path] - filterNoSnap.before[path]) <= 0.5,
+    );
+  check(
+    `${prefix}: RKS-121 filter updates do not snap reconciled cards back`,
+    filterNoSnapOk,
+    filterNoSnap,
+  );
+  await reflowPage.close();
+
+  // RKS-121: reduced motion and Animations off apply the overflow pan and
+  // layout instantly, with no WAAPI calls, no intermediate frames, and no fit.
+  const motionPage = await openFixturePage();
+  async function armOverflowUnfold(page) {
+    return page.evaluate(async (work) => {
+      const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+      let card = document.querySelector(`.dir-group[data-path="${work}"]`);
+      if (!card) {
+        document
+          .querySelector(`.file-row[data-path="${work}"] .file-row__chevron`)
+          ?.click();
+        await sleep(440);
+        card = document.querySelector(`.dir-group[data-path="${work}"]`);
+      }
+      if (card && !card.classList.contains("is-folded")) {
+        card.querySelector(".dir-group__fold")?.click();
+        await sleep(440);
+        card = document.querySelector(`.dir-group[data-path="${work}"]`);
+      }
+      const viewport = document.getElementById("viewport");
+      const rect = viewport.getBoundingClientRect();
+      const cardRect = card.getBoundingClientRect();
+      const dx = rect.right - 100 - cardRect.left;
+      const dy = rect.bottom - 70 - cardRect.top;
+      viewport.dispatchEvent(
+        new WheelEvent("wheel", {
+          deltaX: -dx,
+          deltaY: -dy,
+          bubbles: true,
+          cancelable: true,
+        }),
+      );
+      await sleep(50);
+      return {
+        folded: card.classList.contains("is-folded"),
+        viewport: {
+          left: rect.left,
+          top: rect.top,
+          right: rect.right,
+          bottom: rect.bottom,
+        },
       };
-      record.timer = setInterval(() => {
+    }, WORK_PATH);
+  }
+  async function unfoldOverflowAction(page, action = "none") {
+    return page.evaluate(async ({ work, action }) => {
+      const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+      const world = document.querySelector(".world");
+      const view = window.foldgraph.graph;
+      let fitCalls = 0;
+      const originalFit = view.fit;
+      view.fit = function (...args) {
+        fitCalls += 1;
+        return originalFit.apply(this, args);
+      };
+      const calls = [];
+      const originalAnimate = Element.prototype.animate;
+      Element.prototype.animate = function (...args) {
+        calls.push(Number(args[1]?.duration) || 0);
+        return originalAnimate.apply(this, args);
+      };
+      const samples = [];
+      let last = world.style.transform;
+      const start = performance.now();
+      const timer = setInterval(() => {
         const value = world.style.transform;
-        if (value !== record.last) {
-          record.samples.push({ t: performance.now(), value });
-          record.last = value;
+        if (value !== last) {
+          samples.push({ t: performance.now() - start, value });
+          last = value;
         }
       }, 10);
-      window.__RKS75_GESTURE__ = record;
-      return { before: record.before, point: record.point };
-    }, WORK_PATH);
+      const before = world.style.transform;
+      document
+        .querySelector(`.dir-group[data-path="${work}"] .dir-group__fold`)
+        ?.click();
+      const atClick = world.style.transform;
+      let atAction = null;
+      if (action !== "none") {
+        await new Promise((resolve) =>
+          requestAnimationFrame(() => requestAnimationFrame(resolve)),
+        );
+        if (action === "fit") {
+          view.fit();
+        } else if (action === "zoom") {
+          view.zoomBy(1.1);
+        } else if (action === "wheel") {
+          document.getElementById("viewport").dispatchEvent(
+            new WheelEvent("wheel", {
+              deltaX: 37,
+              deltaY: 29,
+              bubbles: true,
+              cancelable: true,
+            }),
+          );
+        }
+        atAction = world.style.transform;
+      }
+      await sleep(460);
+      clearInterval(timer);
+      Element.prototype.animate = originalAnimate;
+      view.fit = originalFit;
+      const card = document.querySelector(`.dir-group[data-path="${work}"]`);
+      const cardRect = card?.getBoundingClientRect();
+      const viewport = document.getElementById("viewport").getBoundingClientRect();
+      return {
+        before,
+        atClick,
+        atAction,
+        final: world.style.transform,
+        fitCalls,
+        calls,
+        samples,
+        unfolded: card?.classList.contains("is-folded") === false,
+        card: cardRect
+          ? { left: cardRect.left, top: cardRect.top, right: cardRect.right, bottom: cardRect.bottom }
+          : null,
+        viewport: { left: viewport.left, top: viewport.top, right: viewport.right, bottom: viewport.bottom },
+        selected: window.foldgraph.state.selected,
+      };
+    }, { work: WORK_PATH, action });
+  }
+
+  await motionPage.emulateMedia({ reducedMotion: "reduce" });
+  await armOverflowUnfold(motionPage);
+  const reducedUnfold = await unfoldOverflowAction(motionPage, "none");
+  await motionPage.emulateMedia({ reducedMotion: "no-preference" });
+  const reducedInside =
+    reducedUnfold.card && reducedUnfold.viewport
+      ? reducedUnfold.card.left >= reducedUnfold.viewport.left + 8 - 0.5 &&
+        reducedUnfold.card.top >= reducedUnfold.viewport.top + 8 - 0.5 &&
+        reducedUnfold.card.right <= reducedUnfold.viewport.right - 8 + 0.5 &&
+        reducedUnfold.card.bottom <= reducedUnfold.viewport.bottom - 8 + 0.5
+      : false;
+  check(
+    `${prefix}: RKS-121 reduced motion applies the overflow pan and layout instantly`,
+    reducedUnfold.unfolded &&
+      reducedUnfold.atClick !== reducedUnfold.before &&
+      reducedUnfold.atClick === reducedUnfold.final &&
+      reducedUnfold.calls.length === 0 &&
+      reducedUnfold.samples.every((sample) => sample.value === reducedUnfold.atClick) &&
+      reducedUnfold.fitCalls === 0 &&
+      reducedInside,
+    { ...reducedUnfold, reducedInside },
+  );
+
+  await motionPage.evaluate(() => {
+    document.documentElement.dataset.animations = "off";
+  });
+  await armOverflowUnfold(motionPage);
+  const motionOffUnfold = await unfoldOverflowAction(motionPage, "none");
+  await motionPage.evaluate(() => {
+    document.documentElement.dataset.animations = "on";
+  });
+  const motionOffInside =
+    motionOffUnfold.card && motionOffUnfold.viewport
+      ? motionOffUnfold.card.left >= motionOffUnfold.viewport.left + 8 - 0.5 &&
+        motionOffUnfold.card.top >= motionOffUnfold.viewport.top + 8 - 0.5 &&
+        motionOffUnfold.card.right <= motionOffUnfold.viewport.right - 8 + 0.5 &&
+        motionOffUnfold.card.bottom <= motionOffUnfold.viewport.bottom - 8 + 0.5
+      : false;
+  check(
+    `${prefix}: RKS-121 Animations off applies the overflow pan and layout instantly`,
+    motionOffUnfold.unfolded &&
+      motionOffUnfold.atClick !== motionOffUnfold.before &&
+      motionOffUnfold.atClick === motionOffUnfold.final &&
+      motionOffUnfold.calls.length === 0 &&
+      motionOffUnfold.samples.every(
+        (sample) => sample.value === motionOffUnfold.atClick,
+      ) &&
+      motionOffUnfold.fitCalls === 0 &&
+      motionOffInside,
+    { ...motionOffUnfold, motionOffInside },
+  );
+
+  // Any new gesture wins: Fit, zoom, or wheel during the overflow pan cancels
+  // the camera tween cleanly and leaves the transform where the new gesture put it.
+  for (const action of ["fit", "zoom", "wheel"]) {
+    await motionPage.evaluate(() => {
+      window.foldgraph.graph.fit();
+    });
+    await motionPage.waitForTimeout(220);
+    await armOverflowUnfold(motionPage);
+    const interrupted = await unfoldOverflowAction(motionPage, action);
+    check(
+      `${prefix}: RKS-121 ${action} cancels an in-flight overflow camera pan cleanly`,
+      interrupted.unfolded &&
+        Boolean(interrupted.atAction) &&
+        interrupted.atAction !== interrupted.before &&
+        interrupted.atAction === interrupted.final,
+      {
+        action,
+        before: interrupted.before,
+        atAction: interrupted.atAction,
+        final: interrupted.final,
+        samples: interrupted.samples.length,
+      },
+    );
+  }
+  await motionPage.close();
+
+  // RKS-75 + RKS-121: every collapse gesture keeps the same selection remap,
+  // anchors the right card, and never moves the camera.
+  const gesturePage = await openFixturePage();
+
+  async function recordCollapseGesture(label, anchorCard, perform) {
+    await prepareDeepChain(gesturePage);
+    const pre = await gesturePage.evaluate(
+      async ({ work, anchorName }) => {
+        const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+        const world = document.querySelector(".world");
+        const rootPath = window.foldgraph.state.root?.path;
+        const anchorPath = anchorName === "card" ? work : rootPath;
+        const rectOf = () =>
+          document
+            .querySelector(`.dir-group[data-path="${anchorPath}"]`)
+            ?.getBoundingClientRect();
+        const start = rectOf();
+        const record = {
+          before: world.style.transform,
+          anchorPoint: start
+            ? { x: start.left + start.width / 2, y: start.top + 14 }
+            : null,
+          samples: [],
+          last: world.style.transform,
+          timer: 0,
+        };
+        record.timer = setInterval(() => {
+          const value = world.style.transform;
+          if (value !== record.last) {
+            record.samples.push({ t: performance.now(), value });
+            record.last = value;
+          }
+        }, 10);
+        window.__RKS121_GESTURE__ = record;
+        await sleep(0);
+        return {
+          before: record.before,
+          anchorPoint: record.anchorPoint,
+        };
+      },
+      { work: WORK_PATH, anchorName: anchorCard },
+    );
 
     await perform();
     await gesturePage.waitForTimeout(650);
     const post = await gesturePage.evaluate(
-      ({ work, root, target }) => {
-        const record = window.__RKS75_GESTURE__;
+      ({ work, target, anchorName }) => {
+        const record = window.__RKS121_GESTURE__;
         clearInterval(record.timer);
-        const rootRect = document
-          .querySelector(`.dir-group[data-path="${root}"]`)
+        const rootPath = window.foldgraph.state.root?.path;
+        const anchorPath = anchorName === "card" ? work : rootPath;
+        const anchor = document
+          .querySelector(`.dir-group[data-path="${anchorPath}"]`)
           ?.getBoundingClientRect();
         const primary = document.querySelector(
           ".file-row.is-primary, .dir-group.is-primary",
@@ -3573,55 +4284,56 @@ async function runPass(deviceScaleFactor) {
         return {
           final: document.querySelector(".world").style.transform,
           samples: record.samples.length,
-          duration:
-            record.samples.length > 1
-              ? record.samples.at(-1).t - record.samples[0].t
-              : 0,
           selected: window.foldgraph.state.selected,
           selection: [...window.foldgraph.state.selection],
           inspector:
             document.querySelector(".inspector__name")?.textContent ?? null,
           primary: primary?.dataset.path ?? null,
-          point: record.point,
-          rootHeader: rootRect
-            ? { x: rootRect.left + rootRect.width / 2, y: rootRect.top + 14 }
+          anchorPoint: anchor
+            ? { x: anchor.left + anchor.width / 2, y: anchor.top + 14 }
             : null,
+          workCard: document.querySelector(`.dir-group[data-path="${work}"]`)
+            ?.classList.contains("is-folded") === true
+            ? "folded"
+            : Boolean(document.querySelector(`.dir-group[data-path="${work}"]`))
+              ? "open"
+              : "gone",
           targetRow: Boolean(
             document.querySelector(`.file-row[data-path="${target}"]`),
           ),
         };
       },
-      { work: WORK_PATH, root: R, target: DEEP_TARGET },
+      { work: WORK_PATH, target: DEEP_TARGET, anchorName: anchorCard },
     );
-    const anchored =
-      post.point && post.rootHeader
-        ? Math.abs(post.point.x - post.rootHeader.x) <= 1.5 &&
-          Math.abs(post.point.y - post.rootHeader.y) <= 1.5
+    const anchorStayed =
+      pre.anchorPoint && post.anchorPoint
+        ? Math.abs(pre.anchorPoint.x - post.anchorPoint.x) <= 1.5 &&
+          Math.abs(pre.anchorPoint.y - post.anchorPoint.y) <= 1.5
         : false;
+    const expectedWorkState = anchorCard === "card" ? "folded" : "gone";
     check(
-      `${prefix}: RKS-75 ${label} collapse selects Work, lands on the parent, and tweens once`,
+      `${prefix}: RKS-121 ${label} collapse keeps selection remap, anchors its card, and leaves the camera still`,
       post.selected === WORK_PATH &&
         post.selection.length === 1 &&
         post.selection[0] === WORK_PATH &&
         post.inspector === "Work" &&
         post.primary === WORK_PATH &&
         post.targetRow === false &&
-        post.final !== pre.before &&
-        post.samples > 5 &&
-        post.duration >= 250 &&
-        post.duration <= 350 &&
-        anchored,
-      post,
+        post.workCard === expectedWorkState &&
+        post.final === pre.before &&
+        post.samples === 0 &&
+        anchorStayed,
+      { ...post, before: pre.before, anchorStayed },
     );
   }
 
-  await recordCollapseGesture("row-click", async () => {
+  await recordCollapseGesture("row-click", "parent", async () => {
     await gesturePage.evaluate((path) => {
       document.querySelector(`.file-row[data-path="${path}"]`)?.click();
     }, WORK_PATH);
   });
 
-  await recordCollapseGesture("fold-button", async () => {
+  await recordCollapseGesture("fold-button", "card", async () => {
     await gesturePage.evaluate((path) => {
       document
         .querySelector(`.dir-group[data-path="${path}"] .dir-group__fold`)
@@ -3629,12 +4341,12 @@ async function runPass(deviceScaleFactor) {
     }, WORK_PATH);
   });
 
-  await recordCollapseGesture("Left", async () => {
+  await recordCollapseGesture("Left", "parent", async () => {
     await gesturePage.locator(`.file-row[data-path="${WORK_PATH}"]`).focus();
     await gesturePage.keyboard.press("ArrowLeft");
   });
 
-  await recordCollapseGesture("Backspace", async () => {
+  await recordCollapseGesture("Backspace", "parent", async () => {
     await gesturePage.locator(`.file-row[data-path="${WORK_PATH}"]`).focus();
     await gesturePage.keyboard.press("Backspace");
   });

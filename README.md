@@ -653,27 +653,40 @@ Create a fixture with a 54-item folder whose child folder sorts **after** the fi
    `settingsVersion: 1` and `showFiles: true`. Turn Show files off and relaunch: files stay hidden
    (the migration never runs twice), and turning it back on persists the same way.
 
-### Collapse focus and camera motion QA (RKS-75)
+### Collapse focus, visual stability, and minimal-pan QA (RKS-121; collapse semantics from RKS-75)
 
-Create a fixture with `Work/Deep/Level2/target.txt`, a sibling folder or two, and enough rows that
-the root card starts with a five-row preview.
+Create a fixture with `Work/Deep/Level2/target.txt`, a sibling folder or two, and enough rows or
+folders near the viewport edges that unfolding a card can extend past the right/bottom edge.
 
 1. Expand `Work`, then `Deep`, then `Level2`, and select `target.txt`. Collapse `Work` with its
-   chevron: the selection and inspector become `Work`, the root card slides to where the `Work`
-   card was over ~300 ms, and no Fit/refit runs (the view never jumps to a corner). `Work` stays
-   under the pointer.
+   chevron: the selection and inspector become `Work`, the primary ring stays on the rendered
+   `Work` row, the root card and the clicked row keep their screen positions, the world transform
+   does not change, and no Fit/refit runs.
 2. Repeat with a single click on the open `Work` row, the `Minimize` button on the `Work` card,
-   `Left`, and `Backspace`: each gesture produces exactly one camera move and the same result.
-   With a descendant selected, the primary ring moves to `Work` and never to an unrendered node.
-3. Re-expand `Work` while its row is visible: the card returns with no camera change. Expand a
-   sibling: only the affected cards reflow over ~180 ms and the camera transform is unchanged.
+   `Left`, and `Backspace`: each gesture remaps selection to `Work` exactly as before; a row
+   collapse anchors the parent card and drops the child card, while folding the group card anchors
+   that card's own header. The camera transform stays unchanged and no card jumps.
+3. Re-expand `Work` while its row is visible: the card returns in place with no camera change.
+   Expand a sibling: only the affected cards reflow over ~180 ms with their edges/dots staying
+   attached, and the camera transform is unchanged. Selecting a row or disclosing preview rows
+   never moves the hovered/selected row or its card out from under the pointer while it fits.
 4. Cmd/Ctrl-click an outside row while a deep row is selected, then collapse the folder on the
    path: the deep selection becomes the collapsed folder, the outside row stays selected (and
-   primary if it was), and the inspector follows the primary.
-5. Turn macOS Reduce Motion on (or Animations off in Settings) and repeat steps 1 and 3: the
-   camera applies the final position instantly with no intermediate fit, and no card reflow plays.
-6. Collapse the root group: it stays exactly where it is (there is no parent to move to). Pan and
-   zoom during a collapse tween, then press Fit: the new gesture cancels the tween cleanly.
+   primary if it was), and the inspector follows the primary; the camera still does not move.
+5. Fold a card, then pan so that unfolding it would extend past the right/bottom viewport edge
+   (8 px margin). Unfold: the viewport pans only by the missing delta over one eased 250–350 ms
+   tween, the card ends fully inside the viewport, and no recentre or Fit runs. Sibling/descendant
+   cards stay put unless the growth forces them down, and any forced reflow animates smoothly.
+6. Pan, zoom/wheel, or press Fit while that overflow tween is running: the new gesture cancels
+   the tween cleanly and its transform wins.
+7. Turn macOS Reduce Motion on (or Animations off in Settings) and repeat steps 1, 3, and 5: the
+   final camera position and reconciled layout apply instantly, with no `animate()` calls and no
+   intermediate fit or jump. Search reveal still centres its match over ~350 ms.
+8. Fold the root group: its own card stays exactly where it is and the camera transform is
+   unchanged. Fold/unfold a branch taller or wider than the viewport: the leading edge is aligned
+   without recentring or oscillating. Toggle filters or let a watcher patch refresh: cards keep
+   their reconciled positions instead of snapping back. Open a different root: the reconciled
+   layout resets for the fresh graph.
 
 ### Packaged-app QA (T9)
 
@@ -760,12 +773,15 @@ The RKS-64 checks cover selection-only disclosure (an open child keeps its ancho
 longer pins its parent open), a heavy folder's warning and **Load all** with no listing before the
 click and no re-listing afterwards, and the persisted settings upgrade.
 
-The RKS-75 checks cover collapse focus: selection and inspector move from a deep descendant to the
-collapsed folder, the parent card lands on the closed card's old screen position, the camera tween
-runs 250–350 ms once (and not at all for a visible expand), Fit is never called, every collapse
-gesture (chevron, row click, fold button, Left, Backspace) matches, outside selections survive,
-reduced motion or the animations setting applies the final camera position instantly, a Fit during
-the tween cancels it cleanly, and folding the root stays on its own card.
+The RKS-75 and RKS-121 checks cover collapse semantics and visual stability: selection and
+inspector move from a deep descendant to the collapsed folder, outside selections survive, and
+every collapse gesture (chevron/row click, fold button, Left, Backspace) matches while the anchored
+card and camera stay still. Fully visible expand/unfold/select/collapse leaves cards, clicked rows,
+and the world transform unchanged with no Fit call; forced card reflow animates pushed cards and
+their edge paths/dots smoothly; overflow unfolds pan only by the missing 8 px-margin delta with one
+250–350 ms eased tween and end fully inside; pan/zoom/Fit during that tween cancels it cleanly;
+reduced motion or Animations off applies the final pan and layout instantly with no `animate()`
+calls; and folding the root keeps its own card and camera still.
 
 ## Security baseline
 

@@ -153,6 +153,7 @@ function createGraph() {
       } else {
         finishCollapse(path, () => store.toggleFolded(path), {
           animate: true,
+          anchorPath: path,
         });
       }
       // The toggle rebuilt the tree, so the fold button is detached and focus
@@ -274,7 +275,7 @@ function renderStructure(options = {}) {
   const matches = searchSet();
   const primary = state.selected;
   const tree = store.buildTree();
-  graph.render(tree, {
+  const rendered = graph.render(tree, {
     selection: state.selection,
     primary,
     selectedAncestors: primary
@@ -285,7 +286,32 @@ function renderStructure(options = {}) {
     query: state.search,
     currentMatch: store.currentSearchMatch()?.path ?? null,
     animate: options.animate === true,
+    anchorPath: options.anchorPath ?? null,
   });
+  const revealTargets = [];
+  const seenReveal = new Set();
+  const addReveal = (target) => {
+    if (!target) return;
+    const descriptor =
+      typeof target === "string" ? { path: target, preferGroup: false } : target;
+    if (!descriptor.path) return;
+    const key = `${descriptor.path}\u0000${descriptor.preferGroup === true ? 1 : 0}`;
+    if (seenReveal.has(key)) return;
+    seenReveal.add(key);
+    revealTargets.push(descriptor);
+  };
+  for (const target of options.revealPaths ?? []) addReveal(target);
+  if (options.revealNewGroups) {
+    for (const path of rendered?.addedGroupPaths ?? []) {
+      addReveal({ path, preferGroup: true });
+    }
+  }
+  if (revealTargets.length > 0) {
+    graph.revealPathsMinimally(revealTargets, {
+      animate: options.animate !== false,
+      duration: STRUCTURE_CAMERA_DURATION,
+    });
+  }
   if (options.fit) {
     const focusDepth = settingNumber(
       state.settings.focusDepth,
@@ -743,7 +769,9 @@ function collapseTreeItem() {
   if (item.kind === "group") {
     if (item.path === state.root?.path) return;
     if (item.expanded) {
-      finishCollapse(item.path, () => store.toggleFolded(item.path));
+      finishCollapse(item.path, () => store.toggleFolded(item.path), {
+        anchorPath: item.path,
+      });
       graph?.focusItem(item.path, { moveCamera: false });
       return;
     }
@@ -853,17 +881,38 @@ function renderSelection() {
 }
 
 /**
+ * The card that owns a row: its parent group's card. Root paths and explicit
+ * `card: true` callers refer to the group card itself.
+ * @param {string | null} path
+ * @param {{ card?: boolean }} [options]
+ */
+function ownerCardOf(path, { card = false } = {}) {
+  if (!path) return null;
+  if (card) return path;
+  if (!state.root || path === state.root.path) return path;
+  return store.parentOf(path) ?? path;
+}
+
+/**
  * Apply a selection mutation, then rebuild only when the set of cards that must
  * show every child row changed; otherwise repaint selection in place. This is
  * what expands a card on select and restores its 5-row preview when selection
  * leaves, keeping the cheap selection path for ordinary moves.
  * @param {() => void} mutate
+ * @param {{ anchorPath?: string | null, revealPaths?: any[] }} [options]
  */
-function applySelectionChange(mutate) {
+function applySelectionChange(mutate, options = {}) {
   const before = store.previewSignature();
+  const anchorPath = options.anchorPath ?? ownerCardOf(state.selected);
   mutate();
   if (store.previewSignature() === before) renderSelection();
-  else renderStructure({ animate: true });
+  else {
+    renderStructure({
+      animate: true,
+      anchorPath,
+      revealPaths: options.revealPaths ?? [],
+    });
+  }
 }
 
 /** Clear the whole multi-selection. */
@@ -889,6 +938,10 @@ function handleRowSelect(path, event = {}, { header = false } = {}) {
 
   const plain =
     !event.shiftKey && !event.metaKey && !event.ctrlKey && !event.altKey;
+  const anchorPath = header ? path : ownerCardOf(path);
+  const revealTarget = header
+    ? { path, preferGroup: true }
+    : { path, preferGroup: false };
 
   const before = store.previewSignature();
   if (event.shiftKey) {
@@ -922,8 +975,13 @@ function handleRowSelect(path, event = {}, { header = false } = {}) {
     return;
   }
 
-  if (ownersChanged) renderStructure({ animate: true });
-  else renderSelection();
+  if (ownersChanged) {
+    renderStructure({
+      animate: true,
+      anchorPath,
+      revealPaths: [revealTarget],
+    });
+  } else renderSelection();
   if (state.selected) loadDetails(state.selected);
 }
 
@@ -1624,6 +1682,7 @@ async function activateRoot(root) {
   drag?.cancel();
   ui.hideContextMenu();
   graph?.setPlanHighlight(null);
+  if (!previous || previous.rootId !== root.rootId) graph?.clear();
   state.view = "graph";
   ui.setView("graph");
   renderStructure();
@@ -1754,16 +1813,23 @@ function selectPath(path, options = {}) {
   const node = store.nodeFor(path);
   if (!node) return;
 
+  const anchorPath = ownerCardOf(path);
   const before = store.previewSignature();
   const unfolded = store.revealMatches([node]);
   store.selectOnly(path);
   const ownersChanged = store.previewSignature() !== before;
-  if (unfolded || ownersChanged) {
-    renderStructure({ animate: ownersChanged });
+  const structureChanged = unfolded || ownersChanged;
+  if (structureChanged) {
+    renderStructure({
+      animate: true,
+      anchorPath,
+      revealPaths: [{ path, preferGroup: false }],
+      revealNewGroups: true,
+    });
   } else {
     renderSelection();
   }
-  if (options.focus) graph?.focusItem(path);
+  if (options.focus) graph?.focusItem(path, { moveCamera: !structureChanged });
   if (options.announce) ui.announceSelection(node);
   loadDetails(path);
 }
@@ -1789,64 +1855,53 @@ async function loadDetails(path) {
 }
 
 /**
- * Rebuild after a user-driven expansion and keep the new card on screen only
- * when it landed outside the viewport. A visible row must not move the camera.
+ * Rebuild after a user-driven expansion. The owning card is anchored where it
+ * is; the newly opened card and any newly revealed child cards are brought
+ * inside the viewport only by the missing delta.
  * @param {string} path
- * @param {{ animate?: boolean }} [options]
+ * @param {{ animate?: boolean, anchorPath?: string | null }} [options]
  */
-function renderExpandedCard(path, { animate = true } = {}) {
-  renderStructure({ animate });
-  if (animate) {
-    graph?.ensurePathVisible(path, {
-      animate: true,
-      duration: STRUCTURE_CAMERA_DURATION,
-    });
-  }
+function renderExpandedCard(path, { animate = true, anchorPath = null } = {}) {
+  renderStructure({
+    animate,
+    anchorPath,
+    revealPaths: [{ path, preferGroup: true }],
+    revealNewGroups: true,
+  });
 }
 
 /**
- * Unfold a group card in place without recentring it: the card is already where
- * the user clicked, so only an off-screen card moves the camera.
+ * Unfold a group card in place: its own header stays anchored and newly
+ * uncovered descendant cards only pan the camera when they do not fit.
  * @param {string} path
  */
 function finishUnfold(path) {
   store.toggleFolded(path);
-  renderExpandedCard(path);
+  renderExpandedCard(path, { animate: true, anchorPath: path });
 }
 
 /**
- * Finish a user-driven collapse. The closed card's on-screen anchor is read
- * before the rebuild; any selection inside the subtree moves to the folder;
- * after the layout pass the parent card is placed where the folder used to be
- * (or centred when that point was off-screen). Fit is never involved, and with
- * motion off the final position is applied as-is.
+ * Finish a user-driven collapse. The anchored card stays at its current
+ * position (a row collapse anchors its parent card; folding a group anchors the
+ * group card itself), the closed child card simply drops out, and no camera
+ * move or Fit is involved. Any selection inside the subtree moves to the
+ * collapsed folder, outside selections stay put, and the inspector follows the
+ * primary.
  *
  * @param {string} path
  * @param {() => void} mutate state change that collapses `path`
- * @param {{ animate?: boolean }} [options]
+ * @param {{ animate?: boolean, anchorPath?: string | null }} [options]
  * @returns {boolean} whether the selection moved
  */
-function finishCollapse(path, mutate, { animate = true } = {}) {
-  const captured = animate ? graph?.viewportRectOf(path) ?? null : null;
+function finishCollapse(
+  path,
+  mutate,
+  { animate = true, anchorPath = path } = {},
+) {
   const primaryBefore = state.selected;
   const selectionMoved = store.remapSelectionAfterCollapse(path);
   mutate();
-  renderStructure({ animate });
-  if (animate) {
-    const anchor = store.parentOf(path) ?? path;
-    if (captured?.visible) {
-      graph?.anchorPath(
-        anchor,
-        { x: captured.anchorX, y: captured.anchorY },
-        { animate: true, duration: STRUCTURE_CAMERA_DURATION },
-      );
-    } else {
-      graph?.focusPath(anchor, {
-        animate: true,
-        duration: STRUCTURE_CAMERA_DURATION,
-      });
-    }
-  }
+  renderStructure({ animate, anchorPath });
   // remapSelectionAfterCollapse already reset the details when the primary
   // moved, so this request owns the newest details token.
   if (state.selected && state.selected !== primaryBefore) {
@@ -1857,8 +1912,9 @@ function finishCollapse(path, mutate, { animate = true } = {}) {
 
 /**
  * Expand or collapse one folder. User-driven calls animate the reflow and keep
- * the camera on the card; search reveals, spring-loads, and new-folder setup
- * pass `animate: false` and stay camera-still.
+ * the owning card anchored, revealing the changed card only when it overflows;
+ * search reveals, spring-loads, and new-folder setup pass `animate: false` and
+ * apply the final state without motion.
  * @param {string} path
  * @param {boolean} expanded
  * @param {{ animate?: boolean }} [options]
@@ -1866,10 +1922,14 @@ function finishCollapse(path, mutate, { animate = true } = {}) {
 async function toggleExpand(path, expanded, { animate = true } = {}) {
   const node = store.nodeFor(path);
   if (!node || !store.canExpand(node)) return;
+  const anchorPath = ownerCardOf(path);
 
   if (!expanded) {
     if (!store.isExpanded(path)) return;
-    finishCollapse(path, () => store.setExpanded(path, false), { animate });
+    finishCollapse(path, () => store.setExpanded(path, false), {
+      animate,
+      anchorPath,
+    });
     return;
   }
 
@@ -1877,7 +1937,7 @@ async function toggleExpand(path, expanded, { animate = true } = {}) {
   // A heavy folder never lists on select, expand, spring-load, or focus: it
   // paints its warning and waits for the explicit Load all (RKS-64).
   if (store.isHeavyGuarded(path)) {
-    renderExpandedCard(path, { animate });
+    renderExpandedCard(path, { animate, anchorPath });
     return;
   }
   const recordLoadedDepth = () => {
@@ -1886,17 +1946,17 @@ async function toggleExpand(path, expanded, { animate = true } = {}) {
   };
   if (state.listings.get(path)?.loaded) {
     recordLoadedDepth();
-    renderExpandedCard(path, { animate });
+    renderExpandedCard(path, { animate, anchorPath });
     return;
   }
 
   store.setLoading(path, true);
   state.status = "Scanning…";
-  renderExpandedCard(path, { animate });
+  renderExpandedCard(path, { animate, anchorPath });
   await loadListing(path);
   recordLoadedDepth();
   state.status = state.banner ? "Folder unavailable" : "Ready";
-  renderExpandedCard(path, { animate });
+  renderExpandedCard(path, { animate, anchorPath });
 }
 
 /**
