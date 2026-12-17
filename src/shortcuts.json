@@ -1,0 +1,388 @@
+{
+  "version": 1,
+  "sheetGroups": ["Navigation", "Selection", "Edit", "Search", "View"],
+  "actions": [
+    {
+      "id": "file.open",
+      "label": "Open…",
+      "paletteLabel": "Open folder…",
+      "accelerator": "CmdOrCtrl+O",
+      "menu": true,
+      "palette": true,
+      "paletteOrder": 10,
+      "paletteTop": true,
+      "aliases": ["open folder", "open", "folder"],
+      "precondition": "none",
+      "sheetGroup": "Navigation"
+    },
+    {
+      "id": "file.reload",
+      "label": "Reload",
+      "paletteLabel": "Reload",
+      "accelerator": "CmdOrCtrl+R",
+      "menu": true,
+      "palette": true,
+      "paletteOrder": 20,
+      "paletteTop": true,
+      "aliases": ["refresh", "rescan", "reload folder"],
+      "precondition": "hasRoot",
+      "sheetGroup": "Navigation"
+    },
+    {
+      "id": "file.newFolder",
+      "label": "New Folder",
+      "paletteLabel": "New folder…",
+      "accelerator": "CmdOrCtrl+Shift+N",
+      "menu": true,
+      "palette": true,
+      "paletteOrder": 80,
+      "paletteTop": true,
+      "aliases": ["create folder", "mkdir", "add folder"],
+      "precondition": "hasRoot",
+      "sheetGroup": "Edit"
+    },
+    {
+      "id": "file.close",
+      "label": "Close Folder",
+      "paletteLabel": "Close folder",
+      "accelerator": "CmdOrCtrl+W",
+      "menu": true,
+      "palette": false,
+      "aliases": ["close", "welcome"],
+      "precondition": "hasRoot",
+      "sheetGroup": "Navigation"
+    },
+    {
+      "id": "app.settings",
+      "label": "Settings…",
+      "paletteLabel": "Open Settings…",
+      "accelerator": "CmdOrCtrl+,",
+      "menu": true,
+      "palette": true,
+      "paletteOrder": 160,
+      "aliases": ["preferences", "open settings", "plan", "plan/settings", "open plan/settings"],
+      "precondition": "none",
+      "sheetGroup": "View"
+    },
+    {
+      "id": "app.toggleTheme",
+      "label": "Toggle theme",
+      "paletteLabel": "Toggle theme",
+      "accelerator": null,
+      "menu": false,
+      "palette": true,
+      "paletteOrder": 170,
+      "aliases": ["appearance", "dark mode", "light mode", "system theme"],
+      "precondition": "none",
+      "sheetGroup": null
+    },
+    {
+      "id": "edit.undo",
+      "label": "Undo",
+      "paletteLabel": "Undo",
+      "accelerator": "CmdOrCtrl+Z",
+      "menu": true,
+      "palette": true,
+      "paletteOrder": 130,
+      "aliases": ["revert", "undo last"],
+      "precondition": "undo",
+      "sheetGroup": "Edit"
+    },
+    {
+      "id": "edit.redo",
+      "label": "Redo",
+      "paletteLabel": "Redo",
+      "accelerator": "CmdOrCtrl+Shift+Z",
+      "alternates": ["Ctrl+Y"],
+      "menu": true,
+      "palette": true,
+      "paletteOrder": 140,
+      "aliases": ["reapply", "redo last"],
+      "precondition": "redo",
+      "sheetGroup": "Edit"
+    },
+    {
+      "id": "edit.rename",
+      "label": "Rename",
+      "paletteLabel": "Rename",
+      "accelerator": "F2",
+      "menu": true,
+      "palette": true,
+      "paletteOrder": 90,
+      "aliases": ["rename item", "rename file", "rename folder"],
+      "precondition": "rename",
+      "sheetGroup": "Edit"
+    },
+    {
+      "id": "edit.trash",
+      "label": "Move to Trash",
+      "paletteLabel": "Move to Trash",
+      "accelerator": { "macos": "CmdOrCtrl+Backspace", "default": "CmdOrCtrl+Delete" },
+      "alternates": ["CmdOrCtrl+Delete", "CmdOrCtrl+Backspace"],
+      "menu": true,
+      "palette": true,
+      "paletteOrder": 100,
+      "aliases": ["delete", "trash", "remove"],
+      "precondition": "trash",
+      "sheetGroup": "Edit"
+    },
+    {
+      "id": "edit.copyPath",
+      "label": "Copy Path",
+      "paletteLabel": "Copy path",
+      "accelerator": null,
+      "menu": false,
+      "palette": true,
+      "paletteOrder": 110,
+      "aliases": ["clipboard", "copy path"],
+      "precondition": "selection",
+      "sheetGroup": null
+    },
+    {
+      "id": "edit.reveal",
+      "label": "Reveal in Finder",
+      "paletteLabel": "Reveal in Finder",
+      "accelerator": null,
+      "menu": false,
+      "palette": true,
+      "paletteOrder": 120,
+      "aliases": ["show in finder", "finder", "reveal"],
+      "precondition": "selection",
+      "sheetGroup": null
+    },
+    {
+      "id": "journal.open",
+      "label": "Open Journal",
+      "paletteLabel": "Open Journal",
+      "accelerator": null,
+      "menu": false,
+      "palette": true,
+      "paletteOrder": 150,
+      "aliases": ["journal", "history", "log"],
+      "precondition": "none",
+      "sheetGroup": null
+    },
+    {
+      "id": "view.zoomIn",
+      "label": "Zoom In",
+      "paletteLabel": "Zoom In",
+      "accelerator": "CmdOrCtrl+=",
+      "alternates": ["CmdOrCtrl+Shift+="],
+      "menu": true,
+      "palette": true,
+      "paletteOrder": 190,
+      "aliases": ["bigger", "magnify"],
+      "precondition": "hasRoot",
+      "sheetGroup": "View"
+    },
+    {
+      "id": "view.zoomOut",
+      "label": "Zoom Out",
+      "paletteLabel": "Zoom Out",
+      "accelerator": "CmdOrCtrl+-",
+      "menu": true,
+      "palette": true,
+      "paletteOrder": 195,
+      "aliases": ["smaller", "shrink"],
+      "precondition": "hasRoot",
+      "sheetGroup": "View"
+    },
+    {
+      "id": "view.fit",
+      "label": "Fit to View",
+      "paletteLabel": "Fit",
+      "accelerator": "CmdOrCtrl+0",
+      "menu": true,
+      "palette": true,
+      "paletteOrder": 30,
+      "paletteTop": true,
+      "aliases": ["fit view", "zoom to fit", "fit to view", "center"],
+      "precondition": "hasRoot",
+      "sheetGroup": "View"
+    },
+    {
+      "id": "view.fitSelection",
+      "label": "Fit to Selection",
+      "paletteLabel": "Fit to selection",
+      "accelerator": "CmdOrCtrl+Shift+0",
+      "menu": true,
+      "palette": true,
+      "paletteOrder": 40,
+      "paletteTop": true,
+      "aliases": ["fit selection", "frame selection", "zoom to selection"],
+      "precondition": "selection",
+      "sheetGroup": "View"
+    },
+    {
+      "id": "view.showFiles",
+      "label": "Show Files",
+      "paletteLabel": "Toggle files",
+      "accelerator": null,
+      "menu": true,
+      "palette": true,
+      "paletteOrder": 50,
+      "paletteTop": true,
+      "aliases": ["show files", "hide files", "files"],
+      "precondition": "hasRoot",
+      "sheetGroup": null
+    },
+    {
+      "id": "view.showHidden",
+      "label": "Show Hidden Items",
+      "paletteLabel": "Toggle hidden",
+      "accelerator": null,
+      "menu": true,
+      "palette": true,
+      "paletteOrder": 60,
+      "paletteTop": true,
+      "aliases": ["show hidden", "hidden", "dotfiles"],
+      "precondition": "hasRoot",
+      "sheetGroup": null
+    },
+    {
+      "id": "view.inspector",
+      "label": "Inspector",
+      "paletteLabel": "Toggle inspector",
+      "accelerator": "CmdOrCtrl+I",
+      "menu": true,
+      "palette": true,
+      "paletteOrder": 180,
+      "aliases": ["inspector", "preview", "details"],
+      "precondition": "hasRoot",
+      "sheetGroup": "View"
+    },
+    {
+      "id": "view.toggleMinimap",
+      "label": "Toggle Minimap",
+      "paletteLabel": "Toggle minimap",
+      "accelerator": "CmdOrCtrl+Shift+M",
+      "menu": true,
+      "palette": true,
+      "paletteOrder": 70,
+      "paletteTop": true,
+      "aliases": ["minimap", "overview map", "show minimap"],
+      "precondition": "hasRoot",
+      "sheetGroup": "View"
+    },
+    {
+      "id": "view.commandPalette",
+      "label": "Command Palette…",
+      "paletteLabel": "Command palette…",
+      "accelerator": "CmdOrCtrl+K",
+      "menu": true,
+      "palette": false,
+      "aliases": ["command palette", "commands", "palette"],
+      "precondition": "none",
+      "sheetGroup": "Navigation"
+    },
+    {
+      "id": "go.up",
+      "label": "Enclosing Folder",
+      "paletteLabel": "Enclosing folder",
+      "accelerator": "CmdOrCtrl+Up",
+      "menu": true,
+      "palette": false,
+      "aliases": ["go up", "parent folder"],
+      "precondition": "goUp",
+      "sheetGroup": "Navigation"
+    },
+    {
+      "id": "go.root",
+      "label": "Root Folder",
+      "paletteLabel": "Root folder",
+      "accelerator": "CmdOrCtrl+Shift+Up",
+      "menu": true,
+      "palette": false,
+      "aliases": ["go root", "top folder"],
+      "precondition": "goRoot",
+      "sheetGroup": "Navigation"
+    },
+    {
+      "id": "search.focus",
+      "label": "Search",
+      "paletteLabel": "Search",
+      "accelerator": "CmdOrCtrl+F",
+      "menu": false,
+      "palette": false,
+      "aliases": ["find", "search graph"],
+      "precondition": "none",
+      "sheetGroup": "Search"
+    },
+    {
+      "id": "help.shortcuts",
+      "label": "Keyboard Shortcuts…",
+      "paletteLabel": "Keyboard shortcuts",
+      "accelerator": "CmdOrCtrl+/",
+      "alternates": ["?"],
+      "sheetKeys": { "macos": "⌘/ · ?", "default": "Ctrl+/ · ?" },
+      "menu": true,
+      "palette": true,
+      "paletteOrder": 200,
+      "aliases": ["shortcuts", "keys", "help", "cheatsheet"],
+      "precondition": "none",
+      "sheetGroup": "Navigation"
+    }
+  ],
+  "gestures": [
+    {
+      "id": "gesture.treeMove",
+      "label": "Move through items",
+      "keys": { "macos": "↑ ↓", "default": "↑ ↓" },
+      "sheetGroup": "Selection"
+    },
+    {
+      "id": "gesture.treeExpand",
+      "label": "Expand or collapse a folder",
+      "keys": { "macos": "→ ←", "default": "→ ←" },
+      "sheetGroup": "Selection"
+    },
+    {
+      "id": "gesture.multiSelect",
+      "label": "Add to or remove from selection",
+      "keys": { "macos": "⌘-click", "default": "Ctrl-click" },
+      "sheetGroup": "Selection"
+    },
+    {
+      "id": "gesture.rangeSelect",
+      "label": "Select a range",
+      "keys": { "macos": "⇧-click", "default": "Shift-click" },
+      "sheetGroup": "Selection"
+    },
+    {
+      "id": "gesture.openItem",
+      "label": "Open selected item",
+      "keys": { "macos": "⌘↓", "default": "Ctrl+↓" },
+      "sheetGroup": "Selection"
+    },
+    {
+      "id": "gesture.renameEnter",
+      "label": "Rename selected item",
+      "keys": { "macos": "⏎", "default": "Enter" },
+      "sheetGroup": "Edit"
+    },
+    {
+      "id": "gesture.dragMove",
+      "label": "Move a row",
+      "keys": { "macos": "Drag", "default": "Drag" },
+      "sheetGroup": "Edit"
+    },
+    {
+      "id": "gesture.dragCopy",
+      "label": "Copy a row",
+      "keys": { "macos": "⌥-drag", "default": "Alt-drag" },
+      "sheetGroup": "Edit"
+    },
+    {
+      "id": "gesture.searchNext",
+      "label": "Next or previous match",
+      "keys": { "macos": "⏎ / ⇧⏎", "default": "Enter / Shift+Enter" },
+      "sheetGroup": "Search"
+    },
+    {
+      "id": "gesture.searchClear",
+      "label": "Clear search",
+      "keys": { "macos": "esc", "default": "Esc" },
+      "sheetGroup": "Search"
+    }
+  ]
+}

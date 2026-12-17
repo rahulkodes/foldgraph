@@ -64,7 +64,7 @@ export const state = {
   /**
    * Persisted app preferences. `app.js` loads these from Rust before the first
    * scan; the sheet writes them straight back through `update_settings`.
-   * @type {{ defaultDepth: number, focusDepth: number, loadBatchSize: number, showFiles: boolean, showHidden: boolean, confirmTrash: boolean, animations: boolean, firstRunComplete: boolean }}
+   * @type {{ defaultDepth: number, focusDepth: number, loadBatchSize: number, showFiles: boolean, showHidden: boolean, confirmTrash: boolean, animations: boolean, firstRunComplete: boolean, minimapVisible: boolean | null }}
    */
   settings: {
     defaultDepth: 10,
@@ -75,6 +75,7 @@ export const state = {
     confirmTrash: true,
     animations: true,
     firstRunComplete: false,
+    minimapVisible: null,
   },
   search: "",
   /** Authoritative backend matches, or the local fallback after a failure. @type {NodeDto[]} */

@@ -906,6 +906,8 @@ export function noteFor(group) {
  * @param {() => void} [options.onNewFolderCancel]
  * @param {(path: string, event: MouseEvent) => void} [options.onContextMenu]
  * @param {(percent: number) => void} [options.onZoomChange]
+ * @param {(camera: { pan: { x: number, y: number }, scale: number }) => void} [options.onCameraChange]
+ * @param {() => void} [options.onSceneChange]
  */
 export function createGraphView(options) {
   const {
@@ -928,6 +930,8 @@ export function createGraphView(options) {
     onNewFolderCancel,
     onContextMenu,
     onZoomChange,
+    onCameraChange,
+    onSceneChange,
   } = options;
 
   let layout = { width: 0, height: 0, groups: [], rows: [], edges: [] };
@@ -1098,6 +1102,7 @@ export function createGraphView(options) {
     world.style.transform = `translate(${pan.x}px, ${pan.y}px) scale(${scale})`;
     world.classList.toggle("is-overview", scale < OVERVIEW_ZOOM);
     onZoomChange?.(Math.round(scale * 100));
+    onCameraChange?.({ pan: { ...pan }, scale });
   }
 
   /**
@@ -1148,6 +1153,98 @@ export function createGraphView(options) {
     cancelCamera();
     const rect = viewport.getBoundingClientRect();
     zoomAt(rect.left + rect.width / 2, rect.top + rect.height / 2, factor);
+  }
+
+  /**
+   * Frame the union of the selected rows/cards with Fit padding (32 px) and
+   * the 0.5×–1.5× fit zoom range, animating there through the one camera path.
+   * @param {string[]} paths
+   * @param {{ animate?: boolean, duration?: number }} [options]
+   */
+  function fitSelection(
+    paths,
+    { animate = true, duration = STRUCTURE_CAMERA_DURATION } = {},
+  ) {
+    const list = Array.isArray(paths) ? paths : paths ? [paths] : [];
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    let found = 0;
+    for (const path of list) {
+      const item = layoutItem(path, { preferGroup: false });
+      if (!item) continue;
+      minX = Math.min(minX, item.x);
+      minY = Math.min(minY, item.y);
+      maxX = Math.max(maxX, item.x + item.width);
+      maxY = Math.max(maxY, item.y + item.height);
+      found += 1;
+    }
+    if (found === 0) return false;
+    const rect = viewport.getBoundingClientRect();
+    const plan = planFitCamera(
+      { x: minX, y: minY, width: maxX - minX, height: maxY - minY },
+      { width: rect.width, height: rect.height },
+    );
+    moveCameraTo(
+      { pan: plan.pan, scale: plan.scale },
+      { animate, duration },
+    );
+    return true;
+  }
+
+  /**
+   * Centre the camera on a world-space point (used by minimap clicks and
+   * drags). The pan is clamped so the graph can never be lost off-screen;
+   * click jumps animate 200 ms, drags pass `animate: false`.
+   * @param {{ x: number, y: number }} point
+   * @param {{ animate?: boolean, duration?: number }} [options]
+   */
+  function centerOnWorldPoint(
+    point,
+    { animate = true, duration = 200 } = {},
+  ) {
+    if (!point) return false;
+    const rect = viewport.getBoundingClientRect();
+    const size = { width: rect.width, height: rect.height };
+    const rawPan = {
+      x: size.width / 2 - point.x * scale,
+      y: size.height / 2 - point.y * scale,
+    };
+    const targetPan = clampPan(
+      rawPan,
+      scale,
+      { x: 0, y: 0, width: layout.width, height: layout.height },
+      size,
+    );
+    moveCameraTo(
+      { pan: targetPan, scale },
+      { animate, duration },
+    );
+    return true;
+  }
+
+  /**
+   * Whether any part of a path's card/row currently intersects the viewport.
+   * Used for the "Recentre on root" HUD control and navigation checks.
+   * @param {string} path
+   * @param {{ preferGroup?: boolean }} [options]
+   */
+  function isPathInViewport(path, { preferGroup = false } = {}) {
+    const item = layoutItem(path, { preferGroup });
+    if (!item) return false;
+    const rect = viewport.getBoundingClientRect();
+    const box = worldBoxToViewport(
+      { x: item.x, y: item.y, width: item.width, height: item.height },
+      pan,
+      scale,
+    );
+    return (
+      box.x < rect.width &&
+      box.x + box.width > 0 &&
+      box.y < rect.height &&
+      box.y + box.height > 0
+    );
   }
 
   /**
@@ -1512,6 +1609,7 @@ export function createGraphView(options) {
       animateGroups(previousLayout);
       animateEdges(previousLayout);
     }
+    onSceneChange?.();
     return { addedGroupPaths };
   }
 
@@ -2110,6 +2208,7 @@ export function createGraphView(options) {
       edge.path.classList.toggle("is-active", active);
       edge.dot.classList.toggle("is-active", active);
     }
+    onSceneChange?.();
   }
 
   function applySearch(query, matches = new Set(), current = currentMatchPath) {
@@ -2124,6 +2223,7 @@ export function createGraphView(options) {
       );
       element.classList.toggle("is-dimmed", Boolean(searchQuery) && !matchPaths.has(path));
     }
+    onSceneChange?.();
   }
 
   /**
@@ -2163,6 +2263,7 @@ export function createGraphView(options) {
     planDestinations = new Set();
     groupsLayer.replaceChildren();
     edgeLayer.replaceChildren();
+    onSceneChange?.();
   }
 
   viewport.addEventListener("pointerdown", onPointerDown);
@@ -2180,6 +2281,10 @@ export function createGraphView(options) {
     focusItem,
     revealBox,
     revealPathsMinimally,
+    fitSelection,
+    centerOnWorldPoint,
+    isPathInViewport,
+    getLayout: () => layout,
     viewportRectOf,
     setTabStop,
     getTabStop: () => tabStop,

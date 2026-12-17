@@ -4,6 +4,7 @@
   "type": "module",
   "description": "See a folder as an interactive directory graph.",
   "scripts": {
-    "test:layout": "node --test scripts/layout-test.mjs"
+    "test:layout": "node --test scripts/layout-test.mjs",
+    "test:navigation": "node --test scripts/navigation-test.mjs"
   }
 }

@@ -3,11 +3,14 @@
 //! Tauri's menu API builds the real platform menu bar. Every app item carries a
 //! stable id, and `main.rs` forwards a single `menu-action` event to the
 //! renderer so the DOM keyboard shortcuts and native accelerators share one
-//! dispatcher. Check items and enabled state are updated by `set_menu_state`;
-//! the Go → Recents items are rebuilt whenever the recents list changes.
+//! dispatcher. Labels and accelerators come from `src/shortcuts.json` — the
+//! same registry the renderer uses for the command palette and shortcut sheet —
+//! so they cannot drift. Check items and enabled state are updated by
+//! `set_menu_state`; the Go → Recents items are rebuilt whenever the recents
+//! list changes.
 
 use std::collections::HashMap;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use foldgraph::core::roots::RootInfo;
 use serde::{Deserialize, Serialize};
@@ -17,6 +20,7 @@ use tauri::menu::{
 use tauri::{AppHandle, Manager, Wry};
 
 pub const FILE_OPEN: &str = "file.open";
+pub const FILE_RELOAD: &str = "file.reload";
 pub const FILE_NEW_FOLDER: &str = "file.newFolder";
 pub const FILE_CLOSE: &str = "file.close";
 pub const APP_SETTINGS: &str = "app.settings";
@@ -27,12 +31,16 @@ pub const EDIT_TRASH: &str = "edit.trash";
 pub const VIEW_ZOOM_IN: &str = "view.zoomIn";
 pub const VIEW_ZOOM_OUT: &str = "view.zoomOut";
 pub const VIEW_FIT: &str = "view.fit";
+pub const VIEW_FIT_SELECTION: &str = "view.fitSelection";
 pub const VIEW_SHOW_FILES: &str = "view.showFiles";
 pub const VIEW_SHOW_HIDDEN: &str = "view.showHidden";
+pub const VIEW_TOGGLE_MINIMAP: &str = "view.toggleMinimap";
 pub const VIEW_INSPECTOR: &str = "view.inspector";
+pub const VIEW_COMMAND_PALETTE: &str = "view.commandPalette";
 pub const GO_UP: &str = "go.up";
 pub const GO_ROOT: &str = "go.root";
 pub const GO_RECENTS: &str = "go.recents";
+pub const HELP_SHORTCUTS: &str = "help.shortcuts";
 
 const RECENT_PREFIX: &str = "go.recent.";
 const NO_RECENTS_ID: &str = "go.recent.none";
@@ -41,6 +49,7 @@ const NO_RECENTS_ID: &str = "go.recent.none";
 #[cfg(test)]
 pub const MENU_IDS: &[&str] = &[
     FILE_OPEN,
+    FILE_RELOAD,
     FILE_NEW_FOLDER,
     FILE_CLOSE,
     APP_SETTINGS,
@@ -51,13 +60,87 @@ pub const MENU_IDS: &[&str] = &[
     VIEW_ZOOM_IN,
     VIEW_ZOOM_OUT,
     VIEW_FIT,
+    VIEW_FIT_SELECTION,
     VIEW_SHOW_FILES,
     VIEW_SHOW_HIDDEN,
+    VIEW_TOGGLE_MINIMAP,
     VIEW_INSPECTOR,
+    VIEW_COMMAND_PALETTE,
     GO_UP,
     GO_ROOT,
     GO_RECENTS,
+    HELP_SHORTCUTS,
 ];
+
+#[derive(Debug, Deserialize)]
+struct ShortcutRegistry {
+    actions: Vec<ShortcutAction>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ShortcutAction {
+    id: String,
+    label: String,
+    #[serde(default)]
+    accelerator: Option<AcceleratorSpec>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum AcceleratorSpec {
+    One(String),
+    PerPlatform {
+        macos: Option<String>,
+        #[serde(rename = "default")]
+        fallback: Option<String>,
+    },
+}
+
+impl ShortcutAction {
+    fn accelerator(&self) -> Option<&str> {
+        match self.accelerator.as_ref()? {
+            AcceleratorSpec::One(value) => {
+                if value.is_empty() {
+                    None
+                } else {
+                    Some(value.as_str())
+                }
+            }
+            AcceleratorSpec::PerPlatform { macos, fallback } => {
+                let chosen = if cfg!(target_os = "macos") {
+                    macos.as_deref().or(fallback.as_deref())
+                } else {
+                    fallback.as_deref().or(macos.as_deref())
+                };
+                chosen.filter(|value| !value.is_empty())
+            }
+        }
+    }
+}
+
+fn shortcut_registry() -> &'static ShortcutRegistry {
+    static REGISTRY: OnceLock<ShortcutRegistry> = OnceLock::new();
+    REGISTRY.get_or_init(|| {
+        serde_json::from_str(include_str!("../../src/shortcuts.json"))
+            .expect("src/shortcuts.json must be valid JSON")
+    })
+}
+
+fn shortcut_action(id: &str) -> &'static ShortcutAction {
+    shortcut_registry()
+        .actions
+        .iter()
+        .find(|action| action.id == id)
+        .unwrap_or_else(|| panic!("action id {id} is missing from src/shortcuts.json"))
+}
+
+fn action_label(id: &str) -> &'static str {
+    &shortcut_action(id).label
+}
+
+fn action_accel(id: &str) -> Option<&'static str> {
+    shortcut_action(id).accelerator()
+}
 
 /// Enabled and checked state pushed by the renderer after every selection,
 /// history, filter, inspector, or root change.
@@ -69,8 +152,10 @@ pub struct MenuState {
     pub can_trash: bool,
     pub can_undo: bool,
     pub can_redo: bool,
+    pub can_fit_selection: bool,
     pub show_files: bool,
     pub show_hidden: bool,
+    pub minimap_visible: bool,
     pub inspector_open: bool,
     pub can_go_up: bool,
     pub can_go_root: bool,
@@ -91,8 +176,13 @@ impl MenuHandles {
     pub fn build(app: &AppHandle, recents: &[RootInfo]) -> tauri::Result<Self> {
         let menu = Menu::new(app)?;
 
-        let settings =
-            MenuItem::with_id(app, APP_SETTINGS, "Settings…", true, Some("CmdOrCtrl+,"))?;
+        let settings = MenuItem::with_id(
+            app,
+            APP_SETTINGS,
+            action_label(APP_SETTINGS),
+            true,
+            action_accel(APP_SETTINGS),
+        )?;
         let quit = PredefinedMenuItem::quit(app, Some("Quit FoldGraph"))?;
 
         #[cfg(target_os = "macos")]
@@ -137,39 +227,76 @@ impl MenuHandles {
             Submenu::with_items(app, "FoldGraph", true, &[&settings, &separator, &quit])?
         };
 
-        let file_open = MenuItem::with_id(app, FILE_OPEN, "Open…", true, Some("CmdOrCtrl+O"))?;
+        let file_open = MenuItem::with_id(
+            app,
+            FILE_OPEN,
+            action_label(FILE_OPEN),
+            true,
+            action_accel(FILE_OPEN),
+        )?;
+        let file_reload = MenuItem::with_id(
+            app,
+            FILE_RELOAD,
+            action_label(FILE_RELOAD),
+            false,
+            action_accel(FILE_RELOAD),
+        )?;
         let file_new_folder = MenuItem::with_id(
             app,
             FILE_NEW_FOLDER,
-            "New Folder",
+            action_label(FILE_NEW_FOLDER),
             false,
-            Some("CmdOrCtrl+Shift+N"),
+            action_accel(FILE_NEW_FOLDER),
         )?;
-        let file_close =
-            MenuItem::with_id(app, FILE_CLOSE, "Close Folder", false, Some("CmdOrCtrl+W"))?;
+        let file_close = MenuItem::with_id(
+            app,
+            FILE_CLOSE,
+            action_label(FILE_CLOSE),
+            false,
+            action_accel(FILE_CLOSE),
+        )?;
+        let file_separator = PredefinedMenuItem::separator(app)?;
         let file_menu = Submenu::with_items(
             app,
             "File",
             true,
-            &[&file_open, &file_new_folder, &file_close],
+            &[
+                &file_open,
+                &file_reload,
+                &file_separator,
+                &file_new_folder,
+                &file_close,
+            ],
         )?;
 
-        let edit_undo = MenuItem::with_id(app, EDIT_UNDO, "Undo", false, Some("CmdOrCtrl+Z"))?;
-        let edit_redo =
-            MenuItem::with_id(app, EDIT_REDO, "Redo", false, Some("CmdOrCtrl+Shift+Z"))?;
+        let edit_undo = MenuItem::with_id(
+            app,
+            EDIT_UNDO,
+            action_label(EDIT_UNDO),
+            false,
+            action_accel(EDIT_UNDO),
+        )?;
+        let edit_redo = MenuItem::with_id(
+            app,
+            EDIT_REDO,
+            action_label(EDIT_REDO),
+            false,
+            action_accel(EDIT_REDO),
+        )?;
         let edit_separator = PredefinedMenuItem::separator(app)?;
-        let edit_rename = MenuItem::with_id(app, EDIT_RENAME, "Rename", false, Some("F2"))?;
-        let trash_accelerator = if cfg!(target_os = "macos") {
-            "CmdOrCtrl+Backspace"
-        } else {
-            "CmdOrCtrl+Delete"
-        };
+        let edit_rename = MenuItem::with_id(
+            app,
+            EDIT_RENAME,
+            action_label(EDIT_RENAME),
+            false,
+            action_accel(EDIT_RENAME),
+        )?;
         let edit_trash = MenuItem::with_id(
             app,
             EDIT_TRASH,
-            "Move to Trash",
+            action_label(EDIT_TRASH),
             false,
-            Some(trash_accelerator),
+            action_accel(EDIT_TRASH),
         )?;
         let edit_menu = Submenu::with_items(
             app,
@@ -184,36 +311,74 @@ impl MenuHandles {
             ],
         )?;
 
-        let view_zoom_in =
-            MenuItem::with_id(app, VIEW_ZOOM_IN, "Zoom In", false, Some("CmdOrCtrl+="))?;
-        let view_zoom_out =
-            MenuItem::with_id(app, VIEW_ZOOM_OUT, "Zoom Out", false, Some("CmdOrCtrl+-"))?;
-        let view_fit = MenuItem::with_id(app, VIEW_FIT, "Fit to View", false, Some("CmdOrCtrl+0"))?;
+        let view_zoom_in = MenuItem::with_id(
+            app,
+            VIEW_ZOOM_IN,
+            action_label(VIEW_ZOOM_IN),
+            false,
+            action_accel(VIEW_ZOOM_IN),
+        )?;
+        let view_zoom_out = MenuItem::with_id(
+            app,
+            VIEW_ZOOM_OUT,
+            action_label(VIEW_ZOOM_OUT),
+            false,
+            action_accel(VIEW_ZOOM_OUT),
+        )?;
+        let view_fit = MenuItem::with_id(
+            app,
+            VIEW_FIT,
+            action_label(VIEW_FIT),
+            false,
+            action_accel(VIEW_FIT),
+        )?;
+        let view_fit_selection = MenuItem::with_id(
+            app,
+            VIEW_FIT_SELECTION,
+            action_label(VIEW_FIT_SELECTION),
+            false,
+            action_accel(VIEW_FIT_SELECTION),
+        )?;
         let view_separator = PredefinedMenuItem::separator(app)?;
         let view_show_files = CheckMenuItem::with_id(
             app,
             VIEW_SHOW_FILES,
-            "Show Files",
+            action_label(VIEW_SHOW_FILES),
             false,
             false,
-            None::<&str>,
+            action_accel(VIEW_SHOW_FILES),
         )?;
         let view_show_hidden = CheckMenuItem::with_id(
             app,
             VIEW_SHOW_HIDDEN,
-            "Show Hidden Items",
+            action_label(VIEW_SHOW_HIDDEN),
             false,
             false,
-            None::<&str>,
+            action_accel(VIEW_SHOW_HIDDEN),
+        )?;
+        let view_toggle_minimap = CheckMenuItem::with_id(
+            app,
+            VIEW_TOGGLE_MINIMAP,
+            action_label(VIEW_TOGGLE_MINIMAP),
+            false,
+            false,
+            action_accel(VIEW_TOGGLE_MINIMAP),
         )?;
         let view_separator_two = PredefinedMenuItem::separator(app)?;
         let view_inspector = CheckMenuItem::with_id(
             app,
             VIEW_INSPECTOR,
-            "Inspector",
+            action_label(VIEW_INSPECTOR),
             false,
             false,
-            Some("CmdOrCtrl+I"),
+            action_accel(VIEW_INSPECTOR),
+        )?;
+        let view_command_palette = MenuItem::with_id(
+            app,
+            VIEW_COMMAND_PALETTE,
+            action_label(VIEW_COMMAND_PALETTE),
+            true,
+            action_accel(VIEW_COMMAND_PALETTE),
         )?;
         let view_menu = Submenu::with_items(
             app,
@@ -223,21 +388,24 @@ impl MenuHandles {
                 &view_zoom_in,
                 &view_zoom_out,
                 &view_fit,
+                &view_fit_selection,
                 &view_separator,
                 &view_show_files,
                 &view_show_hidden,
+                &view_toggle_minimap,
                 &view_separator_two,
                 &view_inspector,
+                &view_command_palette,
             ],
         )?;
 
-        let go_up = MenuItem::with_id(app, GO_UP, "Enclosing Folder", false, Some("CmdOrCtrl+Up"))?;
+        let go_up = MenuItem::with_id(app, GO_UP, action_label(GO_UP), false, action_accel(GO_UP))?;
         let go_root = MenuItem::with_id(
             app,
             GO_ROOT,
-            "Root Folder",
+            action_label(GO_ROOT),
             false,
-            Some("CmdOrCtrl+Shift+Up"),
+            action_accel(GO_ROOT),
         )?;
         let go_separator = PredefinedMenuItem::separator(app)?;
         let recents_menu = Submenu::with_id(app, GO_RECENTS, "Recents", false)?;
@@ -248,7 +416,18 @@ impl MenuHandles {
             &[&go_up, &go_root, &go_separator, &recents_menu],
         )?;
 
-        menu.append_items(&[&app_menu, &file_menu, &edit_menu, &view_menu, &go_menu])?;
+        let help_shortcuts = MenuItem::with_id(
+            app,
+            HELP_SHORTCUTS,
+            action_label(HELP_SHORTCUTS),
+            true,
+            action_accel(HELP_SHORTCUTS),
+        )?;
+        let help_menu = Submenu::with_items(app, "Help", true, &[&help_shortcuts])?;
+
+        menu.append_items(&[
+            &app_menu, &file_menu, &edit_menu, &view_menu, &go_menu, &help_menu,
+        ])?;
 
         let items = index_items(&menu)?;
         let handles = Self {
@@ -269,6 +448,7 @@ impl MenuHandles {
 
     /// Apply the renderer's enabled/checked snapshot.
     pub fn set_state(&self, state: &MenuState) -> tauri::Result<()> {
+        self.set_enabled(FILE_RELOAD, state.has_root)?;
         self.set_enabled(FILE_CLOSE, state.has_root)?;
         self.set_enabled(FILE_NEW_FOLDER, state.has_root)?;
         self.set_enabled(EDIT_UNDO, state.can_undo)?;
@@ -278,13 +458,16 @@ impl MenuHandles {
         self.set_enabled(VIEW_ZOOM_IN, state.has_root)?;
         self.set_enabled(VIEW_ZOOM_OUT, state.has_root)?;
         self.set_enabled(VIEW_FIT, state.has_root)?;
+        self.set_enabled(VIEW_FIT_SELECTION, state.can_fit_selection)?;
         self.set_enabled(VIEW_SHOW_FILES, state.has_root)?;
         self.set_enabled(VIEW_SHOW_HIDDEN, state.has_root)?;
+        self.set_enabled(VIEW_TOGGLE_MINIMAP, state.has_root)?;
         self.set_enabled(VIEW_INSPECTOR, state.has_root)?;
         self.set_enabled(GO_UP, state.can_go_up)?;
         self.set_enabled(GO_ROOT, state.can_go_root)?;
         self.set_checked(VIEW_SHOW_FILES, state.show_files)?;
         self.set_checked(VIEW_SHOW_HIDDEN, state.show_hidden)?;
+        self.set_checked(VIEW_TOGGLE_MINIMAP, state.minimap_visible)?;
         self.set_checked(VIEW_INSPECTOR, state.inspector_open)?;
         Ok(())
     }
@@ -422,5 +605,55 @@ mod tests {
         assert_eq!(recent_index("go.recent.9"), Some(9));
         assert_eq!(recent_index("go.recent.none"), None);
         assert_eq!(recent_index("go.up"), None);
+    }
+
+    #[test]
+    fn every_menu_action_exists_in_the_shortcut_registry() {
+        let ids: HashSet<&str> = shortcut_registry()
+            .actions
+            .iter()
+            .map(|action| action.id.as_str())
+            .collect();
+        for id in MENU_IDS {
+            if *id == GO_RECENTS || *id == NO_RECENTS_ID {
+                // Submenu headings are structural, not actions.
+                continue;
+            }
+            assert!(
+                ids.contains(*id),
+                "menu action {id} is missing from src/shortcuts.json"
+            );
+            assert!(
+                !shortcut_action(id).label.is_empty(),
+                "menu action {id} has an empty label"
+            );
+        }
+    }
+
+    #[test]
+    fn shortcut_registry_ids_are_unique() {
+        let mut seen = HashSet::new();
+        for action in &shortcut_registry().actions {
+            assert!(seen.insert(action.id.as_str()), "duplicate {}", action.id);
+        }
+    }
+
+    #[test]
+    fn existing_menu_labels_are_preserved() {
+        assert_eq!(action_label(FILE_OPEN), "Open…");
+        assert_eq!(action_label(APP_SETTINGS), "Settings…");
+        assert_eq!(action_label(VIEW_FIT), "Fit to View");
+        assert_eq!(action_label(VIEW_FIT_SELECTION), "Fit to Selection");
+        assert_eq!(action_label(VIEW_TOGGLE_MINIMAP), "Toggle Minimap");
+        assert_eq!(action_label(VIEW_COMMAND_PALETTE), "Command Palette…");
+        assert_eq!(action_label(HELP_SHORTCUTS), "Keyboard Shortcuts…");
+    }
+
+    #[test]
+    fn menu_state_defaults_are_backward_compatible() {
+        let parsed: MenuState = serde_json::from_str(r#"{"hasRoot":true}"#).expect("old payload");
+        assert!(parsed.has_root);
+        assert!(!parsed.can_fit_selection);
+        assert!(!parsed.minimap_visible);
     }
 }
