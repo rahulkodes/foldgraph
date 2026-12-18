@@ -657,7 +657,6 @@ html[data-platform="macos"] .toolbar {
   padding: var(--space-2xs) var(--space-2);
   color: var(--on-surface-variant);
   font-size: var(--text-11);
-  opacity: 0.85;
 }
 
 .sidebar-item {
@@ -777,7 +776,6 @@ html[data-platform="macos"] .toolbar {
 
 .sidebar-footer__version {
   font-size: var(--text-11);
-  opacity: 0.8;
 }
 
 /* Viewport */
@@ -1162,6 +1160,33 @@ html[data-platform="macos"] .toolbar {
   font-size: var(--text-11);
 }
 
+/* Unloaded ("Not loaded" + Retry) note: icon + copy on line one, action on line two. */
+.group-note--empty.group-note--retry {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  align-content: center;
+  column-gap: var(--space-1-5);
+  row-gap: var(--space-2xs);
+  height: calc(var(--card-row-height) * 2);
+}
+
+.group-note--empty.group-note--retry .group-note__icon {
+  grid-column: 1;
+  grid-row: 1;
+}
+
+.group-note--empty.group-note--retry .group-note__text {
+  grid-column: 2;
+  grid-row: 1;
+}
+
+.group-note--empty.group-note--retry .group-note__action {
+  grid-column: 1 / -1;
+  grid-row: 2;
+  justify-self: end;
+}
+
 /* Heavy folder warning: two rows — the note and its Load all action (RKS-64). */
 
 .group-note--heavy {
@@ -1316,7 +1341,6 @@ html[data-platform="macos"] .toolbar {
   font-size: var(--text-11);
   line-height: 1.5;
   text-align: center;
-  opacity: 0.8;
 }
 
 .welcome__bullets {
@@ -1928,7 +1952,6 @@ html[data-animations="off"] .coach-tips {
   margin: var(--space-2xs) 0 0;
   color: var(--on-surface-variant);
   font-size: var(--text-11);
-  opacity: 0.85;
 }
 
 .inspector__error {
@@ -2083,7 +2106,6 @@ html[data-animations="off"] .coach-tips {
   box-shadow: var(--shadow-popover);
   color: var(--on-surface);
   font-size: var(--text-12);
-  opacity: 0.8;
   pointer-events: none;
 }
 
@@ -2102,7 +2124,7 @@ html[data-animations="off"] .coach-tips {
 
 .drag-ghost__mode {
   flex-shrink: 0;
-  color: var(--macos-blue);
+  color: var(--primary);
   font-size: var(--text-11);
   font-weight: 600;
   letter-spacing: 0.04em;
@@ -2186,7 +2208,6 @@ html[data-animations="off"] .coach-tips {
 
 .context-menu__item:hover:not(:disabled) .context-menu__shortcut {
   color: var(--on-primary);
-  opacity: 0.75;
 }
 
 .context-menu__separator {
@@ -2422,7 +2443,6 @@ html[data-animations="off"] .coach-tips {
 .plan-row__meta {
   color: var(--on-surface-variant);
   font-size: var(--text-11);
-  opacity: 0.85;
 }
 
 .plan-row__warning {
@@ -3072,7 +3092,6 @@ html[data-animations="off"] .palette {
   border-radius: 50%;
   background: var(--surface-container);
   font-size: var(--text-11);
-  opacity: 0.8;
 }
 
 .world.is-overview .dir-group__size,

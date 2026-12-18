@@ -1044,7 +1044,10 @@ function demoteCurrentToast() {
   const stack = document.getElementById("toast-stack");
   if (!stack) return;
   const entry = buildOlderToast(record, remaining);
-  stack.insertBefore(entry.element, stack.firstChild);
+  // Older notices stack above the newest `#toast` in chronological order
+  // (oldest on top, current at the bottom).
+  const current = document.getElementById("toast");
+  stack.insertBefore(entry.element, current?.parentElement === stack ? current : null);
   olderToasts.push(entry);
   trimExtraToasts();
 }

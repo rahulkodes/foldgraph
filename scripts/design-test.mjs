@@ -155,6 +155,11 @@ test("compact folded cards and notes use the 24 px header/row token", () => {
   tree.children = [];
   const warned = computeLayout(tree, null, { viewport, density: "compact" });
   assert.equal(warned.groups[0].height, 24 + 8 * 2 + 2 * 24);
+
+  const unloaded = group("/root", 0, []);
+  unloaded.listing = { loaded: false, error: null };
+  const retried = computeLayout(unloaded, null, { viewport, density: "compact" });
+  assert.equal(retried.groups[0].height, 24 + 8 * 2 + 2 * 24);
 });
 
 test("reconcileLayout keeps compact row and edge geometry", () => {

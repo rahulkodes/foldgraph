@@ -1008,9 +1008,11 @@ function cardHeight(group, editing, metrics = COMFORTABLE_METRICS) {
   const note = noteFor(group);
   const editorSlot = editing?.kind === "new" && editing.dir === group.path;
   const summarySlot = showsMore(group) ? 1 : 0;
-  // The heavy warning and the empty-folder note are two lines: the copy and
-  // its action. Other notes stay one line.
-  const noteSlots = note ? (note.kind === "heavy" || note.newFolder ? 2 : 1) : 0;
+  // The heavy warning, the empty-folder note and the unloaded retry note are
+  // two lines: the copy and its action. Other notes stay one line.
+  const noteTwoLines =
+    note && (note.kind === "heavy" || note.newFolder || (note.kind === "empty" && note.retry));
+  const noteSlots = note ? (noteTwoLines ? 2 : 1) : 0;
   const slots = rows + summarySlot + noteSlots + (editorSlot ? 1 : 0);
   return metrics.headerHeight + GROUP_PADDING * 2 + slots * metrics.rowHeight;
 }
@@ -2695,6 +2697,7 @@ export function createGraphView(options) {
     }
 
     if (note.retry) {
+      element.classList.add("group-note--retry");
       const retry = document.createElement("button");
       retry.type = "button";
       retry.className = "group-note__action group-note__retry";

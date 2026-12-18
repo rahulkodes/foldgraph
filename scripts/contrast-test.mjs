@@ -46,6 +46,33 @@ function parseBlock(css, selectorRegex) {
   return tokens;
 }
 
+/**
+ * Collect `opacity` declarations per selector so the audit can account for
+ * translucent labels (element opacity multiplies the effective foreground).
+ */
+function parseOpacityRules(css) {
+  const opacities = new Map();
+  const ruleRegex = /([^{}]+)\{([^{}]*)\}/g;
+  let match;
+  while ((match = ruleRegex.exec(css))) {
+    const selectorText = match[1].trim();
+    if (!selectorText || selectorText.startsWith("@")) continue;
+    let opacity = null;
+    for (const statement of match[2].split(";")) {
+      const colon = statement.indexOf(":");
+      if (colon < 0) continue;
+      if (statement.slice(0, colon).trim() !== "opacity") continue;
+      const value = parseFloat(statement.slice(colon + 1).trim());
+      if (Number.isFinite(value)) opacity = value;
+    }
+    if (opacity == null) continue;
+    for (const selector of selectorText.split(",")) {
+      opacities.set(selector.trim(), opacity);
+    }
+  }
+  return opacities;
+}
+
 function splitTopLevel(value, delimiter = ",") {
   const parts = [];
   let depth = 0;
@@ -211,6 +238,18 @@ const TOKEN_PAIRS = [
   { name: "inverse-on-surface on inverse-surface", fg: "var(--inverse-on-surface)", bg: "var(--inverse-surface)", min: TEXT },
   { name: "inverse-primary on inverse-surface", fg: "var(--inverse-primary)", bg: "var(--inverse-surface)", min: TEXT },
 
+  // Rendered secondary labels: effective pair including any CSS opacity on the
+  // element (multiplied from opacitySelectors below) so opacity can't hide a
+  // contrast miss from this audit.
+  { name: "welcome note on surface", fg: "var(--on-surface-variant)", bg: "var(--surface)", min: TEXT, opacitySelectors: [".welcome__note"] },
+  { name: "sidebar empty note on surface-container-low", fg: "var(--on-surface-variant)", bg: "var(--surface-container-low)", min: TEXT, opacitySelectors: [".sidebar__empty"] },
+  { name: "sidebar footer version on surface-container-low", fg: "var(--on-surface-variant)", bg: "var(--surface-container-low)", min: TEXT, opacitySelectors: [".sidebar-footer__version"] },
+  { name: "inspector note on surface-container-low", fg: "var(--on-surface-variant)", bg: "var(--surface-container-low)", min: TEXT, opacitySelectors: [".inspector__note"] },
+  { name: "plan row meta on surface-container-lowest", fg: "var(--on-surface-variant)", bg: "var(--surface-container-lowest)", min: TEXT, opacitySelectors: [".plan-row__meta"] },
+  { name: "unknown-size mark on surface-container", fg: "var(--on-surface-variant)", bg: "var(--surface-container)", min: TEXT, opacitySelectors: [".dir-group__size-unknown"] },
+  { name: "context-menu shortcut hover on primary", fg: "var(--on-primary)", bg: "var(--primary)", min: TEXT, opacitySelectors: [".context-menu__item:hover:not(:disabled) .context-menu__shortcut"] },
+  { name: "drag-ghost Copy label on ghost surface", fg: "var(--primary)", bg: "color-mix(in srgb, var(--surface-container-lowest) 88%, transparent)", over: "var(--surface)", min: TEXT, opacitySelectors: [".drag-ghost", ".drag-ghost__mode"] },
+
   // UI boundaries, focus ring and active edges (non-text, 3:1).
   { name: "macos-blue focus ring on card", fg: "var(--macos-blue)", bg: "var(--surface-container-lowest)", min: UI },
   { name: "macos-blue focus ring on surface", fg: "var(--macos-blue)", bg: "var(--surface)", min: UI },
@@ -221,6 +260,7 @@ const TOKEN_PAIRS = [
 const css = fs.readFileSync(STYLE_PATH, "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
 const lightTokens = parseBlock(css, /:root\s*\{/);
 const darkOverrides = parseBlock(css, /html\[data-theme="dark"\]\s*\{/);
+const opacityRules = parseOpacityRules(css);
 const themes = {
   light: lightTokens,
   dark: { ...lightTokens, ...darkOverrides },
@@ -236,12 +276,21 @@ for (const [themeName, tokens] of Object.entries(themes)) {
         : { r: 255, g: 255, b: 255, a: 1 };
       const rawBackground = resolveColor(pair.bg, tokens);
       const background = composite(rawBackground, backdrop);
-      const foreground = composite(resolveColor(pair.fg, tokens), background);
+      const opacity = (pair.opacitySelectors ?? []).reduce(
+        (product, selector) => product * (opacityRules.get(selector) ?? 1),
+        1,
+      );
+      const foregroundColor = resolveColor(pair.fg, tokens);
+      const foreground = composite(
+        { ...foregroundColor, a: foregroundColor.a * opacity },
+        background,
+      );
       const ratio = contrastRatio(foreground, background);
       const ok = ratio + 1e-6 >= pair.min;
       if (!ok) failures += 1;
+      const opacityNote = opacity < 1 ? ` [opacity ${opacity}]` : "";
       console.log(
-        `${ok ? "PASS" : "FAIL"} ${pair.name}: ${ratio.toFixed(2)}:1 (min ${pair.min}:1)`,
+        `${ok ? "PASS" : "FAIL"} ${pair.name}: ${ratio.toFixed(2)}:1 (min ${pair.min}:1)${opacityNote}`,
       );
     } catch (error) {
       failures += 1;
