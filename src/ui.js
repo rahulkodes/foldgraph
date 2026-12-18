@@ -2514,3 +2514,49 @@ export function setDocumentTitle(name) {
 export function displayName(path) {
   return baseName(path);
 }
+
+/* ------------------------------------------------------------- perf HUD */
+
+let perfHudElement = null;
+
+/**
+ * Dev-only performance HUD (RKS-156). Created lazily only when enabled via
+ * `?perf=1` or `window.foldgraph.perf.toggle()`, so the release DOM never
+ * contains it while off. Shows the last render/layout/frame times and the
+ * instantiated card/row counts against their layout totals.
+ * @param {{
+ *   renderMs?: number,
+ *   layoutMs?: number,
+ *   frameMs?: number,
+ *   instantiatedCards?: number,
+ *   totalCards?: number,
+ *   instantiatedRows?: number,
+ *   totalRows?: number,
+ * }} stats
+ */
+export function renderPerfHud(stats) {
+  if (!document.body) return null;
+  if (!perfHudElement || !perfHudElement.isConnected) {
+    perfHudElement = document.createElement("div");
+    perfHudElement.id = "perf-hud";
+    perfHudElement.className = "perf-hud";
+    perfHudElement.setAttribute("aria-hidden", "true");
+    document.body.appendChild(perfHudElement);
+  }
+  const ms = (value) =>
+    `${(Number.isFinite(Number(value)) ? Number(value) : 0).toFixed(1)}ms`;
+  const cards = `${stats?.instantiatedCards ?? 0}/${stats?.totalCards ?? 0}`;
+  const rows = `${stats?.instantiatedRows ?? 0}/${stats?.totalRows ?? 0}`;
+  perfHudElement.textContent =
+    `render ${ms(stats?.renderMs)} · layout ${ms(stats?.layoutMs)} · ` +
+    `frame ${ms(stats?.frameMs)} · cards ${cards} · rows ${rows}`;
+  return perfHudElement;
+}
+
+export function removePerfHud() {
+  if (perfHudElement) {
+    perfHudElement.remove();
+    perfHudElement = null;
+  }
+  document.getElementById("perf-hud")?.remove();
+}

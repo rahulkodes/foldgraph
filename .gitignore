@@ -13,3 +13,6 @@ Thumbs.db
 # Local env
 .env
 .env.*
+
+# Generated benchmark output (RKS-156)
+perf-report.json

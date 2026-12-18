@@ -259,6 +259,81 @@ const NAV_FIXTURE = (() => {
 })();
 
 /**
+ * RKS-156 culling fixture: 60 two-file folders plus a 400-item `00-Big` folder
+ * so the renderer has many cards, one tall row-windowed card, and a unique
+ * deep search target after Load all.
+ */
+const CULL_ROOT = {
+  rootId: "root-cull",
+  path: "/Users/tester/cull",
+  name: "cull",
+  lastOpenedAt: 1765000000,
+};
+const CR = CULL_ROOT.path;
+const CULL_BIG = `${CR}/00-Big`;
+const CULL_FOLDER_60 = `${CR}/Folder-060`;
+const CULL_NEEDLE = `${CULL_FOLDER_60}/needle-file.txt`;
+const CULL_FIXTURE = (() => {
+  const fixture = {};
+  fixture[CR] = [
+    node({
+      parentId: CR,
+      name: "00-Big",
+      path: CULL_BIG,
+      kind: "folder",
+      hasChildren: true,
+      childCount: 400,
+      size: null,
+    }),
+  ];
+  fixture[CULL_BIG] = Array.from({ length: 400 }, (_, index) =>
+    node({
+      parentId: CULL_BIG,
+      name: `big-${String(index + 1).padStart(3, "0")}.txt`,
+      path: `${CULL_BIG}/big-${String(index + 1).padStart(3, "0")}.txt`,
+      size: 32,
+    }),
+  );
+  for (let index = 1; index <= 60; index += 1) {
+    const name = `Folder-${String(index).padStart(3, "0")}`;
+    const dir = `${CR}/${name}`;
+    fixture[CR].push(
+      node({
+        parentId: CR,
+        name,
+        path: dir,
+        kind: "folder",
+        hasChildren: true,
+        childCount: 2,
+        size: null,
+      }),
+    );
+    fixture[dir] = [
+      node({
+        parentId: dir,
+        name: "alpha.txt",
+        path: `${dir}/alpha.txt`,
+        size: 16,
+      }),
+      index === 60
+        ? node({
+            parentId: dir,
+            name: "needle-file.txt",
+            path: CULL_NEEDLE,
+            size: 16,
+          })
+        : node({
+            parentId: dir,
+            name: "beta.txt",
+            path: `${dir}/beta.txt`,
+            size: 16,
+          }),
+    ];
+  }
+  return fixture;
+})();
+
+/**
  * RKS-154 insight fixture: a deterministic 4.2 GB / 1,204-file Media tree, a
  * small folder, an empty folder, an unreadable Locked folder (missing listing
  * so the fake walker reports partial), a heavy node_modules folder, and a
@@ -10472,6 +10547,480 @@ async function runPass(deviceScaleFactor) {
   }
 
   await navPage.close();
+
+  // RKS-156: culling-enabled regression on a large fixture (DOM bounded by the
+  // viewport window while selection, search, keyboard, rename, palette, minimap
+  // and drag/drop keep working against instantiated/pinned elements).
+  const cullPage = await browser.newPage({
+    viewport: { width: 1600, height: 1000 },
+    deviceScaleFactor,
+  });
+  cullPage.on("console", (message) => {
+    if (message.type() === "error") consoleErrors.push(message.text());
+  });
+  cullPage.on("pageerror", (error) =>
+    consoleErrors.push(`culling pageerror: ${error.message}`),
+  );
+  await cullPage.addInitScript(installStub, {
+    fixture: CULL_FIXTURE,
+    ROOT: CULL_ROOT,
+  });
+  await cullPage.goto(`http://127.0.0.1:${port}/index.html?defaults=1`);
+  await cullPage.waitForSelector(`.dir-group[data-path="${CR}"]`, {
+    timeout: 15000,
+  });
+  await cullPage.waitForTimeout(400);
+  await cullPage.evaluate(() =>
+    document.getElementById("btn-load-all")?.click(),
+  );
+  await cullPage.waitForFunction(
+    () => document.getElementById("btn-load-all")?.disabled === true,
+    undefined,
+    { timeout: 20000 },
+  );
+  await cullPage.waitForTimeout(150);
+  const cullLoaded = await cullPage.evaluate(() => ({
+    stats: window.foldgraph.graph.getPerfStats(),
+    dom: document.getElementsByTagName("*").length,
+    cards: document.querySelectorAll(".dir-group").length,
+    rows: document.querySelectorAll(".file-row").length,
+  }));
+  check(
+    `${prefix}: RKS-156 Load all expands the culling fixture into a real graph`,
+    cullLoaded.stats.totalCards >= 60 &&
+      cullLoaded.stats.totalRows >= 120 &&
+      cullLoaded.cards > 0 &&
+      cullLoaded.rows > 0,
+    cullLoaded,
+  );
+
+  const cullWindow = await cullPage.evaluate(async () => {
+    const graph = window.foldgraph.graph;
+    const root = graph.getLayout().groups.find((entry) => entry.depth === 0);
+    for (let step = 0; step < 10; step += 1) graph.zoomBy(1.2);
+    graph.centerOnWorldPoint(
+      {
+        x: root.x + root.width / 2,
+        y: root.y + root.height / 2,
+      },
+      { animate: false },
+    );
+    await new Promise((resolve) =>
+      requestAnimationFrame(() => requestAnimationFrame(resolve)),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    return {
+      zoom: graph.getZoom(),
+      stats: graph.getPerfStats(),
+      dom: document.getElementsByTagName("*").length,
+      rows: document.querySelectorAll(".file-row").length,
+    };
+  });
+  check(
+    `${prefix}: RKS-156 culling bounds instantiated cards and DOM to the viewport window`,
+    cullWindow.zoom >= 1.9 &&
+      cullWindow.stats.instantiatedCards < cullWindow.stats.totalCards &&
+      cullWindow.stats.instantiatedRows <= cullWindow.stats.totalRows &&
+      cullWindow.dom < 6000,
+    cullWindow,
+  );
+
+  // A 400-item card must virtualize its rows while keeping the selected card
+  // and its visible rows instantiated.
+  await cullPage.evaluate(() => window.foldgraph.graph.fit({ animate: false }));
+  await cullPage.waitForTimeout(100);
+  await cullPage.click(
+    `.dir-group[data-path="${CULL_BIG}"] .dir-group__header`,
+  );
+  await cullPage.waitForFunction(
+    (path) => window.foldgraph.state.selected === path,
+    CULL_BIG,
+    { timeout: 5000 },
+  );
+  await cullPage.waitForTimeout(160);
+  const bigCardView = await cullPage.evaluate((path) => {
+    const card = document.querySelector(`.dir-group[data-path="${path}"]`);
+    return {
+      renderedRows: card?.querySelectorAll(".file-row").length ?? -1,
+      stats: window.foldgraph.graph.getPerfStats(),
+      dom: document.getElementsByTagName("*").length,
+    };
+  }, CULL_BIG);
+  check(
+    `${prefix}: RKS-156 row window virtualizes a 400-item card`,
+    bigCardView.renderedRows > 0 &&
+      bigCardView.renderedRows < 400 &&
+      bigCardView.stats.instantiatedRows <= 800 &&
+      bigCardView.dom < 6000,
+    bigCardView,
+  );
+
+  // Search reveal → select, then pan/zoom far away: the selected and
+  // search-current row must remain instantiated (pinned) while DOM stays bounded.
+  await cullPage.fill("#search-input", "needle-file");
+  await cullPage.waitForFunction(
+    (path) =>
+      window.foldgraph.state.searchReady &&
+      document
+        .querySelector(`.file-row[data-path="${path}"]`)
+        ?.classList.contains("is-search-current") === true,
+    CULL_NEEDLE,
+    { timeout: 8000 },
+  );
+  await cullPage.waitForTimeout(450);
+  // Bring the revealed row to the viewport centre so the zoom HUD cannot sit
+  // over it, then click it through the real pointer path.
+  await cullPage.evaluate((path) => {
+    const row = window.foldgraph.graph
+      .getLayout()
+      .rows.find((entry) => entry.node.path === path);
+    if (row) {
+      window.foldgraph.graph.centerOnWorldPoint(
+        { x: row.x + row.width / 2, y: row.y + row.height / 2 },
+        { animate: false },
+      );
+    }
+  }, CULL_NEEDLE);
+  await cullPage.waitForTimeout(80);
+  await cullPage.click(`.file-row[data-path="${CULL_NEEDLE}"]`);
+  await cullPage.waitForFunction(
+    (path) => window.foldgraph.state.selected === path,
+    CULL_NEEDLE,
+    { timeout: 5000 },
+  );
+  await cullPage.waitForTimeout(120);
+  const pinnedView = await cullPage.evaluate(async (needle) => {
+    const graph = window.foldgraph.graph;
+    for (let step = 0; step < 10; step += 1) graph.zoomBy(1.2);
+    const root = graph.getLayout().groups.find((entry) => entry.depth === 0);
+    graph.centerOnWorldPoint(
+      { x: root.x + root.width / 2, y: root.y + root.height / 2 },
+      { animate: false },
+    );
+    await new Promise((resolve) =>
+      requestAnimationFrame(() => requestAnimationFrame(resolve)),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    const row = document.querySelector(`.file-row[data-path="${needle}"]`);
+    const owner = window.foldgraph.store.parentOf(needle);
+    const card = document.querySelector(`.dir-group[data-path="${owner}"]`);
+    return {
+      rowPresent: Boolean(row),
+      rowSelected: row?.classList.contains("is-selected") ?? false,
+      cardPresent: Boolean(card),
+      hasPath: graph.hasPath(needle),
+      stats: graph.getPerfStats(),
+      dom: document.getElementsByTagName("*").length,
+    };
+  }, CULL_NEEDLE);
+  check(
+    `${prefix}: RKS-156 selected/search-current row stays instantiated offscreen and DOM stays bounded`,
+    pinnedView.rowPresent &&
+      pinnedView.rowSelected &&
+      pinnedView.cardPresent &&
+      pinnedView.hasPath &&
+      pinnedView.stats.instantiatedCards < pinnedView.stats.totalCards &&
+      pinnedView.dom < 6000,
+    pinnedView,
+  );
+
+  // Escape clears the search; keyboard End jumps to the last visible item even
+  // when it is outside the current window, and Enter opens the inline editor.
+  await cullPage.keyboard.press("Escape");
+  await cullPage.waitForTimeout(80);
+  await cullPage.evaluate((rootPath) => {
+    window.foldgraph.graph.focusItem(rootPath, { moveCamera: false });
+  }, CR);
+  await cullPage.keyboard.press("End");
+  await cullPage.waitForTimeout(140);
+  const keyboardView = await cullPage.evaluate(() => {
+    const last = window.foldgraph.store.visibleOrder().at(-1)?.path ?? null;
+    const focused = document.activeElement?.dataset?.path ?? null;
+    return {
+      selected: window.foldgraph.state.selected,
+      focused,
+      last,
+      rowPresent: Boolean(
+        focused &&
+          (document.querySelector(`.file-row[data-path="${focused}"]`) ||
+            document.querySelector(`.dir-group__header[data-path="${focused}"]`)),
+      ),
+      stats: window.foldgraph.graph.getPerfStats(),
+      dom: document.getElementsByTagName("*").length,
+    };
+  });
+  check(
+    `${prefix}: RKS-156 keyboard End/Home navigation materializes an offscreen focused item`,
+    keyboardView.last !== null &&
+      keyboardView.selected === keyboardView.last &&
+      keyboardView.focused === keyboardView.last &&
+      keyboardView.rowPresent &&
+      keyboardView.dom < 6000,
+    keyboardView,
+  );
+  await cullPage.keyboard.press("Enter");
+  await cullPage.waitForFunction(
+    () => document.activeElement?.classList?.contains("inline-editor") === true,
+    undefined,
+    { timeout: 3000 },
+  );
+  const renameOpen = await cullPage.evaluate(() => ({
+    editors: document.querySelectorAll(".inline-editor").length,
+    focused: document.activeElement?.classList?.contains("inline-editor") ?? false,
+  }));
+  await cullPage.keyboard.press("Escape");
+  await cullPage.waitForFunction(
+    () => document.querySelectorAll(".inline-editor").length === 0,
+    undefined,
+    { timeout: 3000 },
+  );
+  check(
+    `${prefix}: RKS-156 inline rename works on a culled-then-materialized row`,
+    renameOpen.editors === 1 && renameOpen.focused,
+    renameOpen,
+  );
+
+  // Command palette reveal into a culled folder card.
+  await cullPage.keyboard.press("Meta+k");
+  await cullPage.waitForFunction(
+    () => document.getElementById("palette-layer")?.hidden === false,
+    undefined,
+    { timeout: 3000 },
+  );
+  await cullPage.keyboard.type("Folder-060");
+  await cullPage.waitForFunction(
+    () => document.querySelectorAll(".palette__item").length > 0,
+    undefined,
+    { timeout: 3000 },
+  );
+  await cullPage.keyboard.press("Enter");
+  await cullPage.waitForFunction(
+    (path) => window.foldgraph.state.selected === path,
+    CULL_FOLDER_60,
+    { timeout: 5000 },
+  );
+  await cullPage.waitForTimeout(420);
+  const paletteReveal = await cullPage.evaluate((path) => ({
+    selected: window.foldgraph.state.selected,
+    card: Boolean(document.querySelector(`.dir-group[data-path="${path}"]`)),
+    dom: document.getElementsByTagName("*").length,
+  }), CULL_FOLDER_60);
+  check(
+    `${prefix}: RKS-156 palette reveal instantiates the selected culled card`,
+    paletteReveal.selected === CULL_FOLDER_60 &&
+      paletteReveal.card &&
+      paletteReveal.dom < 6000,
+    paletteReveal,
+  );
+
+  // Minimap jump changes the camera while the selected card stays pinned.
+  const minimapJump = await cullPage.evaluate(async (selectedPath) => {
+    const panel = document.getElementById("minimap");
+    const canvas = document.getElementById("minimap-canvas");
+    if (!panel || panel.hidden || !canvas) {
+      return { visible: false };
+    }
+    const rect = canvas.getBoundingClientRect();
+    const before = window.foldgraph.graph.getCamera();
+    canvas.dispatchEvent(
+      new PointerEvent("pointerdown", {
+        bubbles: true,
+        cancelable: true,
+        button: 0,
+        pointerId: 9,
+        clientX: rect.left + rect.width * 0.2,
+        clientY: rect.top + rect.height * 0.3,
+      }),
+    );
+    canvas.dispatchEvent(
+      new PointerEvent("pointerup", {
+        bubbles: true,
+        cancelable: true,
+        button: 0,
+        pointerId: 9,
+        clientX: rect.left + rect.width * 0.2,
+        clientY: rect.top + rect.height * 0.3,
+      }),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 380));
+    const after = window.foldgraph.graph.getCamera();
+    return {
+      visible: true,
+      moved: before.pan.x !== after.pan.x || before.pan.y !== after.pan.y,
+      card: Boolean(
+        document.querySelector(`.dir-group[data-path="${selectedPath}"]`),
+      ),
+      dom: document.getElementsByTagName("*").length,
+    };
+  }, CULL_FOLDER_60);
+  check(
+    `${prefix}: RKS-156 minimap jump moves the camera and keeps the selected card instantiated`,
+    minimapJump.visible === true &&
+      minimapJump.moved === true &&
+      minimapJump.card === true &&
+      minimapJump.dom < 6000,
+    minimapJump,
+  );
+
+  // Drag source/target classes apply with culling active and clear on Escape.
+  const dragSourcePath = `${CULL_FOLDER_60}/alpha.txt`;
+  await cullPage.evaluate(
+    ({ rootPath, sourcePath }) => {
+      const graph = window.foldgraph.graph;
+      graph.fit({ animate: false });
+      const layout = graph.getLayout();
+      const root = layout.groups.find((entry) => entry.path === rootPath);
+      const row = layout.rows.find((entry) => entry.node.path === sourcePath);
+      if (!root || !row) return;
+      const centreX =
+        (root.x + root.width / 2 + (row.x + row.width / 2)) / 2;
+      const centreY =
+        (root.y + 14 + (row.y + row.height / 2)) / 2;
+      graph.centerOnWorldPoint({ x: centreX, y: centreY }, { animate: false });
+    },
+    { rootPath: CR, sourcePath: dragSourcePath },
+  );
+  await cullPage.waitForTimeout(180);
+  const dragPoints = await cullPage.evaluate(
+    ({ rootPath, sourcePath }) => {
+      const viewport = document
+        .getElementById("viewport")
+        .getBoundingClientRect();
+      const sourceRow = document.querySelector(
+        `.file-row[data-path="${sourcePath}"]`,
+      );
+      const targetHeader = document.querySelector(
+        `.dir-group[data-path="${rootPath}"] .dir-group__header`,
+      );
+      if (!sourceRow || !targetHeader) {
+        return {
+          found: false,
+          reason: "missing",
+          source: Boolean(sourceRow),
+          target: Boolean(targetHeader),
+        };
+      }
+      const inside = (rect) =>
+        rect.width > 0 &&
+        rect.height > 0 &&
+        rect.left > viewport.left + 4 &&
+        rect.right < viewport.right - 4 &&
+        rect.top > viewport.top + 4 &&
+        rect.bottom < viewport.bottom - 4;
+      const sourceRect = sourceRow.getBoundingClientRect();
+      const targetRect = targetHeader.getBoundingClientRect();
+      if (!inside(sourceRect) || !inside(targetRect)) {
+        return {
+          found: false,
+          reason: "outside",
+          sourceRect: {
+            left: sourceRect.left,
+            top: sourceRect.top,
+            right: sourceRect.right,
+            bottom: sourceRect.bottom,
+          },
+          targetRect: {
+            left: targetRect.left,
+            top: targetRect.top,
+            right: targetRect.right,
+            bottom: targetRect.bottom,
+          },
+          viewport: {
+            left: viewport.left,
+            top: viewport.top,
+            right: viewport.right,
+            bottom: viewport.bottom,
+          },
+        };
+      }
+      return {
+        found: true,
+        sourcePath,
+        targetPath: rootPath,
+        source: {
+          x: sourceRect.left + Math.min(60, sourceRect.width / 2),
+          y: sourceRect.top + sourceRect.height / 2,
+        },
+        target: {
+          x: targetRect.left + Math.min(60, targetRect.width / 2),
+          y: targetRect.top + targetRect.height / 2,
+        },
+      };
+    },
+    { rootPath: CR, sourcePath: dragSourcePath },
+  );
+  let dragView = { found: false };
+  if (dragPoints?.found) {
+    await cullPage.mouse.move(dragPoints.source.x, dragPoints.source.y);
+    await cullPage.mouse.down();
+    await cullPage.mouse.move(
+      dragPoints.source.x + 8,
+      dragPoints.source.y + 8,
+      { steps: 2 },
+    );
+    await cullPage.mouse.move(dragPoints.target.x, dragPoints.target.y, {
+      steps: 4,
+    });
+    await cullPage.waitForTimeout(140);
+    const during = await cullPage.evaluate(() => ({
+      dragging: document.querySelectorAll(".is-dragging").length,
+      dropTarget: document.querySelectorAll(".is-drop-target").length,
+      ghost: document.getElementById("drag-ghost")?.hidden === false,
+    }));
+    await cullPage.keyboard.press("Escape");
+    await cullPage.waitForTimeout(100);
+    const after = await cullPage.evaluate(() => ({
+      dragging: document.querySelectorAll(".is-dragging").length,
+      dropTarget: document.querySelectorAll(".is-drop-target").length,
+      ghostHidden: document.getElementById("drag-ghost")?.hidden === true,
+    }));
+    dragView = { found: true, during, after };
+  } else {
+    dragView = dragPoints ?? { found: false };
+  }
+  check(
+    `${prefix}: RKS-156 drag source/target classes apply with culling and clear on Escape`,
+    dragView.found === true &&
+      dragView.during?.dragging > 0 &&
+      dragView.during?.dropTarget > 0 &&
+      dragView.during?.ghost === true &&
+      dragView.after?.dragging === 0 &&
+      dragView.after?.dropTarget === 0 &&
+      dragView.after?.ghostHidden === true,
+    dragView,
+  );
+
+  // The perf HUD stays out of the DOM unless explicitly enabled.
+  const perfHudOff = await cullPage.evaluate(() => ({
+    hud: Boolean(document.getElementById("perf-hud")),
+    enabled: window.foldgraph.perf.enabled(),
+  }));
+  await cullPage.evaluate(() => window.foldgraph.perf.toggle());
+  await cullPage.waitForTimeout(280);
+  const perfHudOn = await cullPage.evaluate(() => ({
+    text: document.getElementById("perf-hud")?.textContent ?? "",
+    enabled: window.foldgraph.perf.enabled(),
+    stats: window.foldgraph.perf.stats(),
+  }));
+  await cullPage.evaluate(() => window.foldgraph.perf.toggle(false));
+  const perfHudCleared = await cullPage.evaluate(() => ({
+    hud: Boolean(document.getElementById("perf-hud")),
+    enabled: window.foldgraph.perf.enabled(),
+  }));
+  check(
+    `${prefix}: RKS-156 dev perf HUD is off/absent by default, toggles on with live stats, and removes itself`,
+    perfHudOff.hud === false &&
+      perfHudOff.enabled === false &&
+      perfHudOn.enabled === true &&
+      /render .*layout .*frame .*cards \d+\/\d+.*rows \d+\/\d+/.test(
+        perfHudOn.text,
+      ) &&
+      perfHudOn.stats?.totalCards > 0 &&
+      perfHudCleared.hud === false &&
+      perfHudCleared.enabled === false,
+    { perfHudOff, perfHudOn, perfHudCleared },
+  );
+  await cullPage.close();
 
   // RKS-155: design tokens, density, ARIA/focus, toast stack, motion audit.
   const designPage = await browser.newPage({

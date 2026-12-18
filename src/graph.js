@@ -94,6 +94,438 @@ export const PAN_MIN_VISIBLE_RATIO = 0.2;
 
 const ICON_CONCURRENCY = 8;
 
+/* -------------------------------------------------- culling + virtualization */
+
+/**
+ * Offscreen culling contract (RKS-156). Cards are instantiated only when their
+ * world box intersects the viewport expanded by `CULL_OVERSCAN` viewports on
+ * every side (a 2× viewport window per axis). Layout stays a pure function of
+ * the full tree; this module only decides which DOM nodes exist.
+ */
+export const CULL_OVERSCAN = 0.5;
+export const CULL_CELL_SIZE = 256;
+/** Hard caps so an extreme zoom-out (where the viewport sees every card) still
+ * bounds DOM size. Pinned paths are always included before the caps apply. */
+export const MAX_CARDS = 240;
+export const MAX_ROWS = 800;
+/** Detached DOM element pools keyed by path; bounded so long pan sessions do
+ * not retain one element per node of a 10,000-node tree. */
+export const CARD_POOL_LIMIT = 360;
+export const ROW_POOL_LIMIT = 1400;
+export const EDGE_POOL_LIMIT = 360;
+/** Icon data-URL cache bound (LRU) so decoded icons cannot blow the JS heap. */
+export const ICON_CACHE_LIMIT = 256;
+/** Large expansions are inserted in event-loop-friendly slices. */
+export const WINDOW_CHUNK_MS = 6;
+
+/**
+ * World-space culling window for a camera: the visible viewport plus
+ * `overscan` viewport widths/heights on every side.
+ * @param {{ pan?: { x: number, y: number }, scale?: number }} camera
+ * @param {{ width: number, height: number }} viewportSize
+ * @param {number} [overscan]
+ */
+export function cullWorldWindow(
+  camera,
+  viewportSize,
+  overscan = CULL_OVERSCAN,
+) {
+  const scale = Number(camera?.scale) > 0 ? Number(camera.scale) : 1;
+  const pan = camera?.pan ?? { x: 0, y: 0 };
+  const width = Math.max(0, Number(viewportSize?.width) || 0) / scale;
+  const height = Math.max(0, Number(viewportSize?.height) || 0) / scale;
+  const margin = Math.max(0, Number(overscan) || 0);
+  const viewport = {
+    x: -pan.x / scale,
+    y: -pan.y / scale,
+    width,
+    height,
+  };
+  return {
+    x: viewport.x - width * margin,
+    y: viewport.y - height * margin,
+    width: width * (1 + margin * 2),
+    height: height * (1 + margin * 2),
+    viewport,
+    scale,
+  };
+}
+
+/** True when two axis-aligned boxes overlap with positive area. */
+export function boxesIntersect(a, b) {
+  return (
+    a.x < b.x + b.width &&
+    a.x + a.width > b.x &&
+    a.y < b.y + b.height &&
+    a.y + a.height > b.y
+  );
+}
+
+/**
+ * Uniform-grid spatial index over layout groups. Querying only visits the
+ * cells intersecting the viewport window instead of scanning all 10k cards on
+ * every pan frame.
+ * @param {any[]} groups
+ * @param {number} [cellSize]
+ */
+export function buildCardIndex(groups, cellSize = CULL_CELL_SIZE) {
+  const size = Math.max(1, Number(cellSize) || CULL_CELL_SIZE);
+  const cells = new Map();
+  const list = Array.isArray(groups) ? groups : [];
+  for (let index = 0; index < list.length; index += 1) {
+    const group = list[index];
+    const width = group.width ?? COLUMN_WIDTH;
+    const height = Math.max(0, group.height ?? 0);
+    const x0 = Math.floor(group.x / size);
+    const x1 = Math.floor((group.x + Math.max(width, 0.001) - 0.0001) / size);
+    const y0 = Math.floor(group.y / size);
+    const y1 = Math.floor((group.y + Math.max(height, 0.001) - 0.0001) / size);
+    for (let cx = x0; cx <= x1; cx += 1) {
+      for (let cy = y0; cy <= y1; cy += 1) {
+        const key = `${cx}:${cy}`;
+        let bucket = cells.get(key);
+        if (!bucket) {
+          bucket = [];
+          cells.set(key, bucket);
+        }
+        bucket.push(index);
+      }
+    }
+  }
+  return { cellSize: size, cells, groups: list };
+}
+
+/**
+ * Return the cards stored in `index` whose cells overlap `rect`. Callers
+ * deduplicate by path (or use `queryCardIndexUnique`).
+ */
+export function queryCardIndex(index, rect) {
+  if (!index || !rect) return [];
+  const size = index.cellSize;
+  const x0 = Math.floor(rect.x / size);
+  const x1 = Math.floor((rect.x + Math.max(rect.width, 0.0001) - 0.0001) / size);
+  const y0 = Math.floor(rect.y / size);
+  const y1 = Math.floor((rect.y + Math.max(rect.height, 0.0001) - 0.0001) / size);
+  const found = [];
+  const seen = new Set();
+  for (let cx = x0; cx <= x1; cx += 1) {
+    for (let cy = y0; cy <= y1; cy += 1) {
+      const bucket = index.cells.get(`${cx}:${cy}`);
+      if (!bucket) continue;
+      for (const item of bucket) {
+        if (seen.has(item)) continue;
+        seen.add(item);
+        found.push(index.groups[item]);
+      }
+    }
+  }
+  return found;
+}
+
+function normalizedViewportBox(windowBox) {
+  const viewport = windowBox?.viewport;
+  if (
+    viewport &&
+    Number.isFinite(viewport.x) &&
+    Number.isFinite(viewport.y) &&
+    Number.isFinite(viewport.width) &&
+    Number.isFinite(viewport.height)
+  ) {
+    return viewport;
+  }
+  return windowBox;
+}
+
+function boxCenter(box) {
+  return {
+    x: box.x + box.width / 2,
+    y: box.y + box.height / 2,
+  };
+}
+
+/**
+ * Deterministic priority for a cull candidate: pinned items first, then items
+ * nearest the viewport centre, then layout order. Lower sorts first.
+ */
+export function cullPriority(itemBox, index, viewportBox, pinned) {
+  if (pinned) return [0, 0, index];
+  const centre = boxCenter(itemBox);
+  const target = boxCenter(viewportBox);
+  const dx = centre.x - target.x;
+  const dy = centre.y - target.y;
+  return [1, dx * dx + dy * dy, index];
+}
+
+function comparePriority(a, b) {
+  for (let index = 0; index < a.length; index += 1) {
+    if (a[index] !== b[index]) return a[index] - b[index];
+  }
+  return 0;
+}
+
+/**
+ * Pure card culling selection.
+ *
+ * Candidates are either `options.candidates` (e.g. a card-index query) or all
+ * `groups`. A card is eligible when it intersects `windowBox` or is in
+ * `options.pinnedCards`; eligible cards are ranked deterministically (pinned
+ * first, then distance from the viewport centre, then layout order) and capped
+ * at `maxCards`. The returned array is sorted in layout order so DOM insertion
+ * is deterministic.
+ *
+ * @param {any[]} groups
+ * @param {{ x: number, y: number, width: number, height: number, viewport?: any }} windowBox
+ * @param {{ pinnedCards?: Iterable<string>, candidates?: any[], maxCards?: number, index?: ReturnType<typeof buildCardIndex> }} [options]
+ */
+export function selectVisibleCards(groups, windowBox, options = {}) {
+  const list = Array.isArray(groups) ? groups : [];
+  const pinned = options.pinnedCards instanceof Set
+    ? options.pinnedCards
+    : new Set(options.pinnedCards ?? []);
+  const maxCards = Math.max(1, Number(options.maxCards) || MAX_CARDS);
+  const viewportBox = normalizedViewportBox(windowBox);
+  const layoutIndex = new Map();
+  for (let index = 0; index < list.length; index += 1) {
+    layoutIndex.set(list[index].path, index);
+  }
+
+  let candidates;
+  if (options.index) {
+    candidates = queryCardIndex(options.index, windowBox);
+  } else if (Array.isArray(options.candidates)) {
+    candidates = options.candidates;
+  } else {
+    candidates = list;
+  }
+
+  const chosen = [];
+  const chosenPaths = new Set();
+  for (const group of candidates) {
+    if (!group || chosenPaths.has(group.path)) continue;
+    const width = group.width ?? COLUMN_WIDTH;
+    const box = {
+      x: group.x,
+      y: group.y,
+      width,
+      height: Math.max(0, group.height ?? 0),
+    };
+    const isPinned = pinned.has(group.path);
+    if (!isPinned && !boxesIntersect(box, windowBox)) continue;
+    chosenPaths.add(group.path);
+    chosen.push({
+      group,
+      index: layoutIndex.get(group.path) ?? Number.MAX_SAFE_INTEGER,
+      priority: cullPriority(box, layoutIndex.get(group.path) ?? 0, viewportBox, isPinned),
+    });
+  }
+  // Pinned cards completely outside the candidate set still belong in the
+  // instantiated window (focused/selected offscreen targets stay reachable).
+  if (options.index || Array.isArray(options.candidates)) {
+    for (const path of pinned) {
+      if (chosenPaths.has(path)) continue;
+      const group = list.find((entry) => entry.path === path);
+      if (!group) continue;
+      chosenPaths.add(path);
+      const width = group.width ?? COLUMN_WIDTH;
+      const index = layoutIndex.get(path) ?? Number.MAX_SAFE_INTEGER;
+      chosen.push({
+        group,
+        index,
+        priority: cullPriority(
+          { x: group.x, y: group.y, width, height: Math.max(0, group.height ?? 0) },
+          index,
+          viewportBox,
+          true,
+        ),
+      });
+    }
+  }
+  chosen.sort((a, b) => comparePriority(a.priority, b.priority));
+  const selected = chosen.slice(0, maxCards).map((entry) => entry.group);
+  selected.sort(
+    (a, b) =>
+      (layoutIndex.get(a.path) ?? 0) - (layoutIndex.get(b.path) ?? 0),
+  );
+  return selected;
+}
+
+/**
+ * Row window for one card in `windowBox`, as sorted row indices into
+ * `group.rows`. Pinned rows are always included even when their line is
+ * outside the window. When more rows than `maxRows` are visible (extreme
+ * zoom-out), the window is centred on the viewport and capped.
+ *
+ * @param {any} group
+ * @param {{ x: number, y: number, width: number, height: number, viewport?: any }} windowBox
+ * @param {{ pinnedRows?: Iterable<string>, maxRows?: number, metrics?: any, viewportCentre?: { x: number, y: number } }} [options]
+ * @returns {{ indices: number[], total: number, capped: boolean }}
+ */
+export function rowWindowForCard(group, windowBox, options = {}) {
+  const rows = group?.rows ?? [];
+  const total = rows.length;
+  if (total === 0 || group?.folded) {
+    return { indices: [], total, capped: false };
+  }
+  const metrics = options.metrics ?? densityMetrics();
+  const rowHeight = metrics.rowHeight || ROW_HEIGHT;
+  const headerHeight = metrics.headerHeight || HEADER_HEIGHT;
+  const maxRows = Math.max(1, Number(options.maxRows) || MAX_ROWS);
+  const pinned = options.pinnedRows instanceof Set
+    ? options.pinnedRows
+    : new Set(options.pinnedRows ?? []);
+  const base = group.y + headerHeight + GROUP_PADDING;
+  const top = windowBox.y;
+  const bottom = windowBox.y + windowBox.height;
+  let first = 0;
+  let last = total - 1;
+  if (bottom <= base) {
+    first = total;
+    last = -1;
+  } else if (top >= base + total * rowHeight) {
+    first = 0;
+    last = -1;
+  } else {
+    first = Math.max(0, Math.min(total, Math.floor((top - base) / rowHeight)));
+    last = Math.max(-1, Math.min(total - 1, Math.ceil((bottom - base) / rowHeight) - 1));
+  }
+  const indices = [];
+  for (let index = first; index <= last; index += 1) indices.push(index);
+
+  if (pinned.size > 0) {
+    const present = new Set(indices);
+    for (let index = 0; index < total; index += 1) {
+      const path = rows[index]?.node?.path;
+      if (path && pinned.has(path) && !present.has(path)) {
+        indices.push(index);
+        present.add(path);
+      }
+    }
+    indices.sort((a, b) => a - b);
+  }
+  if (indices.length > maxRows) {
+    const centreY =
+      options.viewportCentre?.y ??
+      normalizedViewportBox(windowBox).y +
+        normalizedViewportBox(windowBox).height / 2;
+    const keep = new Set();
+    // Pinned rows win over the distance ranking.
+    for (const index of indices) {
+      const path = rows[index]?.node?.path;
+      if (path && pinned.has(path)) keep.add(index);
+    }
+    const rest = indices
+      .filter((index) => !keep.has(index))
+      .map((index) => ({
+        index,
+        distance: Math.abs(base + (index + 0.5) * rowHeight - centreY),
+      }))
+      .sort((a, b) => a.distance - b.distance || a.index - b.index);
+    for (const entry of rest) {
+      if (keep.size >= maxRows) break;
+      keep.add(entry.index);
+    }
+    return {
+      indices: [...keep].sort((a, b) => a - b),
+      total,
+      capped: true,
+    };
+  }
+  return { indices, total, capped: false };
+}
+
+/**
+ * Global row window across selected cards, enforcing the shared `MAX_ROWS`
+ * hard cap. Returns a Map cardPath -> sorted row indices into `group.rows`.
+ *
+ * @param {any[]} cards
+ * @param {{ x: number, y: number, width: number, height: number, viewport?: any }} windowBox
+ * @param {{ pinnedRows?: Iterable<string>, maxRows?: number, metrics?: any, viewportCentre?: { x: number, y: number } }} [options]
+ * @returns {Map<string, number[]>}
+ */
+export function selectVisibleRows(cards, windowBox, options = {}) {
+  const list = Array.isArray(cards) ? cards : [];
+  const maxRows = Math.max(1, Number(options.maxRows) || MAX_ROWS);
+  const metrics = options.metrics ?? densityMetrics();
+  const rowHeight = metrics.rowHeight || ROW_HEIGHT;
+  const headerHeight = metrics.headerHeight || HEADER_HEIGHT;
+  const pinned = options.pinnedRows instanceof Set
+    ? options.pinnedRows
+    : new Set(options.pinnedRows ?? []);
+  const viewportBox = normalizedViewportBox(windowBox);
+  const centreY = options.viewportCentre?.y ?? viewportBox.y + viewportBox.height / 2;
+  const entries = [];
+  for (const card of list) {
+    const rows = card?.rows ?? [];
+    if (rows.length === 0 || card.folded) continue;
+    const base = card.y + headerHeight + GROUP_PADDING;
+    const top = windowBox.y;
+    const bottom = windowBox.y + windowBox.height;
+    let first = 0;
+    let last = rows.length - 1;
+    if (bottom <= base || top >= base + rows.length * rowHeight) {
+      first = 1;
+      last = 0;
+    } else {
+      first = Math.max(0, Math.min(rows.length, Math.floor((top - base) / rowHeight)));
+      last = Math.max(
+        -1,
+        Math.min(rows.length - 1, Math.ceil((bottom - base) / rowHeight) - 1),
+      );
+    }
+    const added = new Set();
+    for (let index = first; index <= last; index += 1) {
+      if (index < 0 || index >= rows.length || added.has(index)) continue;
+      added.add(index);
+      const pinnedRow = pinned.has(rows[index]?.node?.path);
+      entries.push({
+        cardPath: card.path,
+        index,
+        pinned: pinnedRow,
+        distance: pinnedRow ? 0 : Math.abs(base + (index + 0.5) * rowHeight - centreY),
+      });
+    }
+    if (pinned.size > 0) {
+      for (let index = 0; index < rows.length; index += 1) {
+        const path = rows[index]?.node?.path;
+        if (!path || !pinned.has(path) || added.has(index)) continue;
+        added.add(index);
+        entries.push({
+          cardPath: card.path,
+          index,
+          pinned: true,
+          distance: 0,
+        });
+      }
+    }
+  }
+  let trimmed = entries;
+  if (entries.length > maxRows) {
+    entries.sort((a, b) => {
+      if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+      if (a.distance !== b.distance) return a.distance - b.distance;
+      if (a.cardPath !== b.cardPath) return a.cardPath < b.cardPath ? -1 : 1;
+      return a.index - b.index;
+    });
+    const keep = new Set();
+    for (const entry of entries) {
+      if (keep.size >= maxRows) break;
+      keep.add(entry);
+    }
+    trimmed = entries.filter((entry) => keep.has(entry));
+  }
+  const byCard = new Map();
+  for (const entry of trimmed) {
+    let indices = byCard.get(entry.cardPath);
+    if (!indices) {
+      indices = [];
+      byCard.set(entry.cardPath, indices);
+    }
+    indices.push(entry.index);
+  }
+  for (const indices of byCard.values()) indices.sort((a, b) => a - b);
+  return byCard;
+}
+
 /** Camera ease used by a user-driven expand or collapse. */
 export const STRUCTURE_CAMERA_DURATION = 300;
 
@@ -1406,15 +1838,56 @@ export function createGraphView(options) {
   let panStart = { x: 0, y: 0 };
   let moved = false;
   let cameraFrame = 0;
+  let cameraApplyFrame = 0;
+  let windowSyncFrame = 0;
   /** @type {Set<{ frame: number }>} */
   const edgeTweens = new Set();
 
-  /** @type {Map<string, HTMLElement>} */
+  /** @type {Map<string, HTMLElement>} instantiated rows only (culled DOM) */
   const rowElements = new Map();
-  /** @type {Map<string, HTMLElement>} */
+  /** @type {Map<string, HTMLElement>} instantiated cards only (culled DOM) */
   const groupElements = new Map();
-  /** @type {{ path: SVGPathElement, dot: SVGCircleElement, childPath: string }[]} */
+  /** Keyed element pools: path -> { element, signature, ... }. */
+  const cardPool = new Map();
+  const rowPool = new Map();
+  const edgePool = new Map();
+  /** Active edge entries, ordered by insertion; applySelection animates these. */
   let edgeElements = [];
+  /** @type {Map<string, any>} active edge key -> entry */
+  const activeEdges = new Map();
+  let cardIndex = null;
+  /** @type {Map<string, any>} */
+  let groupByPath = new Map();
+  /** @type {Map<string, any>} */
+  let rowByPath = new Map();
+  /** @type {Map<string, string>} row path -> owner card path */
+  let rowOwnerByPath = new Map();
+  /** @type {Map<string, any>} child card path -> layout edge */
+  let edgeByChildPath = new Map();
+  /** Cached viewport box; refreshed on render, resize, and window sync. */
+  let viewportBox = { width: DEFAULT_VIEWPORT.width, height: DEFAULT_VIEWPORT.height };
+  let viewportObserver = null;
+
+  const perfStats = {
+    layoutMs: 0,
+    renderMs: 0,
+    frameMs: 0,
+    windowSyncMs: 0,
+    lastRenderAt: 0,
+    lastSyncAt: 0,
+    instantiatedCards: 0,
+    totalCards: 0,
+    instantiatedRows: 0,
+    totalRows: 0,
+    instantiatedEdges: 0,
+    totalEdges: 0,
+  };
+  /** Pending chunked insertion across frames; cancelled by the next sync. */
+  let pendingWindow = null;
+  let pendingWindowFrame = 0;
+  let windowSyncGeneration = 0;
+  let viewportResizeObserver = null;
+
   let selectedPath = null;
   let selectedPaths = new Set();
   let selectedAncestors = new Set();
@@ -1427,34 +1900,77 @@ export function createGraphView(options) {
   let density = DEFAULT_DENSITY;
   let planSources = new Set();
   let planDestinations = new Set();
+  const extraPins = new Set();
+  let focusedPath = null;
+  let dragState = { sources: new Set(), target: null, invalid: null };
 
-  // Icon loading: bounded concurrency, one cache, fallbacks never break a row.
+  // Icon loading: bounded LRU cache, bounded concurrency, cancellable waiters.
   const iconCache = new Map();
   const iconFailed = new Set();
   /** @type {Map<string, Set<HTMLImageElement>>} */
   const iconWaiters = new Map();
   const iconQueue = [];
   const iconQueued = new Set();
+  const iconInflight = new Set();
+  /** @type {WeakMap<HTMLImageElement, string>} */
+  const iconOwned = new WeakMap();
   let iconActive = 0;
 
+  function iconCacheGet(path) {
+    if (!iconCache.has(path)) return null;
+    const value = iconCache.get(path);
+    iconCache.delete(path);
+    iconCache.set(path, value);
+    return value;
+  }
+
+  function iconCacheSet(path, value) {
+    if (iconCache.has(path)) iconCache.delete(path);
+    iconCache.set(path, value);
+    while (iconCache.size > ICON_CACHE_LIMIT) {
+      const oldest = iconCache.keys().next().value;
+      iconCache.delete(oldest);
+    }
+  }
+
   function requestIcon(path, image, isFolder) {
-    const cached = iconCache.get(path);
+    const cached = iconCacheGet(path);
     if (cached) {
       image.src = cached;
       return;
     }
     image.src = fallbackIconUrl(isFolder);
     if (iconFailed.has(path)) return;
+    iconOwned.set(image, path);
     let waiters = iconWaiters.get(path);
     if (!waiters) {
       waiters = new Set();
       iconWaiters.set(path, waiters);
     }
     waiters.add(image);
-    if (!iconQueued.has(path)) {
+    if (!iconQueued.has(path) && !iconInflight.has(path)) {
       iconQueued.add(path);
       iconQueue.push(path);
       pumpIcons();
+    }
+  }
+
+  /** Drop an element's pending icon interest when it leaves the window. */
+  function releaseIconOwner(element) {
+    if (!element) return;
+    const images = element.matches?.("img.node-icon")
+      ? [element]
+      : element.querySelectorAll
+        ? element.querySelectorAll("img.node-icon")
+        : [];
+    for (const image of images) {
+      const path = iconOwned.get(image);
+      if (!path) continue;
+      iconOwned.delete(image);
+      const waiters = iconWaiters.get(path);
+      if (!waiters) continue;
+      waiters.delete(image);
+      if (waiters.size === 0) iconWaiters.delete(path);
     }
   }
 
@@ -1462,14 +1978,25 @@ export function createGraphView(options) {
     while (iconActive < ICON_CONCURRENCY && iconQueue.length > 0) {
       const path = iconQueue.shift();
       iconQueued.delete(path);
+      if (iconInflight.has(path)) continue;
+      const waiters = iconWaiters.get(path);
+      // A queued request whose elements left the window is dropped.
+      if (!waiters || waiters.size === 0) continue;
       const rootId = getRootId();
       if (!rootId) continue;
+      iconInflight.add(path);
       iconActive += 1;
+      const ownedWaiters = waiters;
+      const rootAtStart = rootId;
       invoke("get_icon", { rootId, path })
         .then((url) => {
           if (typeof url !== "string" || !url.startsWith("data:")) return;
-          iconCache.set(path, url);
-          for (const image of iconWaiters.get(path) ?? []) image.src = url;
+          if (getRootId() !== rootAtStart) return;
+          iconCacheSet(path, url);
+          // Apply only to images still waiting for this path.
+          for (const image of iconWaiters.get(path) ?? []) {
+            if (iconOwned.get(image) === path) image.src = url;
+          }
         })
         .catch(() => {
           // Keep the inline fallback and remember the failure so a structural
@@ -1477,7 +2004,10 @@ export function createGraphView(options) {
           iconFailed.add(path);
         })
         .finally(() => {
-          iconWaiters.delete(path);
+          iconInflight.delete(path);
+          if (iconWaiters.get(path) === ownedWaiters) {
+            iconWaiters.delete(path);
+          }
           iconActive -= 1;
           pumpIcons();
         });
@@ -1499,13 +2029,92 @@ export function createGraphView(options) {
     }
   }
 
+  function refreshViewportBox() {
+    if (viewport.scrollLeft) viewport.scrollLeft = 0;
+    if (viewport.scrollTop) viewport.scrollTop = 0;
+    const rect = viewport.getBoundingClientRect();
+    if (rect.width > 0 && rect.height > 0) {
+      viewportBox = {
+        left: rect.left,
+        top: rect.top,
+        width: rect.width,
+        height: rect.height,
+      };
+    }
+    return viewportBox;
+  }
+
+  function measureViewport() {
+    if (
+      !(viewportBox.width > 0) ||
+      !(viewportBox.height > 0) ||
+      viewportBox.left == null
+    ) {
+      refreshViewportBox();
+    }
+    return viewportBox;
+  }
+
+  function cancelCameraApply() {
+    if (cameraApplyFrame) {
+      cancelAnimationFrame(cameraApplyFrame);
+      cameraApplyFrame = 0;
+    }
+  }
+
+  function scheduleCameraApply() {
+    // The transform is immediate so getCamera()/gesture contracts stay
+    // synchronous; the DOM culling window is coalesced to one rAF.
+    applyTransformNow();
+    if (windowSyncFrame) return;
+    windowSyncFrame = requestAnimationFrame(() => {
+      windowSyncFrame = 0;
+      const started = performance.now();
+      syncWindowNow({ structural: false });
+      perfStats.frameMs = Number((performance.now() - started).toFixed(2));
+    });
+  }
+
+  function applyTransformNow() {
+    world.style.transform = `translate(${pan.x}px, ${pan.y}px) scale(${scale})`;
+    world.classList.toggle("is-overview", scale < OVERVIEW_ZOOM);
+    onZoomChange?.(Math.round(scale * 100));
+    onCameraChange?.({ pan: { ...pan }, scale });
+  }
+
+  /**
+   * Apply a non-animated camera jump with the stylesheet transition disabled,
+   * flush the style, then restore normal transition rules for later gestures.
+   */
+  function applyTransformInstantly() {
+    world.classList.add("is-camera-instant");
+    applyTransformNow();
+    // Reading layout flushes the computed transform while transition: none is
+    // active, so restoring the class cannot tween from the previous camera.
+    void world.offsetWidth;
+    world.classList.remove("is-camera-instant");
+  }
+
+  /**
+   * Update the world transform and the culling window together inside one
+   * rAF (camera moves coalesce pointer/wheel/tween frames). `getCamera()`
+   * stays immediate; only the DOM paint waits for the frame.
+   */
+  function commitCameraFrame({ instant = false } = {}) {
+    const started = performance.now();
+    if (instant) applyTransformInstantly();
+    else applyTransformNow();
+    if (layout.groups.length > 0) syncWindowNow({ structural: false });
+    perfStats.frameMs = Number((performance.now() - started).toFixed(2));
+  }
+
   function onPointerMove(event) {
     if (!isPanning) return;
     const rawX = event.clientX - panStart.x;
     const rawY = event.clientY - panStart.y;
     if (Math.abs(rawX - pan.x) > 2 || Math.abs(rawY - pan.y) > 2) moved = true;
     pan = clampManualPan({ x: rawX, y: rawY });
-    applyTransform();
+    scheduleCameraApply();
   }
 
   function onPointerUp(event) {
@@ -1533,13 +2142,13 @@ export function createGraphView(options) {
       x: pan.x - event.deltaX,
       y: pan.y - event.deltaY,
     });
-    applyTransform();
+    scheduleCameraApply();
   }
 
   function zoomAt(clientX, clientY, factor) {
-    const rect = viewport.getBoundingClientRect();
-    const pointX = clientX - rect.left;
-    const pointY = clientY - rect.top;
+    const box = measureViewport();
+    const pointX = clientX - (box.left ?? 0);
+    const pointY = clientY - (box.top ?? 0);
     const next = clampScale(scale * factor);
     if (next === scale) return;
     pan = {
@@ -1547,7 +2156,7 @@ export function createGraphView(options) {
       y: pointY - ((pointY - pan.y) * next) / scale,
     };
     scale = next;
-    applyTransform();
+    scheduleCameraApply();
   }
 
   function clampScale(value) {
@@ -1565,20 +2174,13 @@ export function createGraphView(options) {
 
   /** Keep manual pans/scrolls anchored to the rendered graph's bounding box. */
   function clampManualPan(nextPan) {
-    const rect = viewport.getBoundingClientRect();
+    const box = measureViewport();
     return clampPan(
       nextPan,
       scale,
       layoutBounds(),
-      { width: rect.width, height: rect.height },
+      { width: box.width, height: box.height },
     );
-  }
-
-  function applyTransform() {
-    world.style.transform = `translate(${pan.x}px, ${pan.y}px) scale(${scale})`;
-    world.classList.toggle("is-overview", scale < OVERVIEW_ZOOM);
-    onZoomChange?.(Math.round(scale * 100));
-    onCameraChange?.({ pan: { ...pan }, scale });
   }
 
   /**
@@ -1592,10 +2194,10 @@ export function createGraphView(options) {
   function fit(
     { maxDepth = null, animate = true, duration = STRUCTURE_CAMERA_DURATION } = {},
   ) {
-    const rect = viewport.getBoundingClientRect();
+    const box = measureViewport();
     const plan = planFitCamera(fitBounds(maxDepth), {
-      width: rect.width,
-      height: rect.height,
+      width: box.width,
+      height: box.height,
     });
     moveCameraTo(
       { x: plan.pan.x, y: plan.pan.y, scale: plan.scale },
@@ -1627,8 +2229,12 @@ export function createGraphView(options) {
 
   function zoomBy(factor) {
     cancelCamera();
-    const rect = viewport.getBoundingClientRect();
-    zoomAt(rect.left + rect.width / 2, rect.top + rect.height / 2, factor);
+    const box = measureViewport();
+    zoomAt(
+      (box.left ?? 0) + box.width / 2,
+      (box.top ?? 0) + box.height / 2,
+      factor,
+    );
   }
 
   /**
@@ -1657,10 +2263,10 @@ export function createGraphView(options) {
       found += 1;
     }
     if (found === 0) return false;
-    const rect = viewport.getBoundingClientRect();
+    const box = measureViewport();
     const plan = planFitCamera(
       { x: minX, y: minY, width: maxX - minX, height: maxY - minY },
-      { width: rect.width, height: rect.height },
+      { width: box.width, height: box.height },
     );
     moveCameraTo(
       { pan: plan.pan, scale: plan.scale },
@@ -1676,11 +2282,9 @@ export function createGraphView(options) {
    */
   function currentFocusPath() {
     if (selectedPath) {
-      if (layout.groups.some((group) => group.path === selectedPath)) {
-        return selectedPath;
-      }
-      const row = layout.rows.find((entry) => entry.node.path === selectedPath);
-      if (row) return row.dir;
+      if (groupByPath.has(selectedPath)) return selectedPath;
+      const owner = rowOwnerByPath.get(selectedPath);
+      if (owner) return owner;
     }
     const rootGroup =
       layout.groups.find((group) => group.depth === 0) ?? layout.groups[0];
@@ -1704,12 +2308,12 @@ export function createGraphView(options) {
     } = {},
   ) {
     const path = currentFocusPath();
-    const group = layout.groups.find((entry) => entry.path === path);
+    const group = path ? groupByPath.get(path) : null;
     if (!group) return false;
-    const rect = viewport.getBoundingClientRect();
+    const box = measureViewport();
     const size = {
-      width: rect.width || DEFAULT_VIEWPORT.width,
-      height: rect.height || DEFAULT_VIEWPORT.height,
+      width: box.width || DEFAULT_VIEWPORT.width,
+      height: box.height || DEFAULT_VIEWPORT.height,
     };
     const focusBox = {
       x: group.x,
@@ -1745,8 +2349,8 @@ export function createGraphView(options) {
     { animate = true, duration = 200 } = {},
   ) {
     if (!point) return false;
-    const rect = viewport.getBoundingClientRect();
-    const size = { width: rect.width, height: rect.height };
+    const box = measureViewport();
+    const size = { width: box.width, height: box.height };
     const rawPan = {
       x: size.width / 2 - point.x * scale,
       y: size.height / 2 - point.y * scale,
@@ -1773,17 +2377,17 @@ export function createGraphView(options) {
   function isPathInViewport(path, { preferGroup = false } = {}) {
     const item = layoutItem(path, { preferGroup });
     if (!item) return false;
-    const rect = viewport.getBoundingClientRect();
-    const box = worldBoxToViewport(
+    const box = measureViewport();
+    const screen = worldBoxToViewport(
       { x: item.x, y: item.y, width: item.width, height: item.height },
       pan,
       scale,
     );
     return (
-      box.x < rect.width &&
-      box.x + box.width > 0 &&
-      box.y < rect.height &&
-      box.y + box.height > 0
+      screen.x < box.width &&
+      screen.x + screen.width > 0 &&
+      screen.y < box.height &&
+      screen.y + screen.height > 0
     );
   }
 
@@ -1822,12 +2426,12 @@ export function createGraphView(options) {
       safeFrame = SAFE_FRAME,
     } = {},
   ) {
-    const rect = viewport.getBoundingClientRect();
+    const viewBox = measureViewport();
     const plan = planSafeFrameCamera(
       box,
       pan,
       scale,
-      { width: rect.width, height: rect.height },
+      { width: viewBox.width, height: viewBox.height },
       safeFrame,
     );
     if (!plan.moved) return false;
@@ -1846,8 +2450,8 @@ export function createGraphView(options) {
    * @param {{ preferGroup?: boolean }} [options]
    */
   function layoutItem(path, { preferGroup = false } = {}) {
-    const group = layout.groups.find((entry) => entry.path === path);
-    const row = layout.rows.find((entry) => entry.node.path === path);
+    const group = groupByPath.get(path);
+    const row = rowByPath.get(path);
     if (group && (preferGroup || !row)) return groupItem(group);
     if (row) return rowItem(row);
     return null;
@@ -1910,7 +2514,7 @@ export function createGraphView(options) {
     if (!animate || !animationsEnabled()) {
       pan = { ...targetPan };
       scale = targetScale;
-      applyTransform();
+      commitCameraFrame({ instant: true });
       return;
     }
 
@@ -1928,7 +2532,7 @@ export function createGraphView(options) {
       if (t >= 1) {
         pan = { ...targetPan };
         scale = targetScale;
-        applyTransform();
+        commitCameraFrame();
         // Drop the animation class one frame after the final transform so the
         // stylesheet's manual 100 ms transform transition never re-fires from
         // the last tween frame and extends a 300 ms move to ~400 ms.
@@ -1943,7 +2547,7 @@ export function createGraphView(options) {
         y: start.y + (targetPan.y - start.y) * eased,
       };
       scale = start.scale + (targetScale - start.scale) * eased;
-      applyTransform();
+      commitCameraFrame();
       cameraFrame = requestAnimationFrame(step);
     };
     cameraFrame = requestAnimationFrame(step);
@@ -1958,7 +2562,7 @@ export function createGraphView(options) {
   function viewportRectOf(path) {
     const item = layoutItem(path, { preferGroup: true });
     if (!item) return null;
-    const rect = viewport.getBoundingClientRect();
+    const box = measureViewport();
     const geometry = viewportRectForItem(item, pan, scale);
     return {
       ...geometry,
@@ -1966,9 +2570,9 @@ export function createGraphView(options) {
       headerHeight: item.headerHeight * scale,
       visible:
         geometry.anchorX >= 0 &&
-        geometry.anchorX <= rect.width &&
+        geometry.anchorX <= box.width &&
         geometry.anchorY >= 0 &&
-        geometry.anchorY <= rect.height,
+        geometry.anchorY <= box.height,
     };
   }
 
@@ -2017,6 +2621,7 @@ export function createGraphView(options) {
   }
 
   function cancelCamera() {
+    cancelCameraApply();
     if (cameraFrame) {
       cancelAnimationFrame(cameraFrame);
       cameraFrame = 0;
@@ -2028,12 +2633,22 @@ export function createGraphView(options) {
    * Center a node and move DOM focus to its row or group header.
    * `moveCamera: false` leaves the camera alone, for callers that already ran
    * exactly one camera move (keyboard collapse/expand). Keyboard focus moves
-   * the camera only by the minimal reveal delta, never by centring.
+   * the camera only by the minimal reveal delta, never by centring. With
+   * culling, the target is pinned and materialized synchronously even when it
+   * is outside the current window (RKS-156).
    * @param {string} path
    * @param {{ moveCamera?: boolean }} [options]
    */
   function focusItem(path, { moveCamera = true } = {}) {
-    const element = elementFor(path);
+    if (!path) return false;
+    if (!groupByPath.has(path) && !rowOwnerByPath.has(path)) return false;
+    focusedPath = path;
+    setTabStop(path);
+    let element = elementFor(path);
+    if (!element) {
+      syncWindowNow({ structural: false });
+      element = elementFor(path);
+    }
     if (!element) return false;
     if (moveCamera) {
       revealPathsMinimally([{ path, preferGroup: false }], {
@@ -2057,18 +2672,642 @@ export function createGraphView(options) {
     dot.setAttribute("cy", String(edge.y1));
   }
 
+  /* ------------------------------------------------- virtualization window */
+
+  function edgeKeyOf(edge) {
+    return `${edge.from}\u0000${edge.childPath}`;
+  }
+
+  function edgeSignature(edge) {
+    return `${edge.x1},${edge.y1},${edge.x2},${edge.y2}`;
+  }
+
+  function matchesDragInfo(info, path, kind) {
+    if (!info) return false;
+    if (typeof info === "string") return info === path;
+    return info.path === path && (!info.kind || info.kind === kind);
+  }
+
+  function refreshEdgeElements() {
+    edgeElements = [...activeEdges.values()];
+  }
+
+  function trimPool(pool, limit, activePaths) {
+    if (pool.size <= limit) return;
+    for (const key of [...pool.keys()]) {
+      if (pool.size <= limit) break;
+      if (activePaths?.has(key)) continue;
+      pool.delete(key);
+    }
+  }
+
+  function applyEdgeState(entry) {
+    const active =
+      Boolean(selectedPath) && selectedAncestors.has(entry.childPath);
+    entry.path.classList.toggle("is-active", active);
+    entry.dot.classList.toggle("is-active", active);
+  }
+
+  function ensureEdgeEntry(edge, structural = false) {
+    const key = edgeKeyOf(edge);
+    let entry = edgePool.get(key);
+    const signature = edgeSignature(edge);
+    if (!entry) {
+      const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+      path.setAttribute("d", edgePathData(edge));
+      path.setAttribute("class", "edge");
+      path.dataset.childPath = edge.childPath;
+      path.dataset.fromPath = edge.from;
+      const dot = document.createElementNS("http://www.w3.org/2000/svg", "circle");
+      dot.setAttribute("cx", String(edge.x1));
+      dot.setAttribute("cy", String(edge.y1));
+      dot.setAttribute("r", "2.2");
+      dot.setAttribute("class", "edge-dot");
+      dot.dataset.childPath = edge.childPath;
+      entry = {
+        key,
+        path,
+        dot,
+        from: edge.from,
+        childPath: edge.childPath,
+        edge: { ...edge },
+        signature,
+      };
+      edgePool.set(key, entry);
+      edgeLayer.append(path, dot);
+      activeEdges.set(key, entry);
+      refreshEdgeElements();
+      applyEdgeState(entry);
+      return entry;
+    }
+    const active = activeEdges.has(key);
+    if (!active) {
+      edgeLayer.append(entry.path, entry.dot);
+      activeEdges.set(key, entry);
+      refreshEdgeElements();
+      applyEdgeState(entry);
+    }
+    if (structural || entry.signature !== signature) {
+      entry.edge = { ...edge };
+      entry.signature = signature;
+      applyEdgeGeometry(entry.path, entry.dot, edge);
+    }
+    return entry;
+  }
+
+  function deactivateEdge(key) {
+    const entry = activeEdges.get(key);
+    if (!entry) return;
+    entry.path.remove();
+    entry.dot.remove();
+    activeEdges.delete(key);
+    refreshEdgeElements();
+    trimPool(edgePool, EDGE_POOL_LIMIT, activeEdges);
+  }
+
+  function computePins() {
+    const cards = new Set();
+    const rows = new Set();
+    const addPath = (path) => {
+      if (!path) return;
+      if (groupByPath.has(path)) cards.add(path);
+      const owner = rowOwnerByPath.get(path);
+      if (owner) {
+        rows.add(path);
+        cards.add(owner);
+      }
+    };
+    for (const path of extraPins) addPath(path);
+    for (const path of transientPins) addPath(path);
+    for (const path of selectedPaths) addPath(path);
+    addPath(selectedPath);
+    addPath(tabStop);
+    addPath(focusedPath);
+    addPath(currentMatchPath);
+    if (editing) {
+      if (editing.kind === "rename") addPath(editing.path);
+      else if (editing.kind === "new" && groupByPath.has(editing.dir)) {
+        cards.add(editing.dir);
+      }
+    }
+    for (const path of dragState.sources) addPath(path);
+    if (dragState.target)
+      addPath(
+        typeof dragState.target === "string"
+          ? dragState.target
+          : dragState.target.path,
+      );
+    if (dragState.invalid)
+      addPath(
+        typeof dragState.invalid === "string"
+          ? dragState.invalid
+          : dragState.invalid.path,
+      );
+    return { cards, rows };
+  }
+
+  function cancelPendingWindowWork() {
+    windowSyncGeneration += 1;
+    if (pendingWindowFrame) {
+      cancelAnimationFrame(pendingWindowFrame);
+      pendingWindowFrame = 0;
+    }
+    pendingWindow = null;
+    if (windowSyncFrame) {
+      cancelAnimationFrame(windowSyncFrame);
+      windowSyncFrame = 0;
+    }
+  }
+
+  function updatePerfCounts() {
+    perfStats.instantiatedCards = groupElements.size;
+    perfStats.instantiatedRows = rowElements.size;
+    perfStats.instantiatedEdges = edgeElements.length;
+    perfStats.totalCards = layout.groups.length;
+    perfStats.totalRows = layout.rows.length;
+    perfStats.totalEdges = layout.edges.length;
+  }
+
+  function updateCardPosition(entry, group) {
+    const style = entry.element.style;
+    style.left = `${group.x}px`;
+    style.top = `${group.y}px`;
+    style.width = `${COLUMN_WIDTH}px`;
+    style.height = `${group.height}px`;
+  }
+
+  function cardSignatureOf(group) {
+    const note = noteFor(group);
+    let editingPart = "";
+    if (editing?.kind === "new" && editing.dir === group.path) {
+      editingPart = `new:${editing.value ?? ""}:${editing.error ?? ""}`;
+    } else if (
+      editing?.kind === "rename" &&
+      rowOwnerByPath.get(editing.path) === group.path
+    ) {
+      editingPart = `rename:${editing.path}:${editing.value ?? ""}:${editing.error ?? ""}`;
+    }
+    return [
+      group.path,
+      group.node?.name ?? "",
+      group.node?.kind ?? "",
+      group.depth,
+      group.folded ? 1 : 0,
+      group.total,
+      group.loading ? 1 : 0,
+      group.truncated ? 1 : 0,
+      group.heavyGuard ? 1 : 0,
+      group.moreCount,
+      group.rowCount,
+      density,
+      sortBy,
+      group.sizeInfo ? JSON.stringify(group.sizeInfo) : "",
+      showsMore(group) ? 1 : 0,
+      note
+        ? `${note.kind}|${note.text}|${note.total ?? ""}|${note.retry ? 1 : 0}|${note.loadAll ? 1 : 0}|${note.newFolder ? 1 : 0}`
+        : "",
+      editingPart,
+      group.rows.map((row) => rowSignatureOf(row, group)).join("\u0001"),
+    ].join("\u0002");
+  }
+
+  function rowSignatureOf(row, group) {
+    const node = row.node;
+    const editingPart =
+      editing?.kind === "rename" && editing.path === node.path
+        ? `e:${editing.value ?? ""}:${editing.error ?? ""}`
+        : "";
+    return [
+      node.path,
+      node.name,
+      node.kind,
+      node.isSymlink ? 1 : 0,
+      node.isPackage ? 1 : 0,
+      node.isHidden ? 1 : 0,
+      isPermissionError(node.error) ? 1 : 0,
+      node.name.endsWith(".icloud") ? 1 : 0,
+      row.expanded ? 1 : 0,
+      group.depth,
+      editingPart,
+    ].join("\u0003");
+  }
+
+  function applyRowStateClasses(element, row) {
+    const path = row.node.path;
+    const selected = selectedPaths.has(path);
+    element.classList.toggle("is-selected", selected);
+    element.classList.toggle("is-primary", path === selectedPath);
+    element.setAttribute("aria-selected", String(selected));
+    element.classList.toggle("is-expanded", Boolean(row.expanded));
+    element.classList.toggle("is-match", matchPaths.has(path));
+    element.classList.toggle(
+      "is-search-current",
+      Boolean(currentMatchPath) && path === currentMatchPath,
+    );
+    element.classList.toggle(
+      "is-dimmed",
+      Boolean(searchQuery) && !matchPaths.has(path),
+    );
+    element.classList.toggle("is-plan-source", planSources.has(path));
+    element.classList.toggle("is-plan-destination", planDestinations.has(path));
+    element.classList.toggle("is-dragging", dragState.sources.has(path));
+    element.classList.toggle(
+      "is-drop-target",
+      matchesDragInfo(dragState.target, path, "row"),
+    );
+    element.classList.toggle(
+      "is-drop-invalid",
+      matchesDragInfo(dragState.invalid, path, "row"),
+    );
+    element.tabIndex = path === tabStop ? 0 : -1;
+  }
+
+  function applyCardStateClasses(entry, group) {
+    const path = group.path;
+    const section = entry.element;
+    const selected = selectedPaths.has(path);
+    section.classList.toggle("is-selected", selected);
+    section.classList.toggle("is-primary", path === selectedPath);
+    section.classList.toggle("is-plan-source", planSources.has(path));
+    section.classList.toggle("is-plan-destination", planDestinations.has(path));
+    section.classList.toggle("is-dragging", dragState.sources.has(path));
+    section.classList.toggle(
+      "is-drop-target",
+      matchesDragInfo(dragState.target, path, "group"),
+    );
+    section.classList.toggle(
+      "is-drop-invalid",
+      matchesDragInfo(dragState.invalid, path, "group"),
+    );
+    if (entry.header) {
+      entry.header.setAttribute("aria-selected", String(selected));
+      entry.header.tabIndex = path === tabStop ? 0 : -1;
+    }
+  }
+
+  function getRowElement(row, group) {
+    const node = row.node;
+    const path = node.path;
+    const signature = rowSignatureOf(row, group);
+    let poolEntry = rowPool.get(path);
+    let element;
+    if (poolEntry && poolEntry.signature === signature) {
+      element = poolEntry.element;
+    } else {
+      if (poolEntry?.element) releaseIconOwner(poolEntry.element);
+      element = createRowElement(row, group);
+      poolEntry = { element, signature };
+      rowPool.set(path, poolEntry);
+    }
+    const wasActive = rowElements.get(path) === element;
+    rowElements.set(path, element);
+    applyRowStateClasses(element, row);
+    if (!wasActive) {
+      const image = element.querySelector(".node-icon");
+      if (image) requestIcon(path, image, node.kind === "folder");
+    }
+    trimPool(rowPool, ROW_POOL_LIMIT, rowElements);
+    return element;
+  }
+
+  function syncCardRegion(entry, group, rowIndices) {
+    const count = group.folded ? 0 : group.rows.length;
+    const allRowsVisible = !group.folded && rowIndices.length === count;
+    const regionKey = allRowsVisible
+      ? `all|${density}|${count}`
+      : `${density}|${count}|${rowIndices.join(",")}`;
+    if (entry.regionSignature === regionKey) return;
+    const previousRowPaths = new Set();
+    for (const node of entry.regionNodes) {
+      if (node.dataset?.path) previousRowPaths.add(node.dataset.path);
+      node.remove();
+    }
+    entry.regionNodes = [];
+    entry.rowPaths = new Set();
+    entry.regionSignature = regionKey;
+    if (group.folded) {
+      for (const path of previousRowPaths) {
+        const element = rowElements.get(path);
+        if (element) {
+          rowElements.delete(path);
+          releaseIconOwner(element);
+        }
+      }
+      return;
+    }
+    const metrics = densityMetrics(density);
+    const rowHeight = metrics.rowHeight || ROW_HEIGHT;
+    const nodes = [];
+    let cursor = 0;
+    for (const index of rowIndices) {
+      if (index < 0 || index >= group.rows.length) continue;
+      if (index > cursor) {
+        const spacer = document.createElement("div");
+        spacer.className = "row-spacer";
+        spacer.setAttribute("aria-hidden", "true");
+        spacer.style.height = `${(index - cursor) * rowHeight}px`;
+        nodes.push(spacer);
+      }
+      const row = group.rows[index];
+      const element = getRowElement(row, group);
+      nodes.push(element);
+      entry.rowPaths.add(row.node.path);
+      cursor = index + 1;
+    }
+    if (cursor < group.rows.length) {
+      const spacer = document.createElement("div");
+      spacer.className = "row-spacer";
+      spacer.setAttribute("aria-hidden", "true");
+      spacer.style.height = `${(group.rows.length - cursor) * rowHeight}px`;
+      nodes.push(spacer);
+    }
+    const anchor = entry.trailing[0] ?? null;
+    for (const node of nodes) {
+      if (anchor) entry.body.insertBefore(node, anchor);
+      else entry.body.appendChild(node);
+    }
+    entry.regionNodes = nodes;
+    for (const path of previousRowPaths) {
+      if (entry.rowPaths.has(path)) continue;
+      const element = rowElements.get(path);
+      if (element) {
+        rowElements.delete(path);
+        releaseIconOwner(element);
+      }
+    }
+  }
+
+  function createCardEntry(group) {
+    const section = document.createElement("section");
+    section.className = "dir-group";
+    section.setAttribute("role", "group");
+    section.setAttribute(
+      "aria-label",
+      `${group.node.name}, ${group.total} ${group.total === 1 ? "item" : "items"}`,
+    );
+    if (group.folded) section.classList.add("is-folded");
+    section.dataset.path = group.path;
+    section.dataset.dropPath = group.path;
+    section.style.width = `${COLUMN_WIDTH}px`;
+    section.addEventListener("contextmenu", (event) => {
+      if (event.target.closest(".file-row")) return;
+      event.preventDefault();
+      event.stopPropagation();
+      onContextMenu?.(group.path, event);
+    });
+    const header = buildCardHeader(group);
+    const body = document.createElement("div");
+    body.className = "dir-group__body";
+    body.setAttribute("role", "group");
+    section.append(header, body);
+    const trailing = [];
+    if (showsMore(group)) trailing.push(buildMoreElement(group));
+    if (editing?.kind === "new" && editing.dir === group.path) {
+      trailing.push(buildNewFolderRow(group));
+    }
+    const note = noteFor(group);
+    if (note) trailing.push(buildNoteElement(note, group));
+    for (const element of trailing) body.appendChild(element);
+    const entry = {
+      element: section,
+      header,
+      body,
+      trailing,
+      regionNodes: [],
+      rowPaths: new Set(),
+      regionSignature: "",
+      signature: cardSignatureOf(group),
+    };
+    return entry;
+  }
+
+  function ensureCard(group, structural) {
+    const path = group.path;
+    const signature = cardSignatureOf(group);
+    let entry = cardPool.get(path);
+    const active = Boolean(entry && groupElements.get(path) === entry.element);
+    if (entry && entry.signature === signature) {
+      if (!active) {
+        groupElements.set(path, entry.element);
+        groupsLayer.appendChild(entry.element);
+        applyCardStateClasses(entry, group);
+        const image = entry.header?.querySelector(".node-icon");
+        if (image) requestIcon(path, image, true);
+        entry.regionSignature = "";
+        updateCardPosition(entry, group);
+      } else if (structural) {
+        updateCardPosition(entry, group);
+      }
+      return entry;
+    }
+    if (entry) {
+      if (active) deactivateCard(path);
+      else releaseIconOwner(entry.element);
+      if (cardPool.get(path) === entry) cardPool.delete(path);
+    }
+    entry = createCardEntry(group);
+    cardPool.set(path, entry);
+    groupElements.set(path, entry.element);
+    groupsLayer.appendChild(entry.element);
+    applyCardStateClasses(entry, group);
+    updateCardPosition(entry, group);
+    const image = entry.header?.querySelector(".node-icon");
+    if (image) requestIcon(path, image, true);
+    trimPool(cardPool, CARD_POOL_LIMIT, groupElements);
+    return entry;
+  }
+
+  function deactivateCard(path) {
+    const entry = cardPool.get(path);
+    if (!entry) {
+      groupElements.delete(path);
+      return;
+    }
+    if (entry.element.isConnected) entry.element.remove();
+    for (const node of entry.regionNodes) {
+      if (node.dataset?.path) {
+        if (rowElements.get(node.dataset.path) === node) {
+          rowElements.delete(node.dataset.path);
+        }
+        releaseIconOwner(node);
+      }
+      node.remove();
+    }
+    entry.regionNodes = [];
+    entry.rowPaths = new Set();
+    entry.regionSignature = "";
+    releaseIconOwner(entry.header ?? entry.element);
+    if (groupElements.get(path) === entry.element) groupElements.delete(path);
+    trimPool(cardPool, CARD_POOL_LIMIT, groupElements);
+  }
+
+  function materializeCard(group, rowIndices, structural) {
+    const entry = ensureCard(group, structural);
+    if (!entry) return;
+    syncCardRegion(entry, group, rowIndices);
+    const edge = edgeByChildPath.get(group.path);
+    if (edge) ensureEdgeEntry(edge, structural);
+  }
+
+  function processPendingWindowChunk(pending) {
+    if (!pending || pending.generation !== windowSyncGeneration) return;
+    pendingWindowFrame = 0;
+    const started = performance.now();
+    while (
+      pending.index < pending.groups.length &&
+      performance.now() - started < WINDOW_CHUNK_MS
+    ) {
+      const group = pending.groups[pending.index];
+      pending.index += 1;
+      const indices = pending.visibleRows.get(group.path) ?? [];
+      materializeCard(group, indices, pending.structural);
+    }
+    updatePerfCounts();
+    if (pending.index < pending.groups.length) {
+      pendingWindowFrame = requestAnimationFrame(() => {
+        processPendingWindowChunk(pending);
+      });
+    } else if (pendingWindow === pending) {
+      pendingWindow = null;
+    }
+  }
+
+  /**
+   * Synchronize the instantiated DOM window with the current camera, layout,
+   * and pinned state. Structural renders pass `structural: true` so card
+   * signatures/positions and edge geometry are revalidated; camera frames pass
+   * `false` and only instantiate/cull around the new viewport window.
+   */
+  function syncWindowNow({ structural = false } = {}) {
+    const started = performance.now();
+    cancelPendingWindowWork();
+    if (layout.groups.length === 0) {
+      for (const path of [...groupElements.keys()]) deactivateCard(path);
+      for (const key of [...activeEdges.keys()]) deactivateEdge(key);
+      updatePerfCounts();
+      perfStats.windowSyncMs = Number((performance.now() - started).toFixed(2));
+      perfStats.lastSyncAt = performance.now();
+      return;
+    }
+    const box = measureViewport();
+    const windowBox = cullWorldWindow({ pan, scale }, box, CULL_OVERSCAN);
+    const pins = computePins();
+    const metrics = densityMetrics(density);
+    const candidates = cardIndex
+      ? queryCardIndex(cardIndex, windowBox)
+      : layout.groups;
+    const visibleCards = selectVisibleCards(layout.groups, windowBox, {
+      pinnedCards: pins.cards,
+      maxCards: MAX_CARDS,
+      candidates,
+    });
+    const visibleRows = selectVisibleRows(visibleCards, windowBox, {
+      pinnedRows: pins.rows,
+      maxRows: MAX_ROWS,
+      metrics,
+    });
+    const desiredGroups = new Map(visibleCards.map((group) => [group.path, group]));
+
+    // Cull cards that left the window (including their rows) and edges whose
+    // child card is no longer instantiated.
+    for (const path of [...groupElements.keys()]) {
+      if (!desiredGroups.has(path)) deactivateCard(path);
+    }
+    for (const key of [...activeEdges.keys()]) {
+      const entry = activeEdges.get(key);
+      if (!entry || !desiredGroups.has(entry.childPath)) deactivateEdge(key);
+    }
+
+    // Existing active cards: revalidate content/positions on structural
+    // renders; on camera frames only sync the row window of tall cards.
+    if (structural) {
+      for (const group of visibleCards) {
+        if (!groupElements.has(group.path)) continue;
+        materializeCard(group, visibleRows.get(group.path) ?? [], true);
+      }
+    } else {
+      for (const group of visibleCards) {
+        const entry = cardPool.get(group.path);
+        if (!entry || groupElements.get(group.path) !== entry.element) continue;
+        syncCardRegion(entry, group, visibleRows.get(group.path) ?? []);
+      }
+    }
+
+    // New cards: pinned targets first, then the rest in layout order. Small
+    // windows materialize synchronously; large ones are chunked across frames.
+    const newGroups = [];
+    const pinnedNew = [];
+    for (const group of visibleCards) {
+      if (groupElements.has(group.path)) continue;
+      if (pins.cards.has(group.path)) pinnedNew.push(group);
+      else newGroups.push(group);
+    }
+    const queue = [...pinnedNew, ...newGroups];
+    const generation = windowSyncGeneration;
+    if (queue.length <= 32) {
+      for (const group of queue) {
+        materializeCard(group, visibleRows.get(group.path) ?? [], structural);
+      }
+    } else {
+      // Materialize every pinned card synchronously so focus/selection/search
+      // targets exist before this call returns; then slice the rest.
+      for (const group of pinnedNew) {
+        materializeCard(group, visibleRows.get(group.path) ?? [], structural);
+      }
+      const pending = {
+        generation,
+        structural,
+        groups: newGroups,
+        visibleRows,
+        index: 0,
+      };
+      pendingWindow = pending;
+      const sliceStart = performance.now();
+      while (
+        pending.index < pending.groups.length &&
+        performance.now() - sliceStart < WINDOW_CHUNK_MS
+      ) {
+        const group = pending.groups[pending.index];
+        pending.index += 1;
+        materializeCard(group, visibleRows.get(group.path) ?? [], structural);
+      }
+      if (pending.index < pending.groups.length) {
+        pendingWindowFrame = requestAnimationFrame(() => {
+          processPendingWindowChunk(pending);
+        });
+      } else {
+        pendingWindow = null;
+      }
+    }
+    updatePerfCounts();
+    perfStats.windowSyncMs = Math.round((performance.now() - started) * 100) / 100;
+    perfStats.lastSyncAt = performance.now();
+  }
+
+  function deactivateAllElements() {
+    for (const path of [...groupElements.keys()]) deactivateCard(path);
+    for (const key of [...activeEdges.keys()]) deactivateEdge(key);
+    edgeElements = [];
+    activeEdges.clear();
+    edgeLayer.replaceChildren();
+    rowElements.clear();
+    groupElements.clear();
+  }
+
   function render(tree, renderOptions = {}) {
+    const renderStart = performance.now();
     cancelEdgeAnimations();
     if (renderOptions.anchorPath || renderOptions.animate === true) {
       cancelCamera();
     }
+    refreshViewportBox();
     const previousLayout = layout;
     density = normalizeDensity(renderOptions.density ?? density);
-    const viewportRect = viewport.getBoundingClientRect();
+    const layoutStart = performance.now();
     const computed = computeLayout(tree, renderOptions.editing ?? null, {
       viewport: {
-        width: viewportRect.width || DEFAULT_VIEWPORT.width,
-        height: viewportRect.height || DEFAULT_VIEWPORT.height,
+        width: viewportBox.width || DEFAULT_VIEWPORT.width,
+        height: viewportBox.height || DEFAULT_VIEWPORT.height,
       },
       density,
     });
@@ -2076,6 +3315,7 @@ export function createGraphView(options) {
       anchorPath: renderOptions.anchorPath ?? null,
       density,
     });
+    perfStats.layoutMs = Number((performance.now() - layoutStart).toFixed(2));
     const previousPaths = new Set(
       previousLayout.groups.map((group) => group.path),
     );
@@ -2083,6 +3323,15 @@ export function createGraphView(options) {
       .filter((group) => !previousPaths.has(group.path))
       .map((group) => group.path);
     layout = nextLayout;
+    groupByPath = new Map(nextLayout.groups.map((group) => [group.path, group]));
+    rowByPath = new Map();
+    rowOwnerByPath = new Map();
+    for (const row of nextLayout.rows) {
+      rowByPath.set(row.node.path, row);
+      rowOwnerByPath.set(row.node.path, row.dir);
+    }
+    edgeByChildPath = new Map(nextLayout.edges.map((edge) => [edge.childPath, edge]));
+    cardIndex = buildCardIndex(nextLayout.groups);
     // A structural rerender replaces any inline editor; mark the old input so
     // its blur handler does not turn the rebuild into an accidental commit.
     for (const input of groupsLayer.querySelectorAll(".inline-editor")) {
@@ -2105,6 +3354,13 @@ export function createGraphView(options) {
       currentMatchPath = renderOptions.currentMatch;
     }
     tabStop = renderOptions.tabStop ?? tabStop;
+    if (Array.isArray(renderOptions.pins)) {
+      extraPins.clear();
+      for (const path of renderOptions.pins) if (path) extraPins.add(path);
+    } else if (renderOptions.pins instanceof Set) {
+      extraPins.clear();
+      for (const path of renderOptions.pins) if (path) extraPins.add(path);
+    }
 
     const layoutMinX = layout.minX ?? 0;
     const layoutMinY = layout.minY ?? 0;
@@ -2121,55 +3377,22 @@ export function createGraphView(options) {
       `${layoutMinX} ${layoutMinY} ${layoutWidth} ${layoutHeight}`,
     );
 
-    rowElements.clear();
-    groupElements.clear();
-
-    const groupFragment = document.createDocumentFragment();
-    for (const group of layout.groups) {
-      const element = buildGroupElement(group);
-      groupElements.set(group.path, element);
-      groupFragment.appendChild(element);
-    }
-    groupsLayer.replaceChildren(groupFragment);
-
-    const edgeFragment = document.createDocumentFragment();
-    edgeElements = [];
-    for (const edge of layout.edges) {
-      const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
-      path.setAttribute("d", edgePathData(edge));
-      path.setAttribute("class", "edge");
-      path.dataset.childPath = edge.childPath;
-      path.dataset.fromPath = edge.from;
-
-      const dot = document.createElementNS("http://www.w3.org/2000/svg", "circle");
-      dot.setAttribute("cx", String(edge.x1));
-      dot.setAttribute("cy", String(edge.y1));
-      dot.setAttribute("r", "2.2");
-      dot.setAttribute("class", "edge-dot");
-      dot.dataset.childPath = edge.childPath;
-
-      edgeFragment.appendChild(path);
-      edgeFragment.appendChild(dot);
-      edgeElements.push({
-        path,
-        dot,
-        from: edge.from,
-        childPath: edge.childPath,
-        edge: { ...edge },
-      });
-    }
-    edgeLayer.replaceChildren(edgeFragment);
-
+    const persistedCardPaths = new Set(groupElements.keys());
+    const persistedEdgeKeys = new Set(activeEdges.keys());
+    syncWindowNow({ structural: true });
     applySelection(selectedPaths, selectedPath, selectedAncestors);
     applySearch(searchQuery, matchPaths, currentMatchPath);
     applyPlanHighlight();
     applyTabStop();
-    applyTransform();
+    applyTransformNow();
+    updatePerfCounts();
     if (renderOptions.animate === true) {
-      animateGroups(previousLayout);
-      animateEdges(previousLayout);
+      animateGroups(previousLayout, persistedCardPaths);
+      animateEdges(previousLayout, persistedEdgeKeys);
     }
     onSceneChange?.();
+    perfStats.renderMs = Number((performance.now() - renderStart).toFixed(2));
+    perfStats.lastRenderAt = performance.now();
     return { addedGroupPaths };
   }
 
@@ -2179,7 +3402,7 @@ export function createGraphView(options) {
    * watcher patches, fit, and search-chain loads stay instant.
    * @param {{ groups: any[] }} previousLayout
    */
-  function animateGroups(previousLayout) {
+  function animateGroups(previousLayout, persistedCardPaths = null) {
     const previous = new Map(
       (previousLayout?.groups ?? []).map((group) => [group.path, group]),
     );
@@ -2200,6 +3423,7 @@ export function createGraphView(options) {
         );
         continue;
       }
+      if (persistedCardPaths && !persistedCardPaths.has(group.path)) continue;
       const dx = old.x - group.x;
       const dy = old.y - group.y;
       const heightChanged = Math.abs((old.height ?? 0) - group.height) > 0.5;
@@ -2224,7 +3448,7 @@ export function createGraphView(options) {
    * fade in with their cards; reduced motion leaves them at final coordinates.
    * @param {{ edges?: any[] }} previousLayout
    */
-  function animateEdges(previousLayout) {
+  function animateEdges(previousLayout, persistedEdgeKeys = null) {
     if (!animationsEnabled()) return;
     if ((previousLayout?.groups?.length ?? 0) === 0) return;
     const previousEdges = new Map(
@@ -2249,6 +3473,7 @@ export function createGraphView(options) {
         );
         continue;
       }
+      if (persistedEdgeKeys && !persistedEdgeKeys.has(key)) continue;
       const target = entry.edge;
       if (
         Math.abs(old.x1 - target.x1) < 0.5 &&
@@ -2318,21 +3543,7 @@ export function createGraphView(options) {
     return !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
   }
 
-  function buildGroupElement(group) {
-    const section = document.createElement("section");
-    section.className = "dir-group";
-    section.setAttribute("role", "group");
-    section.setAttribute(
-      "aria-label",
-      `${group.node.name}, ${group.total} ${group.total === 1 ? "item" : "items"}`,
-    );
-    if (group.folded) section.classList.add("is-folded");
-    section.dataset.path = group.path;
-    section.dataset.dropPath = group.path;
-    section.style.left = `${group.x}px`;
-    section.style.top = `${group.y}px`;
-    section.style.width = `${COLUMN_WIDTH}px`;
-
+  function buildCardHeader(group) {
     const header = document.createElement("header");
     header.className = "dir-group__header";
     header.dataset.path = group.path;
@@ -2356,7 +3567,6 @@ export function createGraphView(options) {
     icon.draggable = false;
     icon.width = 14;
     icon.height = 14;
-    requestIcon(group.path, icon, true);
     // Rename is edited on the folder's row (see buildRowElement); a group
     // header editor here would put a second input on the same path and the
     // pair would cancel each other through their blur handlers.
@@ -2414,29 +3624,7 @@ export function createGraphView(options) {
       event.stopPropagation();
       onContextMenu?.(group.path, event);
     });
-    section.addEventListener("contextmenu", (event) => {
-      if (event.target.closest(".file-row")) return;
-      event.preventDefault();
-      onContextMenu?.(group.path, event);
-    });
-
-    section.appendChild(header);
-
-    const body = document.createElement("div");
-    body.className = "dir-group__body";
-    body.setAttribute("role", "group");
-    for (const row of group.rows) body.appendChild(buildRowElement(row, group));
-    if (showsMore(group)) body.appendChild(buildMoreElement(group));
-    if (editing?.kind === "new" && editing.dir === group.path) {
-      body.appendChild(buildNewFolderRow(group));
-    }
-    const note = noteFor(group);
-    if (note) body.appendChild(buildNoteElement(note, group));
-    section.appendChild(body);
-
-    if (selectedPaths.has(group.path)) section.classList.add("is-selected");
-    if (group.path === selectedPath) section.classList.add("is-primary");
-    return section;
+    return header;
   }
 
   /**
@@ -2535,7 +3723,7 @@ export function createGraphView(options) {
     return row;
   }
 
-  function buildRowElement(row, group) {
+  function createRowElement(row, group) {
     const node = row.node;
     const element = document.createElement("div");
     element.className = "file-row";
@@ -2562,7 +3750,6 @@ export function createGraphView(options) {
     image.draggable = false;
     image.width = 14;
     image.height = 14;
-    requestIcon(node.path, image, node.kind === "folder");
     if (editing?.kind === "rename" && editing.path === node.path) {
       lead.append(
         image,
@@ -2617,9 +3804,6 @@ export function createGraphView(options) {
       onContextMenu?.(node.path, event);
     });
 
-    rowElements.set(node.path, element);
-    if (selectedPaths.has(node.path)) element.classList.add("is-selected");
-    if (node.path === selectedPath) element.classList.add("is-primary");
     return element;
   }
 
@@ -2778,25 +3962,37 @@ export function createGraphView(options) {
    * selection or the root header takes over.
    */
   function applyTabStop() {
-    if (!tabStop || (!rowElements.has(tabStop) && !groupElements.has(tabStop))) {
-      tabStop = selectedPath && rowElements.has(selectedPath)
-        ? selectedPath
-        : groupElements.keys().next().value ?? rowElements.keys().next().value ?? null;
+    const inLayout = (path) =>
+      Boolean(
+        path && (groupByPath.has(path) || rowOwnerByPath.has(path)),
+      );
+    if (!tabStop || !inLayout(tabStop)) {
+      tabStop =
+        selectedPath && inLayout(selectedPath)
+          ? selectedPath
+          : layout.groups[0]?.path ?? layout.rows[0]?.node.path ?? null;
     }
     for (const [path, element] of rowElements) {
       element.tabIndex = path === tabStop ? 0 : -1;
     }
     for (const [path, element] of groupElements) {
-      const header = element.querySelector(".dir-group__header");
+      const header =
+        element.querySelector(".dir-group__header") ?? element.firstElementChild;
       if (header) header.tabIndex = path === tabStop ? 0 : -1;
     }
   }
 
   function setTabStop(path) {
     if (!path) return;
-    if (!rowElements.has(path) && !groupElements.has(path)) return;
+    if (!groupByPath.has(path) && !rowOwnerByPath.has(path)) return;
     tabStop = path;
     applyTabStop();
+    if (!rowElements.has(path) && !groupElements.has(path)) {
+      // A keyboard stop outside the current culling window must still be
+      // focusable: instantiate it synchronously (pinned by tabStop).
+      syncWindowNow({ structural: false });
+      applyTabStop();
+    }
   }
 
   function elementFor(path) {
@@ -2814,24 +4010,44 @@ export function createGraphView(options) {
       paths instanceof Set ? new Set(paths) : new Set(paths ?? []);
     selectedPath = primary ?? null;
     selectedAncestors = ancestors instanceof Set ? ancestors : new Set(ancestors ?? []);
-    for (const [rowPath, element] of rowElements) {
-      const selected = selectedPaths.has(rowPath);
-      element.classList.toggle("is-selected", selected);
-      element.classList.toggle("is-primary", rowPath === selectedPath);
-      element.setAttribute("aria-selected", String(selected));
+    for (const element of rowElements.values()) {
+      const row = rowByPath.get(element.dataset.path);
+      if (row) applyRowStateClasses(element, row);
     }
     for (const [groupPath, element] of groupElements) {
-      const selected = selectedPaths.has(groupPath);
-      element.classList.toggle("is-selected", selected);
-      element.classList.toggle("is-primary", groupPath === selectedPath);
-      element
-        .querySelector(".dir-group__header")
-        ?.setAttribute("aria-selected", String(selected));
+      const entry = cardPool.get(groupPath);
+      const group = groupByPath.get(groupPath);
+      if (entry && group) applyCardStateClasses(entry, group);
+      else {
+        const selected = selectedPaths.has(groupPath);
+        element.classList.toggle("is-selected", selected);
+        element.classList.toggle("is-primary", groupPath === selectedPath);
+        element
+          .querySelector(".dir-group__header")
+          ?.setAttribute("aria-selected", String(selected));
+      }
     }
     for (const edge of edgeElements) {
-      const active = Boolean(selectedPath) && selectedAncestors.has(edge.childPath);
-      edge.path.classList.toggle("is-active", active);
-      edge.dot.classList.toggle("is-active", active);
+      applyEdgeState(edge);
+    }
+    const pins = computePins();
+    let needsSync = false;
+    for (const cardPath of pins.cards) {
+      if (!groupElements.has(cardPath)) {
+        needsSync = true;
+        break;
+      }
+    }
+    if (!needsSync) {
+      for (const rowPath of pins.rows) {
+        if (!rowElements.has(rowPath)) {
+          needsSync = true;
+          break;
+        }
+      }
+    }
+    if (needsSync && layout.groups.length > 0) {
+      syncWindowNow({ structural: false });
     }
     onSceneChange?.();
   }
@@ -2875,9 +4091,94 @@ export function createGraphView(options) {
     }
   }
 
+  /**
+   * Reapply internal drag source/target classes after window churn (RKS-156).
+   * `state.target` / `state.invalid` are `{ path, kind }` so a folder's row and
+   * its card (which share a path) can be styled independently.
+   */
+  function setDragState(state) {
+    dragState = {
+      sources: new Set(state?.sources ?? []),
+      target: state?.target ?? null,
+      invalid: state?.invalid ?? null,
+    };
+    for (const [path, element] of rowElements) {
+      const row = rowByPath.get(path);
+      if (row) applyRowStateClasses(element, row);
+      else {
+        element.classList.toggle("is-dragging", dragState.sources.has(path));
+        element.classList.toggle(
+          "is-drop-target",
+          matchesDragInfo(dragState.target, path, "row"),
+        );
+        element.classList.toggle(
+          "is-drop-invalid",
+          matchesDragInfo(dragState.invalid, path, "row"),
+        );
+      }
+    }
+    for (const [path, entry] of cardPool) {
+      if (!groupElements.has(path)) continue;
+      const group = groupByPath.get(path);
+      if (group) applyCardStateClasses(entry, group);
+    }
+    // Newly pinned drag source/target rows are materialized on the next sync;
+    // when idle, ensure the source row stays instantiated while dragging.
+    const pins = computePins();
+    let needsSync = false;
+    for (const path of pins.cards) {
+      if (!groupElements.has(path)) {
+        needsSync = true;
+        break;
+      }
+    }
+    if (!needsSync) {
+      for (const path of pins.rows) {
+        if (!rowElements.has(path)) {
+          needsSync = true;
+          break;
+        }
+      }
+    }
+    if (needsSync && layout.groups.length > 0) {
+      syncWindowNow({ structural: false });
+    }
+  }
+
+  const transientPins = new Set();
+
+  /**
+   * Make one layout path's DOM element active on demand (used by focus helpers
+   * and the context menu) even when it is outside the culling window.
+   */
+  function ensureElement(path) {
+    if (!path) return null;
+    if (!groupByPath.has(path) && !rowOwnerByPath.has(path)) return null;
+    if (!elementFor(path)) {
+      transientPins.add(path);
+      try {
+        syncWindowNow({ structural: false });
+      } finally {
+        transientPins.delete(path);
+      }
+    }
+    return elementFor(path);
+  }
+
   function clear() {
     cancelCamera();
     cancelEdgeAnimations();
+    cancelPendingWindowWork();
+    const activeCards = [...groupElements.keys()];
+    for (const path of activeCards) deactivateCard(path);
+    for (const key of [...activeEdges.keys()]) deactivateEdge(key);
+    cardPool.clear();
+    rowPool.clear();
+    edgePool.clear();
+    rowElements.clear();
+    groupElements.clear();
+    activeEdges.clear();
+    edgeElements = [];
     layout = {
       width: 0,
       height: 0,
@@ -2887,17 +4188,46 @@ export function createGraphView(options) {
       rows: [],
       edges: [],
     };
-    rowElements.clear();
-    groupElements.clear();
-    edgeElements = [];
+    groupByPath = new Map();
+    rowByPath = new Map();
+    rowOwnerByPath = new Map();
+    edgeByChildPath = new Map();
+    cardIndex = null;
     matchPaths = new Set();
     searchQuery = "";
     currentMatchPath = null;
     planSources = new Set();
     planDestinations = new Set();
+    extraPins.clear();
+    transientPins.clear();
+    focusedPath = null;
+    dragState = { sources: new Set(), target: null, invalid: null };
     groupsLayer.replaceChildren();
     edgeLayer.replaceChildren();
+    updatePerfCounts();
     onSceneChange?.();
+  }
+
+  function onGroupsFocusIn(event) {
+    const target = event.target;
+    if (!(target instanceof Element)) return;
+    const item = target.closest(
+      ".file-row, .dir-group__header, .group-more, .dir-group__fold, .group-note__action",
+    );
+    if (!item || !groupsLayer.contains(item)) return;
+    const group = item.closest(".dir-group");
+    const path =
+      item.dataset?.path ??
+      (item.classList.contains("file-row")
+        ? item.dataset.path
+        : group?.dataset.path);
+    if (path) focusedPath = path;
+  }
+
+  function onGroupsFocusOut() {
+    setTimeout(() => {
+      if (!groupsLayer.contains(document.activeElement)) focusedPath = null;
+    }, 0);
   }
 
   viewport.addEventListener("pointerdown", onPointerDown);
@@ -2905,6 +4235,18 @@ export function createGraphView(options) {
   viewport.addEventListener("pointerup", onPointerUp);
   viewport.addEventListener("pointercancel", onPointerUp);
   viewport.addEventListener("wheel", onWheel, { passive: false });
+  groupsLayer.addEventListener("focusin", onGroupsFocusIn);
+  groupsLayer.addEventListener("focusout", onGroupsFocusOut);
+  refreshViewportBox();
+  if (typeof ResizeObserver === "function") {
+    viewportResizeObserver = new ResizeObserver(() => {
+      refreshViewportBox();
+      if (layout.groups.length > 0) {
+        scheduleCameraApply();
+      }
+    });
+    viewportResizeObserver.observe(viewport);
+  }
 
   return {
     render,
@@ -2927,19 +4269,38 @@ export function createGraphView(options) {
     applySelection,
     applySearch,
     setPlanHighlight,
+    setDragState,
+    ensureElement,
+    setPins(paths) {
+      extraPins.clear();
+      for (const path of paths ?? []) if (path) extraPins.add(path);
+      if (layout.groups.length > 0) syncWindowNow({ structural: false });
+    },
+    getPerfStats: () => ({
+      ...perfStats,
+      pendingCards: pendingWindow
+        ? Math.max(0, pendingWindow.groups.length - pendingWindow.index)
+        : 0,
+    }),
     requestIcon,
     getZoom: () => scale,
     getCamera: () => ({ pan: { ...pan }, scale }),
     getBounds: () => layoutBounds(),
-    hasPath: (path) => rowElements.has(path) || groupElements.has(path),
+    hasPath: (path) =>
+      groupByPath.has(path) || rowOwnerByPath.has(path),
     destroy() {
       cancelCamera();
       cancelEdgeAnimations();
+      cancelPendingWindowWork();
+      viewportResizeObserver?.disconnect();
+      viewportResizeObserver = null;
       viewport.removeEventListener("pointerdown", onPointerDown);
       viewport.removeEventListener("pointermove", onPointerMove);
       viewport.removeEventListener("pointerup", onPointerUp);
       viewport.removeEventListener("pointercancel", onPointerUp);
       viewport.removeEventListener("wheel", onWheel);
+      groupsLayer.removeEventListener("focusin", onGroupsFocusIn);
+      groupsLayer.removeEventListener("focusout", onGroupsFocusOut);
     },
   };
 }

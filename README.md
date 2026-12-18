@@ -269,8 +269,11 @@ FoldGraph is four layers, with a single command boundary between the UI and the 
    `store.js`, computes the focus-centred, flanked Map v2 layout in `graph.js` (pure
    `computeLayout` + anchored `reconcileLayout` + camera plans), tracks the last rendered preview
    signature in `app.js` so selection disclosure matches the DOM, and calls only named Tauri
-   commands through `window.__TAURI__.core.invoke`. It receives no path or filesystem API and does
-   no I/O.
+   commands through `window.__TAURI__.core.invoke`. Layout stays a pure full-tree function while
+   the DOM is virtualized: viewport culling, keyed element pools, row windowing with explicit
+   spacers, and pinned focus/selection targets keep the canvas large-tree fluent (RKS-156,
+   [decision 0004](docs/decisions/0004-performance-budgets-and-culling.md)). It receives no path
+   or filesystem API and does no I/O.
 2. **Command surface (`src-tauri/src/commands.rs`)** — one `#[tauri::command]` per operation,
    thin wrappers that validate arguments and delegate to the managed `AppState`
    (`src-tauri/src/state.rs`).
@@ -402,7 +405,8 @@ APPLE_SIGNING_IDENTITY="-" cargo tauri build --bundles app   # macOS app only; s
 Run the pure renderer regression suites from the repository root — `test:layout` (layout/camera
 contract), `test:navigation` (shortcuts, palette, minimap), `test:insight` (sort comparators,
 unknown-size ordering, cache invalidation, formatting), `test:design` (density metrics/compact
-layout, truncation, ARIA shortcut mapping, raw-pixel token audit), and `test:contrast` (WCAG AA
+layout, truncation, ARIA shortcut mapping, raw-pixel token audit), `test:perf` (pure culling
+window math, row windows, caps, pinning and DOM-bound invariants), and `test:contrast` (WCAG AA
 token-pair audit in both light and dark themes):
 
 ```bash
@@ -410,16 +414,50 @@ npm run test:layout
 npm run test:navigation
 npm run test:insight
 npm run test:design
+npm run test:perf
 npm run test:contrast
 ```
 
 Tests create temporary trees only; they never touch real user folders. The renderer has no
 separate lint/build step because it is plain ES modules served as-is.
 
+### Performance benchmark and dev HUD
+
+`scripts/perf-bench.mjs` (RKS-156) measures the large-tree budgets against the real `src/`
+modules in headless Chromium with an in-memory fake Tauri bus: a flat 1,000-child open root,
+500 / 1,000 / 2,000 / ~10,000-node trees, a 100-child folder, a 10-level chain, and a 2,000-item
+listing. It reports root-open → first content, Load all, layout CPU for 5,000 cards, steady
+pan/zoom and 0.25× overview frame times (p50/p95/average fps/dropped), wheel/Fit transition,
+search → reveal, 100-child expand/collapse (settled paint + Long Tasks), row windowing, JS heap,
+DOM element count, and `getPerfStats()`. Results print as JSON + a budget table and are written to
+the gitignored `perf-report.json`. Budget constants live in `BUDGETS` at the top of the script (and
+are documented in [`docs/decisions/0004-performance-budgets-and-culling.md`](docs/decisions/0004-performance-budgets-and-culling.md)):
+
+```bash
+# Full local suite (Playwright is an optional peer; nothing is installed in this repo)
+PLAYWRIGHT_MODULE=/path/to/node_modules/playwright node scripts/perf-bench.mjs --all
+
+# CI smoke: 500-node fixture bundle with documented tolerant thresholds (exits nonzero on fail)
+CI=true PLAYWRIGHT_MODULE=/path/to/node_modules/playwright node scripts/perf-bench.mjs --ci
+npm run perf:bench            # same as --all
+npm run perf:bench:ci         # same as --ci
+```
+
+The **dev perf HUD** is off by default and absent from the DOM unless enabled with `?perf=1` or
+from devtools (`window.foldgraph.perf.toggle()`, `.enable()`, `.disable()`, `.stats()`). It shows
+last render/layout/frame time (ms) and instantiated cards/rows against layout totals at ≤ 4 Hz,
+with `pointer-events: none` and `aria-hidden="true"`. `window.foldgraph.graph.getPerfStats()`
+always exposes the same counters (`layoutMs`, `renderMs`, `frameMs`, `windowSyncMs`,
+`instantiatedCards/totalCards`, `instantiatedRows/totalRows`, `instantiatedEdges/totalEdges`) for
+regression debugging. The renderer harness also checks the HUD is absent unless toggled, updates
+with live stats, and removes itself when disabled.
+
 ## Command surface
 
-Every call goes through `window.__TAURI__.core.invoke`. Commands named `(async)` are declared
-with `#[tauri::command(async)]` so filesystem work does not block the webview loop.
+Every call goes through `window.__TAURI__.core.invoke`. Commands marked *(async)* are `async fn`s
+that offload blocking filesystem/OS work with `tauri::async_runtime::spawn_blocking`, so neither
+the webview/main thread nor an async runtime worker stalls; see
+`docs/decisions/0004-performance-budgets-and-culling.md` for the thread audit.
 
 | Command | Purpose |
 | --- | --- |
@@ -938,6 +976,19 @@ Finder drop coordinates: external payloads are CSS pixels, so a renderer that di
 `devicePixelRatio` would miss the target. It also feeds the native `copy` flag, exercises the Plan
 Sheet (row content, hover highlight, Reject, Approve Keep Both) and warning-only duplicate drops,
 checks the read-only Journal, the five-item one-plan/one-undo path, and the descendant rejection.
+
+The RKS-156 checks run on a 60-folder + 400-item `00-Big` fixture after Load all: DOM and
+instantiated card/row counts are bounded by the culling window at 2× zoom; the 400-row card is
+row-windowed while its selected card stays instantiated; search reveal → selected row stays
+instantiated (pinned) after panning far offscreen; keyboard `End` materializes an offscreen row,
+Enter opens the inline editor and Escape cancels; palette reveal instantiates a culled folder card;
+minimap jump keeps the selected card instantiated; drag source/target classes apply and Escape
+clears them; and the dev perf HUD is absent by default, toggles on with live stats, and removes
+itself when disabled.
+
+The RKS-155 design matrix and surface coverage live in the design checks below (tokens, density,
+ARIA/focus, contrast pairs, toasts, motion audit); the RKS-154 checks cover on-demand sizing,
+sorting, largest-items, and the insight panels.
 
 The T6 scenarios fake external mutations and window focus: an `fs-changed` event re-lists exactly
 one directory and patches the row; focus re-lists root + expanded folders without losing the

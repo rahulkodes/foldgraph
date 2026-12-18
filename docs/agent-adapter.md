@@ -48,6 +48,19 @@ Arguments and return values are camelCase on the wire. Failures are `Err(String)
 | `create_sample_workspace` | `reset` (optional boolean, default `false`) | `RootInfo`; creates/reuses `<app data>/FoldGraph Sample/`, opens it, and records a recent |
 | `remove_recent` | `path` | Updated `RootInfo[]`; removes one recents entry and clears the launch pointer if it matched, never closing an open root |
 
+### Thread execution
+
+Every filesystem- or OS-heavy command is an `async fn` that dispatches with
+`tauri::async_runtime::spawn_blocking` (never a synchronous Tauri main-thread command and never
+`#[tauri::command(async)]` with a blocking body): `list_children`, `search_tree`, `get_icon`,
+`node_details`, `snapshot`, `watch_dirs`, `next_available_name`, `reveal`, `open_path`,
+`reveal_trash`, `open_privacy_settings`, `tree_sizes`, `largest_items`, `apply_plan`, and `undo`.
+An in-process adapter calls `AppState` methods on whatever thread it owns; inside the Tauri window
+these wrappers move the blocking work off both the webview/main thread and the async runtime
+workers. `src-tauri/tests/perf_test.rs` benchmarks a 10,000-entry listing and a large `search_tree`
+walk (warm-up + median, ×3 tolerance under `CI=true`) and asserts the blocking-dispatch shape in
+`commands.rs`.
+
 Read-only size insight (`tree_sizes`, `largest_items`) is on demand: the renderer calls it only
 when the user clicks **Calculate size**/**Recalculate** or opens **Largest in this tree**, and an
 adapter should treat it the same way (no automatic background scan). Both commands run the
