@@ -23,6 +23,18 @@ export const SIBLING_GAP = 16;
 export const ROW_INSET = 8;
 export const MIN_CARD_CLEARANCE = 16;
 
+/**
+ * Viewport-shaped flank stacks (Map v2). A flank's vertical stack budget is
+ * `clamp(FLANK_BUDGET_MIN, viewportHeight / fitScale, FLANK_BUDGET_MAX)` world
+ * pixels; siblings past the budget wrap into an extra column one step further
+ * out instead of growing the map indefinitely downward.
+ */
+export const FLANK_BUDGET_MIN = 560;
+export const FLANK_BUDGET_MAX = 1040;
+export const DEFAULT_VIEWPORT = { width: 1280, height: 800 };
+export const DEFAULT_FIT_SCALE = 1;
+export const FOCUS_CAMERA_DURATION = 350;
+
 /* --------------------------------------------------------- camera tokens */
 
 export const MIN_ZOOM = 0.25;
@@ -310,6 +322,109 @@ function axisSafeFramePan(
 }
 
 /**
+ * World-pixel stack budget for a flank given the viewport height and the
+ * reference fit scale. Pure so layout tests can pin the viewport explicitly.
+ * @param {{ height?: number }} [viewport]
+ * @param {number} [fitScale]
+ */
+export function flankHeightBudget(
+  viewport = DEFAULT_VIEWPORT,
+  fitScale = DEFAULT_FIT_SCALE,
+) {
+  const height = Number(viewport?.height) || DEFAULT_VIEWPORT.height;
+  const scale = Number(fitScale) > 0 ? Number(fitScale) : DEFAULT_FIT_SCALE;
+  return Math.min(
+    FLANK_BUDGET_MAX,
+    Math.max(FLANK_BUDGET_MIN, height / scale),
+  );
+}
+
+/**
+ * Centre a world-space focus card at the viewport's visual centre at the given
+ * scale (never zooming in). When the card is larger than the safe frame, zoom
+ * out just enough to fit it, down to `minZoom`.
+ *
+ * @param {{ x: number, y: number, width: number, height: number }} focusBox
+ * @param {{ width: number, height: number }} viewportSize
+ * @param {number} [scale]
+ * @param {{ margin?: number, minZoom?: number }} [options]
+ * @returns {{ pan: { x: number, y: number }, scale: number }}
+ */
+export function planFocusCentreCamera(
+  focusBox,
+  viewportSize,
+  scale = 1,
+  { margin = SAFE_FRAME, minZoom = REVEAL_MIN_ZOOM } = {},
+) {
+  const availableWidth = Math.max(1, viewportSize.width - margin * 2);
+  const availableHeight = Math.max(1, viewportSize.height - margin * 2);
+  const fitScale = Math.min(
+    availableWidth / Math.max(focusBox.width, 1e-6),
+    availableHeight / Math.max(focusBox.height, 1e-6),
+  );
+  const nextScale = Math.min(
+    scale,
+    Math.max(minZoom, fitScale),
+  );
+  const centreX = focusBox.x + focusBox.width / 2;
+  const centreY = focusBox.y + focusBox.height / 2;
+  return {
+    pan: {
+      x: viewportSize.width / 2 - centreX * nextScale,
+      y: viewportSize.height / 2 - centreY * nextScale,
+    },
+    scale: nextScale,
+  };
+}
+
+/**
+ * Focus-centred Fit camera plan: choose the largest zoom (clamped to
+ * `minZoom`–`maxZoom`) that keeps the whole content `bounds` inside the
+ * viewport padding while the focus card's centre sits exactly at the viewport
+ * centre. Unlike `planFitCamera` (which centres the content bounding box),
+ * this keeps the focus card as the visual pivot even when the map is
+ * asymmetric around it.
+ *
+ * @param {{ x: number, y: number, width: number, height: number }} focusBox
+ * @param {{ x: number, y: number, width: number, height: number }} bounds
+ * @param {{ width: number, height: number }} viewportSize
+ * @param {{ padding?: number, minZoom?: number, maxZoom?: number }} [options]
+ */
+export function planFocusFitCamera(
+  focusBox,
+  bounds,
+  viewportSize,
+  {
+    padding = FIT_PADDING,
+    minZoom = FIT_MIN_ZOOM,
+    maxZoom = FIT_MAX_ZOOM,
+  } = {},
+) {
+  const focusCentreX = focusBox.x + focusBox.width / 2;
+  const focusCentreY = focusBox.y + focusBox.height / 2;
+  const left = Math.max(focusCentreX - bounds.x, 1);
+  const right = Math.max(bounds.x + bounds.width - focusCentreX, 1);
+  const top = Math.max(focusCentreY - bounds.y, 1);
+  const bottom = Math.max(bounds.y + bounds.height - focusCentreY, 1);
+  const halfWidth = Math.max(1, viewportSize.width / 2 - padding);
+  const halfHeight = Math.max(1, viewportSize.height / 2 - padding);
+  const rawScale = Math.min(
+    halfWidth / left,
+    halfWidth / right,
+    halfHeight / top,
+    halfHeight / bottom,
+  );
+  const scale = Math.min(maxZoom, Math.max(minZoom, rawScale));
+  return {
+    pan: {
+      x: viewportSize.width / 2 - focusCentreX * scale,
+      y: viewportSize.height / 2 - focusCentreY * scale,
+    },
+    scale,
+  };
+}
+
+/**
  * Pure Fit-to-content camera plan: pad content by `FIT_PADDING`, centre it in
  * the viewport, and clamp zoom to `FIT_MIN_ZOOM`–`FIT_MAX_ZOOM`.
  *
@@ -408,23 +523,22 @@ function clampPanAxis(value, worldStart, worldExtent, scale, viewportExtent) {
  * @param {GroupModel | null} tree
  * @param {{ kind: "rename" | "new", dir: string, path?: string } | null} [editing]
  */
-export function computeLayout(tree, editing = null) {
+export function computeLayout(tree, editing = null, options = {}) {
   if (!tree) {
-    return { width: 0, height: 0, groups: [], rows: [], edges: [] };
+    return {
+      width: 0,
+      height: 0,
+      minX: 0,
+      minY: 0,
+      groups: [],
+      rows: [],
+      edges: [],
+    };
   }
-  const measured = measure(tree, editing);
-  const groups = [];
-  const rows = [];
-  const edges = [];
-  place(measured, 0, 0, groups, rows, edges);
-
-  let width = 0;
-  let height = 0;
-  for (const group of groups) {
-    width = Math.max(width, group.x + COLUMN_WIDTH);
-    height = Math.max(height, group.y + group.height);
-  }
-  return { width, height, groups, rows, edges };
+  const viewport = options.viewport ?? DEFAULT_VIEWPORT;
+  const fitScale = options.fitScale ?? DEFAULT_FIT_SCALE;
+  const budget = flankHeightBudget(viewport, fitScale);
+  return layoutTree(tree, editing, budget);
 }
 
 /**
@@ -471,28 +585,32 @@ export function layoutViolations(layout) {
 }
 
 /**
- * Stabilize a freshly computed layout against the previous one.
+ * Stable anchored repack (Map v2).
  *
- * Existing cards keep their previous world y unless another card in the same
- * column forces them down; the anchor card (when both layouts contain it) is
- * pinned to its previous y. When a previous card disappears, remaining
- * non-anchor cards below the freed interval may compact upward toward their
- * preferred (parent-row aligned, else computed) y without crossing an occupied
- * card or the anchor.
+ * The fresh `next` layout is translated so the anchor card's centre stays at
+ * its previous world position (explicit `anchorPath`, else the root card), then
+ * settled cards keep their previous y positions in their columns unless growth
+ * forces them down. Cards that disappeared free their interval and cards below
+ * it compact toward their computed positions; newly added cards pack into the
+ * first free interval of their column. Columns are exact-x groups of the
+ * translated layout, so horizontal separation (64 px) always keeps full
+ * clearance between columns and only same-column vertical order needs care.
  *
- * Newly added cards then pack into the first free interval of their column
- * starting at the vertical position of their parent row in the reconciled
- * layout (or their computed y when the parent row is missing). They never push
- * settled cards. Rows, edges, and bounds are rebuilt from the reconciled card
- * positions so every endpoint stays attached.
- *
- * @param {{ groups: any[], rows?: any[], edges?: any[], width?: number, height?: number } | null} previous
+ * @param {{ groups: any[], rows?: any[], edges?: any[], width?: number, height?: number, minX?: number, minY?: number } | null} previous
  * @param {ReturnType<typeof computeLayout>} next
  * @param {{ anchorPath?: string | null }} [options]
  */
 export function reconcileLayout(previous, next, { anchorPath = null } = {}) {
   if (!next || next.groups.length === 0) {
-    return { width: 0, height: 0, groups: [], rows: [], edges: [] };
+    return {
+      width: 0,
+      height: 0,
+      minX: 0,
+      minY: 0,
+      groups: [],
+      rows: [],
+      edges: [],
+    };
   }
   const EPSILON = 0.001;
   const GAP = MIN_CARD_CLEARANCE;
@@ -500,70 +618,84 @@ export function reconcileLayout(previous, next, { anchorPath = null } = {}) {
     (previous?.groups ?? []).map((group) => [group.path, group]),
   );
   const nextByPath = new Map(next.groups.map((group) => [group.path, group]));
+  if (previousGroups.size === 0) {
+    return normalizeReconciled(next.groups, next.edges);
+  }
+
+  let anchorKey = null;
+  if (
+    anchorPath &&
+    previousGroups.has(anchorPath) &&
+    nextByPath.has(anchorPath)
+  ) {
+    anchorKey = anchorPath;
+  } else {
+    const rootGroup =
+      next.groups.find((group) => group.depth === 0) ?? next.groups[0];
+    if (rootGroup && previousGroups.has(rootGroup.path)) {
+      anchorKey = rootGroup.path;
+    }
+  }
+  let dx = 0;
+  let dy = 0;
+  if (anchorKey) {
+    const previousAnchor = previousGroups.get(anchorKey);
+    const nextAnchor = nextByPath.get(anchorKey);
+    dx = previousAnchor.x - nextAnchor.x;
+    // Keep the anchor card's visual centre stable so a focused card that grows
+    // or shrinks stays anchored where the user is looking.
+    dy =
+      previousAnchor.y +
+      (previousAnchor.height ?? 0) / 2 -
+      (nextAnchor.y + (nextAnchor.height ?? 0) / 2);
+  }
+  const translated = next.groups.map((group) =>
+    positionedGroup(group, group.x + dx, group.y + dy, group.height),
+  );
   const removedGroups = (previous?.groups ?? []).filter(
     (group) => !nextByPath.has(group.path),
   );
-  // Parent row relation for each rendered child card, straight from the
-  // layout's edges so a child without an anchor row falls back to its computed y.
-  /** @type {Map<string, { parentPath: string, rowIndex: number }>} */
-  const parentRows = new Map();
-  for (const edge of next.edges ?? []) {
-    const parent = nextByPath.get(edge.from);
-    if (!parent) continue;
-    const rowIndex = parent.rows.findIndex(
-      (row) => row.node.path === edge.childPath,
+  const placedY = new Map();
+  const removedInterval = (y) =>
+    removedGroups.some(
+      (removed) => y >= removed.y + removed.height - EPSILON,
     );
-    if (rowIndex >= 0) {
-      parentRows.set(edge.childPath, { parentPath: edge.from, rowIndex });
-    }
-  }
 
   /** @type {Map<number, any[]>} */
   const columns = new Map();
-  for (const group of next.groups) {
+  for (const group of translated) {
     const column = columns.get(group.x) ?? [];
     column.push(group);
     columns.set(group.x, column);
   }
-  /** @type {Map<string, number>} */
-  const placedY = new Map();
-  const byComputedOrder = (left, right) =>
-    left.y - right.y || left.path.localeCompare(right.path);
-  const belowRemovedInterval = (y) =>
-    removedGroups.some(
-      (removed) => y >= removed.y + removed.height - EPSILON,
-    );
-  // Preferred y follows the parent row in the reconciled layout. Columns are
-  // processed left to right, so the parent's card is already settled here.
-  const preferredY = (group) => {
-    let preferred = group.y;
-    const relation = parentRows.get(group.path);
-    if (relation) {
-      const parentY = placedY.get(relation.parentPath);
-      if (parentY != null) {
-        const rowTop =
-          parentY +
-          HEADER_HEIGHT +
-          GROUP_PADDING +
-          relation.rowIndex * ROW_HEIGHT;
-        preferred = rowTop + ROW_HEIGHT / 2 - HEADER_HEIGHT / 2;
-      }
-    }
-    return Math.max(0, preferred);
-  };
 
-  // Columns left to right: a parent column is settled before its children's
-  // column, so a new child can align to its parent row's reconciled y.
+  const desiredY = (group) =>
+    group.path === anchorKey
+      ? group.y
+      : previousGroups.has(group.path)
+        ? previousGroups.get(group.path).y
+        : group.y;
+
+  // Process columns in a deterministic order. Columns are horizontally
+  // separated by COLUMN_GAP (64 px), so their vertical placements are
+  // independent and can be settled in any order.
   for (const x of [...columns.keys()].sort((left, right) => left - right)) {
     const column = columns.get(x);
     const existing = column
       .filter((group) => previousGroups.has(group.path))
-      .sort(byComputedOrder);
-    const added = column.filter((group) => !previousGroups.has(group.path));
-    const desiredOldY = (group) => previousGroups.get(group.path).y;
+      .sort(
+        (left, right) =>
+          desiredY(left) - desiredY(right) ||
+          left.path.localeCompare(right.path),
+      );
+    const added = column
+      .filter((group) => !previousGroups.has(group.path))
+      .sort(
+        (left, right) => left.y - right.y || left.path.localeCompare(right.path),
+      );
     const anchorIndex =
-      anchorPath && previousGroups.has(anchorPath)
-        ? existing.findIndex((group) => group.path === anchorPath)
+      anchorKey != null
+        ? existing.findIndex((group) => group.path === anchorKey)
         : -1;
 
     /** @type {{ group: any, y: number }[]} */
@@ -571,76 +703,61 @@ export function reconcileLayout(previous, next, { anchorPath = null } = {}) {
     if (anchorIndex < 0) {
       let floor = -Infinity;
       for (const group of existing) {
-        const y = Math.max(desiredOldY(group), floor);
+        const y = Math.max(desiredY(group), floor);
         settled.push({ group, y });
         floor = y + group.height + GAP;
       }
     } else {
       const anchor = existing[anchorIndex];
-      const anchorY = desiredOldY(anchor);
+      const anchorY = desiredY(anchor);
       const before = [];
       let floor = -Infinity;
       for (let index = 0; index < anchorIndex; index += 1) {
         const group = existing[index];
-        const y = Math.max(desiredOldY(group), floor);
+        const y = Math.max(desiredY(group), floor);
         before.push({ group, y });
         floor = y + group.height + GAP;
       }
-      // Cards before the anchor in the same column never push the anchor down:
-      // if growth makes them collide, pack them back upward out of its way.
+      // Cards above the anchor pack upward out of its way instead of pushing
+      // the anchor down.
       if (before.length > 0 && floor > anchorY) {
         let limit = anchorY;
         for (let index = before.length - 1; index >= 0; index -= 1) {
           const entry = before[index];
           entry.y = Math.min(
-            desiredOldY(entry.group),
+            desiredY(entry.group),
             limit - entry.group.height,
           );
           limit = entry.y - GAP;
         }
-        if (before[0].y < 0) {
-          let cursor = 0;
-          for (const entry of before) {
-            entry.y = Math.max(desiredOldY(entry.group), cursor);
-            cursor = entry.y + entry.group.height + GAP;
-          }
-        }
       }
       for (const entry of before) settled.push(entry);
-      const placedAnchorY = Math.max(
-        anchorY,
-        before.length > 0
-          ? before[before.length - 1].y +
-              before[before.length - 1].group.height +
-              GAP
-          : anchorY,
-      );
-      settled.push({ group: anchor, y: placedAnchorY });
-      let cursor = placedAnchorY + anchor.height + GAP;
+      settled.push({ group: anchor, y: anchorY });
+      let cursor = anchorY + anchor.height + GAP;
       for (let index = anchorIndex + 1; index < existing.length; index += 1) {
         const group = existing[index];
-        const y = Math.max(desiredOldY(group), cursor);
+        const y = Math.max(desiredY(group), cursor);
         settled.push({ group, y });
         cursor = y + group.height + GAP;
       }
     }
 
-    // Collapse compaction: only when a previous card actually disappeared,
-    // cards under its freed interval may move up toward their preferred y.
-    // The anchor never moves, and no card crosses a settled one.
+    // Compaction: only when a previous card actually disappeared may cards
+    // below its freed interval move up toward their computed (pure layout)
+    // position. The anchor never moves and no card crosses a settled one.
     /** @type {{ group: any, y: number }[]} */
     const compacted = [];
-    let topLimit = 0;
+    let topLimit = -Infinity;
     for (const entry of settled) {
       const group = entry.group;
-      const isAnchor = anchorIndex >= 0 && group.path === anchorPath;
+      const isAnchor = anchorKey != null && group.path === anchorKey;
       let y = entry.y;
       if (
         !isAnchor &&
         removedGroups.length > 0 &&
-        belowRemovedInterval(entry.y)
+        removedInterval(entry.y)
       ) {
-        const preferred = preferredY(group);
+        const preferred = group.y;
         if (preferred < entry.y - EPSILON) {
           const candidate = Math.max(topLimit, preferred);
           if (candidate < entry.y) y = candidate;
@@ -651,8 +768,8 @@ export function reconcileLayout(previous, next, { anchorPath = null } = {}) {
       topLimit = y + group.height + GAP;
     }
 
-    // Intervals are inflated by the clearance gap so a packed card lands a
-    // full MIN_CARD_CLEARANCE below the card above it.
+    // Intervals inflated by the clearance gap so a packed card lands a full
+    // MIN_CARD_CLEARANCE below the card above it.
     /** @type {{ start: number, end: number }[]} */
     const occupied = compacted
       .map(({ group, y }) => ({
@@ -661,17 +778,8 @@ export function reconcileLayout(previous, next, { anchorPath = null } = {}) {
       }))
       .sort((left, right) => left.start - right.start || left.end - right.end);
 
-    const addedEntries = added
-      .map((group) => ({ group, preferred: preferredY(group) }))
-      .sort(
-        (left, right) =>
-          left.preferred - right.preferred ||
-          left.group.path.localeCompare(right.group.path),
-      );
-
-    for (const { group, preferred } of addedEntries) {
-      let y = preferred;
-      // Walk down through occupied intervals until this card's full height fits.
+    for (const group of added) {
+      let y = group.y;
       for (;;) {
         let blockerEnd = -Infinity;
         for (const interval of occupied) {
@@ -694,13 +802,25 @@ export function reconcileLayout(previous, next, { anchorPath = null } = {}) {
     }
   }
 
-  const groups = next.groups.map((group) => ({
-    ...group,
-    y: placedY.get(group.path) ?? group.y,
-  }));
+  const groups = translated.map((group) =>
+    positionedGroup(
+      group,
+      group.x,
+      placedY.get(group.path) ?? group.y,
+      group.height,
+    ),
+  );
+  return normalizeReconciled(groups, next.edges);
+}
+
+/**
+ * Rebuild rows, flank-side edges, and bounds from reconciled card positions.
+ * @param {any[]} groups
+ * @param {any[]} [sourceEdges]
+ */
+function normalizeReconciled(groups, sourceEdges = []) {
   const byPath = new Map(groups.map((group) => [group.path, group]));
   const rows = [];
-  const edges = [];
   for (const group of groups) {
     if (group.folded) continue;
     group.rows.forEach((row, index) => {
@@ -715,38 +835,121 @@ export function reconcileLayout(previous, next, { anchorPath = null } = {}) {
       });
     });
   }
-  for (const edge of next.edges) {
-    const parent = byPath.get(edge.from);
-    const child = byPath.get(edge.childPath);
+  const edges = [];
+  for (const source of sourceEdges) {
+    const parent = byPath.get(source.from);
+    const child = byPath.get(source.childPath);
     if (!parent || !child) continue;
     const rowIndex = parent.rows.findIndex(
-      (row) => row.node.path === edge.childPath,
+      (row) => row.node.path === child.path,
     );
     if (rowIndex < 0) continue;
-    edges.push({
-      from: parent.path,
-      childPath: child.path,
-      x1: parent.x + COLUMN_WIDTH - ROW_INSET,
-      y1:
-        parent.y +
-        HEADER_HEIGHT +
-        GROUP_PADDING +
-        rowIndex * ROW_HEIGHT +
-        ROW_HEIGHT / 2,
-      x2: child.x,
-      y2: child.y + HEADER_HEIGHT / 2,
-    });
+    const side = child.x < parent.x - 0.001 ? "left" : "right";
+    edges.push(
+      buildEdge(
+        parent.path,
+        parent.x,
+        parent.y,
+        child.path,
+        child.x,
+        child.y,
+        rowIndex,
+        side,
+      ),
+    );
   }
-  let width = 0;
-  let height = 0;
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
   for (const group of groups) {
-    width = Math.max(width, group.x + COLUMN_WIDTH);
-    height = Math.max(height, group.y + group.height);
+    minX = Math.min(minX, group.x);
+    minY = Math.min(minY, group.y);
+    maxX = Math.max(maxX, group.x + COLUMN_WIDTH);
+    maxY = Math.max(maxY, group.y + group.height);
   }
-  return { width, height, groups, rows, edges };
+  if (groups.length === 0) {
+    return {
+      width: 0,
+      height: 0,
+      minX: 0,
+      minY: 0,
+      groups: [],
+      rows: [],
+      edges: [],
+    };
+  }
+  return {
+    width: maxX - minX,
+    height: maxY - minY,
+    minX,
+    minY,
+    groups,
+    rows,
+    edges,
+  };
 }
 
-function measure(group, editing) {
+/**
+ * Copy a group into a positioned layout card with a fixed shape.
+ *
+ * Object spread (`{ ...group }`) sends V8 through the generic
+ * CopyDataProperties path; profiling the 5,000-card layout showed it costing
+ * ~10 ms of a ~14 ms layout plus heavy GC. Explicitly copying the documented
+ * `GroupModel` fields keeps the hot loop monomorphic and allocation-light.
+ */
+function positionedGroup(group, x, y, height) {
+  return {
+    path: group.path,
+    node: group.node,
+    depth: group.depth,
+    rows: group.rows,
+    rowCount: group.rowCount,
+    moreCount: group.moreCount,
+    listing: group.listing,
+    loading: group.loading,
+    error: group.error,
+    folded: group.folded,
+    heavyGuard: group.heavyGuard,
+    total: group.total,
+    truncated: group.truncated,
+    children: group.children,
+    x,
+    y,
+    width: COLUMN_WIDTH,
+    height,
+  };
+}
+
+function buildEdge(
+  parentPath,
+  parentX,
+  parentY,
+  childPath,
+  childX,
+  childY,
+  rowIndex,
+  side,
+) {
+  const left = side === "left";
+  return {
+    from: parentPath,
+    childPath,
+    side,
+    x1: parentX + (left ? ROW_INSET : COLUMN_WIDTH - ROW_INSET),
+    y1:
+      parentY +
+      HEADER_HEIGHT +
+      GROUP_PADDING +
+      rowIndex * ROW_HEIGHT +
+      ROW_HEIGHT / 2,
+    x2: left ? childX + COLUMN_WIDTH : childX,
+    y2: childY + HEADER_HEIGHT / 2,
+  };
+}
+
+function cardHeight(group, editing) {
+  if (group.folded) return HEADER_HEIGHT;
   const rows = group.rows.length;
   const note = noteFor(group);
   const editorSlot = editing?.kind === "new" && editing.dir === group.path;
@@ -755,90 +958,276 @@ function measure(group, editing) {
   // its action. Other notes stay one line.
   const noteSlots = note ? (note.kind === "heavy" || note.newFolder ? 2 : 1) : 0;
   const slots = rows + summarySlot + noteSlots + (editorSlot ? 1 : 0);
-  const ownHeight = group.folded
-    ? HEADER_HEIGHT
-    : HEADER_HEIGHT + GROUP_PADDING * 2 + slots * ROW_HEIGHT;
-
-  const children = [];
-  if (!group.folded) {
-    let cursor = 0;
-    for (const child of group.children) {
-      const childMeasure = measure(child, editing);
-      childMeasure.relTop = cursor;
-      cursor += childMeasure.subtreeHeight + SIBLING_GAP;
-      children.push(childMeasure);
-    }
-  }
-
-  // A parent card is centred on the span of its direct children's cards, not
-  // anchored to its first row. The span can sit above the subtree origin when
-  // children extend further down than up; normalize so every subtree starts
-  // at y=0 and the root render needs no negative-coordinate clipping.
-  let ownTop = 0;
-  if (children.length > 0) {
-    const first = children[0];
-    const last = children[children.length - 1];
-    const spanTop = first.relTop + first.ownTop;
-    const spanBottom = last.relTop + last.ownTop + last.ownHeight;
-    ownTop = (spanTop + spanBottom) / 2 - HEADER_HEIGHT / 2;
-  }
-  if (ownTop < 0) {
-    const shift = -ownTop;
-    ownTop = 0;
-    for (const child of children) child.relTop += shift;
-  }
-
-  let subtreeHeight = ownTop + ownHeight;
-  if (children.length > 0) {
-    const last = children[children.length - 1];
-    subtreeHeight = Math.max(subtreeHeight, last.relTop + last.subtreeHeight);
-  }
-
-  return { group, ownHeight, ownTop, subtreeHeight, children, relTop: 0 };
+  return HEADER_HEIGHT + GROUP_PADDING * 2 + slots * ROW_HEIGHT;
 }
 
-function place(measured, x, y, groups, rows, edges) {
-  const group = measured.group;
-  const top = y + measured.ownTop;
-  groups.push({ ...group, x, y: top, width: COLUMN_WIDTH, height: measured.ownHeight });
+/**
+ * Pure Map v2 arrangement.
+ *
+ * Every child subtree is built outward to the right (root card at local
+ * (0,0), descendants in columns to its right, flank stacks vertically centred
+ * on the root card's midpoint and wrapped into further columns when a stack
+ * exceeds `budget`). At the tree root the child subtrees are balanced across a
+ * right and a left flank by full subtree height (largest first, sibling order
+ * as the deterministic tie-break); left-flank subtrees are mirrored so their
+ * descendants continue left. All other parents inherit the direction of the
+ * flank they sit on, so every descendant subtree grows outward and never
+ * crosses toward the focus.
+ */
+function layoutTree(tree, editing, budget) {
+  const rootHeight = cardHeight(tree, editing);
+  const childLayouts = tree.folded
+    ? []
+    : tree.children.map((child) => buildOutward(child, editing, budget));
 
-  if (group.folded) return;
-
-  group.rows.forEach((row, index) => {
-    rows.push({
-      node: row.node,
-      dir: group.path,
-      expanded: row.expanded,
-      x: x + ROW_INSET,
-      y: top + HEADER_HEIGHT + GROUP_PADDING + index * ROW_HEIGHT,
-      width: COLUMN_WIDTH - ROW_INSET * 2,
-      height: ROW_HEIGHT,
-    });
-  });
-
-  for (const child of measured.children) {
-    const rowIndex = group.rows.findIndex((row) => row.node.path === child.group.path);
-    // Invariant: the store keeps a card full whenever one of its rows owns a
-    // rendered child card, so the anchor row always exists. If that ever slips,
-    // skip the edge instead of anchoring it to the wrong row.
-    if (rowIndex >= 0) {
-      const childOrigin = y + child.relTop;
-      edges.push({
-        from: group.path,
-        childPath: child.group.path,
-        x1: x + COLUMN_WIDTH - ROW_INSET,
-        y1:
-          top +
-          HEADER_HEIGHT +
-          GROUP_PADDING +
-          rowIndex * ROW_HEIGHT +
-          ROW_HEIGHT / 2,
-        x2: x + COLUMN_PITCH,
-        y2: childOrigin + child.ownTop + HEADER_HEIGHT / 2,
-      });
+  // Balance the root's right and left flanks by total subtree height. Ties
+  // are resolved right-first; equal-height siblings break by sibling order.
+  const ranked = childLayouts
+    .map((layout, index) => ({ layout, index }))
+    .sort(
+      (left, right) =>
+        right.layout.height - left.layout.height ||
+        left.index - right.index,
+    );
+  const rightPick = [];
+  const leftPick = [];
+  let rightSum = 0;
+  let leftSum = 0;
+  for (const entry of ranked) {
+    if (rightSum <= leftSum) {
+      rightPick.push(entry);
+      rightSum += entry.layout.height;
+    } else {
+      leftPick.push(entry);
+      leftSum += entry.layout.height;
     }
-    place(child, x + COLUMN_PITCH, y + child.relTop, groups, rows, edges);
   }
+  const right = rightPick
+    .sort((left, right) => left.index - right.index)
+    .map((entry) => entry.layout);
+  const left = leftPick
+    .sort((left, right) => left.index - right.index)
+    .map((entry) => entry.layout);
+
+  const rightFlank = placeRootFlank(rootHeight, right, "right", budget);
+  const leftFlank = placeRootFlank(rootHeight, left, "left", budget);
+  const placed = [
+    { group: tree, x: 0, y: 0, height: rootHeight },
+    ...rightFlank.placed,
+    ...leftFlank.placed,
+  ];
+
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const card of placed) {
+    minX = Math.min(minX, card.x);
+    minY = Math.min(minY, card.y);
+    maxX = Math.max(maxX, card.x + COLUMN_WIDTH);
+    maxY = Math.max(maxY, card.y + card.height);
+  }
+  const shiftX = minX === Infinity ? 0 : -minX;
+  const shiftY = minY === Infinity ? 0 : -minY;
+  const byPath = new Map();
+  for (const card of placed) {
+    card.x += shiftX;
+    card.y += shiftY;
+    byPath.set(card.group.path, card);
+  }
+
+  const groups = [];
+  const rows = [];
+  const edges = [];
+  const visit = (group, position) => {
+    if (!position) return;
+    groups.push(positionedGroup(group, position.x, position.y, position.height));
+    if (!group.folded) {
+      const rowIndexByPath = group.children.length > 0
+        ? new Map()
+        : null;
+      group.rows.forEach((row, index) => {
+        if (rowIndexByPath) rowIndexByPath.set(row.node.path, index);
+        rows.push({
+          node: row.node,
+          dir: group.path,
+          expanded: row.expanded,
+          x: position.x + ROW_INSET,
+          y:
+            position.y +
+            HEADER_HEIGHT +
+            GROUP_PADDING +
+            index * ROW_HEIGHT,
+          width: COLUMN_WIDTH - ROW_INSET * 2,
+          height: ROW_HEIGHT,
+        });
+      });
+      for (const child of group.children) {
+        const childPosition = byPath.get(child.path);
+        if (!childPosition) continue;
+        const rowIndex = rowIndexByPath
+          ? (rowIndexByPath.get(child.path) ?? -1)
+          : -1;
+        if (rowIndex >= 0) {
+          const side =
+            childPosition.x < position.x - 0.001 ? "left" : "right";
+          edges.push(
+            buildEdge(
+              group.path,
+              position.x,
+              position.y,
+              child.path,
+              childPosition.x,
+              childPosition.y,
+              rowIndex,
+              side,
+            ),
+          );
+        }
+        visit(child, childPosition);
+      }
+    }
+  };
+  visit(tree, byPath.get(tree.path));
+
+  return {
+    width: maxX - minX,
+    height: maxY - minY,
+    minX: 0,
+    minY: 0,
+    groups,
+    rows,
+    edges,
+  };
+}
+
+/**
+ * Build one subtree in its outward (rightward) coordinate frame. The root card
+ * occupies (0,0)–(COLUMN_WIDTH, cardHeight); descendants continue to the right
+ * in columns. The subtree bounding box is symmetric around the root card's
+ * vertical midpoint, and `height` is that full bounding height.
+ */
+function buildOutward(group, editing, budget) {
+  const height = cardHeight(group, editing);
+  const childLayouts = group.folded
+    ? []
+    : group.children.map((child) => buildOutward(child, editing, budget));
+  const cards = [{ group, x: 0, y: 0, height }];
+  let rightExtent = COLUMN_WIDTH;
+  let maxStack = 0;
+  if (childLayouts.length > 0) {
+    const columns = packFlankColumns(childLayouts, budget);
+    let cursorRight = COLUMN_WIDTH + COLUMN_GAP;
+    for (const column of columns) {
+      const stackHeight = columnHeight(column);
+      maxStack = Math.max(maxStack, stackHeight);
+      let cursorY = height / 2 - stackHeight / 2;
+      const x = cursorRight;
+      let columnRight = cursorRight;
+      for (const layout of column) {
+        const ty = cursorY + layout.height / 2 - layout.cardHeight / 2;
+        for (const card of layout.cards) {
+          card.x += x;
+          card.y += ty;
+          cards.push(card);
+        }
+        columnRight = Math.max(columnRight, x + layout.rightExtent);
+        cursorY += layout.height + SIBLING_GAP;
+      }
+      rightExtent = Math.max(rightExtent, columnRight);
+      cursorRight = rightExtent + COLUMN_GAP;
+    }
+  }
+  return {
+    group,
+    cardHeight: height,
+    height: Math.max(height, maxStack),
+    rightExtent,
+    cards,
+  };
+}
+
+function columnHeight(layouts) {
+  let total = 0;
+  for (let index = 0; index < layouts.length; index += 1) {
+    total += layouts[index].height;
+    if (index > 0) total += SIBLING_GAP;
+  }
+  return total;
+}
+
+function packFlankColumns(layouts, budget) {
+  const columns = [];
+  let current = [];
+  let used = 0;
+  for (const layout of layouts) {
+    const nextUsed =
+      current.length === 0
+        ? layout.height
+        : used + SIBLING_GAP + layout.height;
+    if (current.length > 0 && nextUsed > budget) {
+      columns.push(current);
+      current = [layout];
+      used = layout.height;
+    } else {
+      current.push(layout);
+      used = nextUsed;
+    }
+  }
+  if (current.length > 0) columns.push(current);
+  return columns;
+}
+
+function placeRootFlank(parentHeight, layouts, side, budget) {
+  const placed = [];
+  if (layouts.length === 0) return { placed, maxStack: 0 };
+  const columns = packFlankColumns(layouts, budget);
+  let maxStack = 0;
+  if (side === "right") {
+    let cursorRight = COLUMN_WIDTH + COLUMN_GAP;
+    for (const column of columns) {
+      const stackHeight = columnHeight(column);
+      maxStack = Math.max(maxStack, stackHeight);
+      let cursorY = parentHeight / 2 - stackHeight / 2;
+      const x = cursorRight;
+      let columnRight = cursorRight;
+      for (const layout of column) {
+        const ty = cursorY + layout.height / 2 - layout.cardHeight / 2;
+        for (const card of layout.cards) {
+          card.x += x;
+          card.y += ty;
+          placed.push(card);
+        }
+        columnRight = Math.max(columnRight, x + layout.rightExtent);
+        cursorY += layout.height + SIBLING_GAP;
+      }
+      cursorRight = columnRight + COLUMN_GAP;
+    }
+    return { placed, maxStack };
+  }
+  let cursorLeft = -(COLUMN_WIDTH + COLUMN_GAP);
+  for (const column of columns) {
+    const stackHeight = columnHeight(column);
+    maxStack = Math.max(maxStack, stackHeight);
+    let cursorY = parentHeight / 2 - stackHeight / 2;
+    const x = cursorLeft;
+    let columnLeft = x + COLUMN_WIDTH;
+    for (const layout of column) {
+      const ty = cursorY + layout.height / 2 - layout.cardHeight / 2;
+      for (const card of layout.cards) {
+        card.x = x - card.x;
+        card.y += ty;
+        placed.push(card);
+      }
+      columnLeft = Math.min(
+        columnLeft,
+        x - (layout.rightExtent - COLUMN_WIDTH),
+      );
+      cursorY += layout.height + SIBLING_GAP;
+    }
+    cursorLeft = columnLeft - COLUMN_GAP - COLUMN_WIDTH;
+  }
+  return { placed, maxStack };
 }
 
 /**
@@ -945,7 +1334,15 @@ export function createGraphView(options) {
     onSceneChange,
   } = options;
 
-  let layout = { width: 0, height: 0, groups: [], rows: [], edges: [] };
+  let layout = {
+    width: 0,
+    height: 0,
+    minX: 0,
+    minY: 0,
+    groups: [],
+    rows: [],
+    edges: [],
+  };
   let scale = 1;
   let pan = { x: 44, y: 40 };
   let isPanning = false;
@@ -1099,13 +1496,22 @@ export function createGraphView(options) {
     return Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, value));
   }
 
+  function layoutBounds() {
+    return {
+      x: layout.minX ?? 0,
+      y: layout.minY ?? 0,
+      width: layout.width,
+      height: layout.height,
+    };
+  }
+
   /** Keep manual pans/scrolls anchored to the rendered graph's bounding box. */
   function clampManualPan(nextPan) {
     const rect = viewport.getBoundingClientRect();
     return clampPan(
       nextPan,
       scale,
-      { x: 0, y: 0, width: layout.width, height: layout.height },
+      layoutBounds(),
       { width: rect.width, height: rect.height },
     );
   }
@@ -1146,7 +1552,7 @@ export function createGraphView(options) {
         ? layout.groups
         : layout.groups.filter((group) => group.depth <= maxDepth);
     if (groups.length === 0) {
-      return { x: 0, y: 0, width: layout.width, height: layout.height };
+      return layoutBounds();
     }
     let minX = Infinity;
     let minY = Infinity;
@@ -1206,6 +1612,70 @@ export function createGraphView(options) {
   }
 
   /**
+   * The card the Map v2 camera treats as its focus: the selected card when
+   * there is a selection (a selected folder's own expanded card, or the parent
+   * card owning the selected row), otherwise the open root card.
+   */
+  function currentFocusPath() {
+    if (selectedPath) {
+      if (layout.groups.some((group) => group.path === selectedPath)) {
+        return selectedPath;
+      }
+      const row = layout.rows.find((entry) => entry.node.path === selectedPath);
+      if (row) return row.dir;
+    }
+    const rootGroup =
+      layout.groups.find((group) => group.depth === 0) ?? layout.groups[0];
+    return rootGroup?.path ?? null;
+  }
+
+  /**
+   * Map v2 focus camera. `fit: true` frames content at or above `maxDepth`
+   * around the focus card; otherwise the focus card is centred at the current
+   * zoom (zooming out only when the card itself is larger than the safe frame).
+   * Both paths move through the one ease-in-out camera tween.
+   * @param {{ fit?: boolean, maxDepth?: number | null, animate?: boolean, duration?: number, margin?: number }} [options]
+   */
+  function focusCamera(
+    {
+      fit: fitContent = false,
+      maxDepth = null,
+      animate = true,
+      duration = FOCUS_CAMERA_DURATION,
+      margin = SAFE_FRAME,
+    } = {},
+  ) {
+    const path = currentFocusPath();
+    const group = layout.groups.find((entry) => entry.path === path);
+    if (!group) return false;
+    const rect = viewport.getBoundingClientRect();
+    const size = {
+      width: rect.width || DEFAULT_VIEWPORT.width,
+      height: rect.height || DEFAULT_VIEWPORT.height,
+    };
+    const focusBox = {
+      x: group.x,
+      y: group.y,
+      width: COLUMN_WIDTH,
+      height: group.height,
+    };
+    if (fitContent) {
+      const plan = planFocusFitCamera(focusBox, fitBounds(maxDepth), size);
+      moveCameraTo(
+        { pan: plan.pan, scale: plan.scale },
+        { animate, duration },
+      );
+    } else {
+      const plan = planFocusCentreCamera(focusBox, size, scale, { margin });
+      moveCameraTo(
+        { pan: plan.pan, scale: plan.scale },
+        { animate, duration },
+      );
+    }
+    return true;
+  }
+
+  /**
    * Centre the camera on a world-space point (used by minimap clicks and
    * drags). The pan is clamped so the graph can never be lost off-screen;
    * click jumps animate 200 ms, drags pass `animate: false`.
@@ -1226,7 +1696,7 @@ export function createGraphView(options) {
     const targetPan = clampPan(
       rawPan,
       scale,
-      { x: 0, y: 0, width: layout.width, height: layout.height },
+      layoutBounds(),
       size,
     );
     moveCameraTo(
@@ -1534,7 +2004,13 @@ export function createGraphView(options) {
       cancelCamera();
     }
     const previousLayout = layout;
-    const computed = computeLayout(tree, renderOptions.editing ?? null);
+    const viewportRect = viewport.getBoundingClientRect();
+    const computed = computeLayout(tree, renderOptions.editing ?? null, {
+      viewport: {
+        width: viewportRect.width || DEFAULT_VIEWPORT.width,
+        height: viewportRect.height || DEFAULT_VIEWPORT.height,
+      },
+    });
     const nextLayout = reconcileLayout(previousLayout, computed, {
       anchorPath: renderOptions.anchorPath ?? null,
     });
@@ -1568,11 +2044,20 @@ export function createGraphView(options) {
     }
     tabStop = renderOptions.tabStop ?? tabStop;
 
-    world.style.width = `${Math.max(layout.width, 1)}px`;
-    world.style.height = `${Math.max(layout.height, 1)}px`;
-    edgeLayer.setAttribute("width", String(Math.max(layout.width, 1)));
-    edgeLayer.setAttribute("height", String(Math.max(layout.height, 1)));
-    edgeLayer.setAttribute("viewBox", `0 0 ${Math.max(layout.width, 1)} ${Math.max(layout.height, 1)}`);
+    const layoutMinX = layout.minX ?? 0;
+    const layoutMinY = layout.minY ?? 0;
+    const layoutWidth = Math.max(layout.width, 1);
+    const layoutHeight = Math.max(layout.height, 1);
+    world.style.width = `${layoutWidth}px`;
+    world.style.height = `${layoutHeight}px`;
+    edgeLayer.style.left = `${layoutMinX}px`;
+    edgeLayer.style.top = `${layoutMinY}px`;
+    edgeLayer.setAttribute("width", String(layoutWidth));
+    edgeLayer.setAttribute("height", String(layoutHeight));
+    edgeLayer.setAttribute(
+      "viewBox",
+      `${layoutMinX} ${layoutMinY} ${layoutWidth} ${layoutHeight}`,
+    );
 
     rowElements.clear();
     groupElements.clear();
@@ -2322,7 +2807,15 @@ export function createGraphView(options) {
   function clear() {
     cancelCamera();
     cancelEdgeAnimations();
-    layout = { width: 0, height: 0, groups: [], rows: [], edges: [] };
+    layout = {
+      width: 0,
+      height: 0,
+      minX: 0,
+      minY: 0,
+      groups: [],
+      rows: [],
+      edges: [],
+    };
     rowElements.clear();
     groupElements.clear();
     edgeElements = [];
@@ -2347,6 +2840,8 @@ export function createGraphView(options) {
     clear,
     fit,
     zoomBy,
+    focusCamera,
+    focusCardPath: currentFocusPath,
     focusPath,
     focusItem,
     revealBox,
@@ -2364,7 +2859,7 @@ export function createGraphView(options) {
     requestIcon,
     getZoom: () => scale,
     getCamera: () => ({ pan: { ...pan }, scale }),
-    getBounds: () => ({ width: layout.width, height: layout.height }),
+    getBounds: () => layoutBounds(),
     hasPath: (path) => rowElements.has(path) || groupElements.has(path),
     destroy() {
       cancelCamera();
