@@ -515,6 +515,7 @@ function clampPanAxis(value, worldStart, worldExtent, scale, viewportExtent) {
  * @property {number} total
  * @property {boolean} truncated
  * @property {boolean} heavyGuard
+ * @property {any | null} sizeInfo
  * @property {GroupModel[]} children
  */
 
@@ -911,6 +912,7 @@ function positionedGroup(group, x, y, height) {
     error: group.error,
     folded: group.folded,
     heavyGuard: group.heavyGuard,
+    sizeInfo: group.sizeInfo,
     total: group.total,
     truncated: group.truncated,
     children: group.children,
