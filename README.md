@@ -26,6 +26,11 @@ Screenshots use synthetic fixtures only (no personal paths or real user files):
 
 ![FoldGraph showing a folder as a directory graph](docs/screenshots/graph.png)
 
+The RKS-155 light/dark parity matrix for all ten surfaces (graph with selection + search,
+inspector, settings, plan sheet, journal, first-run, empty state, context menu, palette, minimap)
+plus Comfortable/Compact density views lives under `docs/screenshots/design/` and is regenerated
+by the renderer harness with `DESIGN_MATRIX_DIR=docs/screenshots/design`.
+
 ## Status
 
 **M1 read-only graph — delivered (T3).** `cargo tauri dev` opens a real folder and renders the v2
@@ -168,7 +173,8 @@ documentation:
   channels cannot double-fire. Enabled and checked items follow selection, undo/redo, filters,
   inspector, and root state; Go → Recents is rebuilt whenever the recents list changes.
 - The node context menu keeps the nine T5 actions and adds arrow/Home/End/Enter/Tab/Escape handling.
-- Settings sheet: focus depth 1–20 (default 4), load batch size 1–20 (default 10), show files
+- Settings sheet: focus depth 1–20 (default 4), load batch size 1–20 (default 10), **Density**
+  (Comfortable 28 px rows/header default, or Compact 24 px), show files
   (on by default), show hidden, confirm before Trash, animations, Startup → Reopen last folder at
   launch (default off), per-root automation, and reset recents. Initial depth was removed by
   RKS-62: opening a root always starts at depth 1 and a legacy `defaultDepth` field is accepted
@@ -394,13 +400,17 @@ APPLE_SIGNING_IDENTITY="-" cargo tauri build --bundles app   # macOS app only; s
 ```
 
 Run the pure renderer regression suites from the repository root — `test:layout` (layout/camera
-contract), `test:navigation` (shortcuts, palette, minimap), and `test:insight` (sort comparators,
-unknown-size ordering, cache invalidation, formatting):
+contract), `test:navigation` (shortcuts, palette, minimap), `test:insight` (sort comparators,
+unknown-size ordering, cache invalidation, formatting), `test:design` (density metrics/compact
+layout, truncation, ARIA shortcut mapping, raw-pixel token audit), and `test:contrast` (WCAG AA
+token-pair audit in both light and dark themes):
 
 ```bash
 npm run test:layout
 npm run test:navigation
 npm run test:insight
+npm run test:design
+npm run test:contrast
 ```
 
 Tests create temporary trees only; they never touch real user folders. The renderer has no
@@ -920,6 +930,7 @@ is not installed by this repository:
 
 ```bash
 PLAYWRIGHT_MODULE=/path/to/node_modules/playwright node scripts/renderer-acceptance.mjs
+DESIGN_MATRIX_DIR=docs/screenshots/design PLAYWRIGHT_MODULE=/path/to/node_modules/playwright node scripts/renderer-acceptance.mjs
 ```
 
 It runs every check at `deviceScaleFactor` 1 and 2. The DPR-2 pass is the regression guard for the
@@ -972,6 +983,22 @@ Fit pads 32 px, centres, and clamps zoom to 0.5×–1.5×, oversized reveals zoo
 0.5×, and heavy-folder **Load all** keeps the grown card row-aligned without moving the owner card
 or camera.
 
+**RKS-155 visual system & accessibility.** `src/style.css` documents one token block: the 8-point
+spacing scale (`--space-1..8` = 4/8/12/16/24/32/48/64 px plus dense micro steps), the
+11/12/13/15/17/22 type scale, radii, elevation including focused-card shadow, icon grid, geometry,
+focus ring (2 px accent + 2 px offset, `:focus-visible` only), motion durations, and the existing
+light/dark macOS palette mapped to decision 0001 D4. Components use tokens instead of raw spacing,
+type, or radius pixels (enforced by `scripts/design-test.mjs`). `Density` is persisted as
+`density` (`comfortable` | `compact`) in `settings.json` and threaded through `densityMetrics` in
+`src/graph.js` so card header/row heights, row slots, edges, camera anchors, and CSS variables
+(`html[data-density]`) stay consistent. Cards are named groups (`<name>, <count> items`), rows and
+tree items expose `aria-selected`/`aria-expanded`, toolbar controls carry `aria-keyshortcuts`
+from `src/shortcuts.json`, overlays dim edges, toasts stack at most three above the safe frame
+with Undo/Reveal and auto-dismiss, invalid drops get a dashed error ring + no-entry cursor, and
+`prefers-reduced-motion` / Animations off plus `prefers-contrast: more` are honoured in CSS and
+canvas/camera code. `src-tauri/tests/settings_test.rs` covers density defaults, roundtrip,
+validation, and hand-edit normalization.
+
 The RKS-154 checks cover on-demand size and sorting with a fake size-job bus: the footer shows
 loaded counts only before any calculation; selecting a folder shows `—` with **Calculate size**;
 the job sends `maxNodes: 250000`, `maxDepth: 64`, `includeHeavy: false`, and a fresh `jobId`;
@@ -988,7 +1015,12 @@ sort checks sync; the Largest panel starts a bounded root scan with progress and
 top-10 bars/percentages/flags and the footer total, expands to 100 via **Show all**, reveals and
 selects a deep item, labels capped scans, and clears/cancels on root change or close.
 `RECORDING_DIR=…` additionally captures `rks-154-calculate-sort-largest.webm` alongside the
-RKS-152 navigation recording.
+RKS-152 navigation recording. `DESIGN_MATRIX_DIR=docs/screenshots/design` runs the RKS-155 capture
+pass (once, on the DPR-1 pass) and writes light/dark PNGs for the ten surfaces plus
+`density-comfortable-*` and `density-compact-*`; the checks also cover density switching and
+persistence, focus rings, ARIA names/keyshortcuts/live regions, the toast stack, invalid drop
+targets, minimap keyboard navigation, palette focus/edge dimming, and reduced-motion/Animations
+off behaviour.
 
 ## Security baseline
 

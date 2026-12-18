@@ -39,6 +39,12 @@ jobs:
       - name: Layout tests
         run: npm run test:layout
 
+      - name: Design-system tests
+        run: npm run test:design
+
+      - name: Contrast audit
+        run: npm run test:contrast
+
       - name: Rust format check
         working-directory: src-tauri
         run: cargo fmt --check

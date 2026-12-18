@@ -137,6 +137,37 @@ function selectedNode() {
   return state.selected ? store.nodeFor(state.selected) : null;
 }
 
+/**
+ * Label toolbar controls with their real keyboard shortcuts from the shared
+ * registry (`aria-keyshortcuts` uses WAI-ARIA key names: Meta+Z, Control+Z…).
+ */
+function applyToolbarShortcuts() {
+  const registry = shortcuts.getShortcutRegistry();
+  if (!registry) return;
+  const platform = ui.platformKey();
+  const mapping = {
+    "btn-open": "file.open",
+    "btn-undo": "edit.undo",
+    "btn-redo": "edit.redo",
+    "btn-settings": "app.settings",
+    "search-input": "search.focus",
+    "btn-inspector": "view.inspector",
+    "btn-files": "view.showFiles",
+    "btn-hidden": "view.showHidden",
+    "btn-fit": "view.fit",
+    "btn-fit-selection": "view.fitSelection",
+    "btn-zoom-in": "view.zoomIn",
+    "btn-zoom-out": "view.zoomOut",
+    "btn-minimap-toggle": "view.toggleMinimap",
+    "palette-input": "view.commandPalette",
+  };
+  for (const [elementId, actionId] of Object.entries(mapping)) {
+    const element = document.getElementById(elementId);
+    const value = shortcuts.ariaKeyShortcutsForAction(registry, actionId, platform);
+    if (element && value) element.setAttribute("aria-keyshortcuts", value);
+  }
+}
+
 /* ------------------------------------------------------------------ boot */
 
 async function boot() {
@@ -149,6 +180,7 @@ async function boot() {
   } catch {
     // The DOM's legacy accelerators still work without the shared registry.
   }
+  applyToolbarShortcuts();
   createGraph();
   createNavigation();
   createFileManagement();
@@ -251,7 +283,10 @@ function createNavigation() {
       input: paletteInput,
       results: paletteResults,
       onRun: (item) => runPaletteItem(item),
-      onClose: () => syncMenuState(),
+      onClose: () => {
+        ui.syncOverlayClass();
+        syncMenuState();
+      },
     });
   }
 
@@ -374,6 +409,7 @@ function toggleMinimap() {
 function openCommandPalette() {
   if (!palette || palette.isOpen()) return;
   palette.open(buildPaletteIndex());
+  ui.syncOverlayClass();
 }
 
 function openShortcutSheet() {
@@ -997,6 +1033,7 @@ function renderStructure(options = {}) {
     matches,
     query: state.search,
     sortBy: state.settings.sortBy,
+    density: state.settings.density,
     currentMatch: store.currentSearchMatch()?.path ?? null,
     animate: options.animate === true,
     anchorPath: options.anchorPath ?? focusAnchorPath(),
@@ -1203,6 +1240,8 @@ function applySettings({ rerender = false } = {}) {
   document.documentElement.dataset.animations = state.settings.animations
     ? "on"
     : "off";
+  document.documentElement.dataset.density =
+    state.settings.density === "compact" ? "compact" : "comfortable";
   if (rerender && state.root) {
     // Visibility filters change the authoritative result set, not just the
     // local rows, so an active query is re-run against the backend.
@@ -1277,7 +1316,10 @@ async function openSettingsSheet() {
     automationEnabled,
     onChange: (patch) =>
       updateAppSettings(patch, {
-        rerender: "showFiles" in patch || "showHidden" in patch,
+        rerender:
+          "showFiles" in patch ||
+          "showHidden" in patch ||
+          "density" in patch,
       }),
     onAutomationChange: async (enabled) => {
       if (!root) return false;
@@ -3910,6 +3952,7 @@ async function mapLimit(items, limit, task) {
 window.foldgraph = {
   state,
   store,
+  ui,
   get graph() {
     return graph;
   },

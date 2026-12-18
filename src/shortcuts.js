@@ -300,6 +300,61 @@ export function resolveActionForKey(data, event, platform) {
   return null;
 }
 
+const ARIA_KEY_NAMES = {
+  up: "ArrowUp",
+  down: "ArrowDown",
+  left: "ArrowLeft",
+  right: "ArrowRight",
+  enter: "Enter",
+  return: "Enter",
+  escape: "Escape",
+  esc: "Escape",
+  tab: "Tab",
+  space: "Space",
+  backspace: "Backspace",
+  delete: "Delete",
+};
+
+/**
+ * Convert a Tauri-style accelerator into the WAI-ARIA `aria-keyshortcuts`
+ * syntax (e.g. "Meta+Shift+Z" on macOS, "Control+Shift+Z" elsewhere).
+ */
+export function ariaKeyShortcuts(value, platform) {
+  const accel = acceleratorString(value, platform);
+  if (!accel) return "";
+  const tokens = splitAccelerator(accel);
+  const mac = isMac(platform);
+  const modifiers = [];
+  let key = "";
+  for (const token of tokens) {
+    const lower = token.toLowerCase();
+    if (lower === "cmdorctrl" || lower === "commandorcontrol") {
+      modifiers.push(mac ? "Meta" : "Control");
+    } else if (lower === "cmd" || lower === "command" || lower === "meta" || lower === "super") {
+      modifiers.push("Meta");
+    } else if (lower === "ctrl" || lower === "control") {
+      modifiers.push("Control");
+    } else if (lower === "shift") {
+      modifiers.push("Shift");
+    } else if (lower === "alt" || lower === "option") {
+      modifiers.push("Alt");
+    } else {
+      key = token;
+    }
+  }
+  if (!key) return "";
+  const lower = key.toLowerCase();
+  const name = ARIA_KEY_NAMES[lower] ?? (lower.length === 1 ? lower.toUpperCase() : key);
+  return [...modifiers, name].join("+");
+}
+
+/** `aria-keyshortcuts` value for a registry action id, or "" when none. */
+export function ariaKeyShortcutsForAction(data, id, platform) {
+  const action = actionById(data, id);
+  if (!action) return "";
+  return ariaKeyShortcuts(action.accelerator, platform);
+}
+
 /** Palette action entries, ordered. */
 export function paletteActions(data) {
   return (data?.actions ?? [])

@@ -167,6 +167,27 @@ export function truncateMiddle(name, max = 32) {
 }
 
 /**
+ * Truncate a path in the middle while always keeping the final name and its
+ * extension visible. Used where a path is shown in a narrow fixed-width slot;
+ * callers keep the full path in `title`/`aria-label`.
+ * @param {string} path
+ * @param {number} [max]
+ * @returns {string}
+ */
+export function truncatePath(path, max = 48) {
+  const text = String(path ?? "");
+  if (text.length <= max) return text;
+  if (max <= 8) return truncateMiddle(text, max);
+  const base = baseName(text);
+  const tail = Math.min(
+    Math.max(base.length + 1, Math.floor((max - 1) / 2)),
+    max - 4,
+  );
+  const head = Math.max(1, max - 1 - tail);
+  return `${text.slice(0, head)}…${text.slice(text.length - tail)}`;
+}
+
+/**
  * Human-readable node kind for the inspector.
  * @param {import("./store.js").NodeDto} node
  * @returns {string}
