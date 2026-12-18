@@ -181,6 +181,9 @@ export function createMinimapController({ panel, canvas, getSnapshot, onJump }) 
   let pointerId = null;
   let lastViewportRect = null;
   let lastTransform = null;
+  /** Cached map layer (background + cards) so camera-only redraws copy it. */
+  const cardLayer = document.createElement("canvas");
+  let cardLayerKey = null;
 
   function draw() {
     frame = 0;
@@ -207,45 +210,83 @@ export function createMinimapController({ panel, canvas, getSnapshot, onJump }) 
 
     transform = minimapTransform(snapshot.bounds, { width, height });
     lastTransform = { ...transform };
-    context.clearRect(0, 0, width, height);
-
-    // Soft map background.
-    context.fillStyle = surface;
-    context.beginPath();
-    context.roundRect?.(0.5, 0.5, width - 1, height - 1, 8);
-    if (!context.roundRect) context.rect(0.5, 0.5, width - 1, height - 1);
-    context.fill();
 
     const selection = new Set(snapshot.selection ?? []);
     const matches = new Set(snapshot.matches ?? []);
     const currentMatch = snapshot.currentMatch ?? null;
     const cards = snapshot.groups ?? [];
     const cardWidth = 204;
+    // The card layer only changes when layout/selection/search/theme changes;
+    // panning redraws just the viewport rectangle over the cached layer.
+    const layerKey = [
+      cards,
+      selection.size ? [...selection].sort().join("\u0000") : "",
+      matches.size ? [...matches].sort().join("\u0000") : "",
+      currentMatch ?? "",
+      accent,
+      surface,
+      cardColor,
+      selectedColor,
+      width,
+      height,
+      canvas.width,
+      canvas.height,
+    ];
+    const sameLayer =
+      cardLayerKey &&
+      cardLayerKey.length === layerKey.length &&
+      layerKey.every((value, index) => cardLayerKey[index] === value);
 
-    for (const group of cards) {
-      const topLeft = worldPointToMinimap(
-        { x: group.x, y: group.y },
-        transform,
-      );
-      const cardHeight = Math.max(2, group.height * transform.scale);
-      const w = Math.max(4, (group.width ?? cardWidth) * transform.scale);
-      const h = Math.max(2, cardHeight);
-      const isSelected = selection.has(group.path);
-      const isMatch = matches.has(group.path);
-      const isCurrent = currentMatch === group.path;
-      context.fillStyle =
-        isCurrent || isSelected
-          ? selectedColor
-          : isMatch
-            ? accent
-            : cardColor;
-      context.globalAlpha = isCurrent || isSelected ? 0.95 : isMatch ? 0.7 : 0.85;
-      context.beginPath();
-      context.roundRect?.(topLeft.x, topLeft.y, w, h, 1.5);
-      if (!context.roundRect) context.rect(topLeft.x, topLeft.y, w, h);
-      context.fill();
+    if (!sameLayer) {
+      cardLayer.width = canvas.width;
+      cardLayer.height = canvas.height;
+      const layerContext = cardLayer.getContext("2d");
+      if (!layerContext) return;
+      const ratio = width > 0 ? canvas.width / width : 1;
+      layerContext.setTransform(ratio, 0, 0, ratio, 0, 0);
+      layerContext.clearRect(0, 0, width, height);
+      // Soft map background.
+      layerContext.fillStyle = surface;
+      layerContext.beginPath();
+      layerContext.roundRect?.(0.5, 0.5, width - 1, height - 1, 8);
+      if (!layerContext.roundRect) {
+        layerContext.rect(0.5, 0.5, width - 1, height - 1);
+      }
+      layerContext.fill();
+
+      for (const group of cards) {
+        const topLeft = worldPointToMinimap(
+          { x: group.x, y: group.y },
+          transform,
+        );
+        const cardHeight = Math.max(2, group.height * transform.scale);
+        const w = Math.max(4, (group.width ?? cardWidth) * transform.scale);
+        const h = Math.max(2, cardHeight);
+        const isSelected = selection.has(group.path);
+        const isMatch = matches.has(group.path);
+        const isCurrent = currentMatch === group.path;
+        layerContext.fillStyle =
+          isCurrent || isSelected
+            ? selectedColor
+            : isMatch
+              ? accent
+              : cardColor;
+        layerContext.globalAlpha =
+          isCurrent || isSelected ? 0.95 : isMatch ? 0.7 : 0.85;
+        layerContext.beginPath();
+        layerContext.roundRect?.(topLeft.x, topLeft.y, w, h, 1.5);
+        if (!layerContext.roundRect) {
+          layerContext.rect(topLeft.x, topLeft.y, w, h);
+        }
+        layerContext.fill();
+      }
+      layerContext.globalAlpha = 1;
+      cardLayerKey = layerKey;
     }
+
+    context.clearRect(0, 0, width, height);
     context.globalAlpha = 1;
+    context.drawImage(cardLayer, 0, 0, width, height);
 
     const viewport = minimapViewportRect(
       snapshot.camera,

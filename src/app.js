@@ -67,6 +67,33 @@ let grantPending = false;
  */
 let renderedPreviewSignature = "";
 
+/** Dev-only perf HUD (RKS-156): off unless `?perf=1` or toggled in devtools. */
+let perfHudEnabled =
+  new URLSearchParams(window.location.search).get("perf") === "1";
+let perfHudTimer = 0;
+
+function updatePerfHud() {
+  if (!perfHudEnabled || !graph) return;
+  const stats = graph.getPerfStats?.();
+  if (stats) ui.renderPerfHud(stats);
+}
+
+/** Enable/disable the dev perf HUD; updates are throttled to ≤ 4 Hz. */
+function setPerfHud(enabled) {
+  perfHudEnabled = Boolean(enabled);
+  if (perfHudEnabled) {
+    updatePerfHud();
+    if (!perfHudTimer) perfHudTimer = setInterval(updatePerfHud, 250);
+  } else {
+    if (perfHudTimer) {
+      clearInterval(perfHudTimer);
+      perfHudTimer = 0;
+    }
+    ui.removePerfHud();
+  }
+  return perfHudEnabled;
+}
+
 /** Navigation layer: minimap, HUD, command palette. */
 let palette = null;
 let minimap = null;
@@ -182,6 +209,7 @@ async function boot() {
   }
   applyToolbarShortcuts();
   createGraph();
+  if (perfHudEnabled) setPerfHud(true);
   createNavigation();
   createFileManagement();
   wireEvents();
@@ -627,6 +655,7 @@ function createFileManagement() {
       renderSelection();
       loadDetails(path);
     },
+    onDragStateChange: (dragState) => graph?.setDragState?.(dragState),
   });
   ops.notifyHistory();
 }
@@ -1773,6 +1802,7 @@ function openInspectorPreview() {
 
 function focusDomForPath(path) {
   const element =
+    graph?.ensureElement?.(path) ??
     [...document.querySelectorAll(".file-row")].find(
       (candidate) => candidate.dataset.path === path,
     ) ??
@@ -3961,6 +3991,21 @@ window.foldgraph = {
   },
   get palette() {
     return palette;
+  },
+  perf: {
+    toggle(force) {
+      return setPerfHud(
+        force === undefined ? !perfHudEnabled : Boolean(force),
+      );
+    },
+    enable() {
+      return setPerfHud(true);
+    },
+    disable() {
+      return setPerfHud(false);
+    },
+    enabled: () => perfHudEnabled,
+    stats: () => graph?.getPerfStats?.() ?? null,
   },
   tree: () => store.buildTree(),
 };

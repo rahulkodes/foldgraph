@@ -135,26 +135,38 @@ pub fn current_root(state: State<'_, AppState>) -> Result<Option<RootInfo>, Stri
     Ok(state.current_root())
 }
 
-/// List one directory's children.
-#[tauri::command(async)]
-pub fn list_children(
+/// List one directory's children. Filesystem scan + sort run on a blocking
+/// worker so neither the Tauri main thread nor an async runtime worker stalls.
+#[tauri::command]
+pub async fn list_children(
+    app: tauri::AppHandle,
     root_id: String,
     dir: String,
-    state: State<'_, AppState>,
 ) -> Result<DirListing, String> {
-    state.list_children(&root_id, &dir)
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        state.list_children(&root_id, &dir)
+    })
+    .await
+    .map_err(|error| format!("list_children: worker failed: {error}"))?
 }
 
-/// Search the whole root by name, bounded to 500 matches and 20 levels.
-#[tauri::command(async)]
-pub fn search_tree(
+/// Search the whole root by name, bounded to 500 matches and 20 levels. The
+/// tree walk runs on a blocking worker (never the main thread).
+#[tauri::command]
+pub async fn search_tree(
+    app: tauri::AppHandle,
     root_id: String,
     query: String,
     show_files: bool,
     show_hidden: bool,
-    state: State<'_, AppState>,
 ) -> Result<SearchResults, String> {
-    state.search_tree(&root_id, &query, show_files, show_hidden)
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        state.search_tree(&root_id, &query, show_files, show_hidden)
+    })
+    .await
+    .map_err(|error| format!("search_tree: worker failed: {error}"))?
 }
 
 /// Recursive sizes for one or more folders in the open root. Runs on a worker
@@ -218,21 +230,26 @@ pub fn cancel_size_job(job_id: String, state: State<'_, AppState>) -> bool {
 }
 
 /// Replace the watched directories for one root. Emits `fs-changed` after a
-/// 250 ms per-directory debounce; it never lists anything itself.
-#[tauri::command(async)]
-pub fn watch_dirs(
+/// 250 ms per-directory debounce; it never lists anything itself. Watch setup
+/// runs on a blocking worker.
+#[tauri::command]
+pub async fn watch_dirs(
     app: tauri::AppHandle,
     root_id: String,
     dirs: Vec<String>,
-    state: State<'_, AppState>,
 ) -> Result<(), String> {
     let emitter = app.clone();
-    let sink: FsSink = Arc::new(move |event: FsChanged| {
-        if let Err(error) = emitter.emit("fs-changed", &event) {
-            eprintln!("foldgraph fs-changed: could not emit: {error}");
-        }
-    });
-    state.watch_dirs(&root_id, &dirs, sink).map(|_| ())
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let sink: FsSink = Arc::new(move |event: FsChanged| {
+            if let Err(error) = emitter.emit("fs-changed", &event) {
+                eprintln!("foldgraph fs-changed: could not emit: {error}");
+            }
+        });
+        state.watch_dirs(&root_id, &dirs, sink).map(|_| ())
+    })
+    .await
+    .map_err(|error| format!("watch_dirs: worker failed: {error}"))?
 }
 
 /// The macOS Files-and-Folders hint for a root, when it is in a TCC area.
@@ -245,51 +262,81 @@ pub fn permission_hint(
 }
 
 /// Open System Settings → Privacy & Security → Files and Folders.
-#[tauri::command(async)]
-pub fn open_privacy_settings() -> Result<(), String> {
-    permissions::open_settings()
+#[tauri::command]
+pub async fn open_privacy_settings() -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(permissions::open_settings)
+        .await
+        .map_err(|error| format!("open_privacy_settings: worker failed: {error}"))?
 }
 
-/// Return an icon as a PNG or SVG data URL.
-#[tauri::command(async)]
-pub fn get_icon(
+/// Return an icon as a PNG or SVG data URL. Icon extraction/decoding runs on
+/// a blocking worker; the renderer caps concurrent requests and cancels stale
+/// waiters.
+#[tauri::command]
+pub async fn get_icon(
+    app: tauri::AppHandle,
     root_id: String,
     path: String,
-    state: State<'_, AppState>,
 ) -> Result<String, String> {
-    state.get_icon(&root_id, &path)
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        state.get_icon(&root_id, &path)
+    })
+    .await
+    .map_err(|error| format!("get_icon: worker failed: {error}"))?
 }
 
-/// Inspector details for one node.
-#[tauri::command(async)]
-pub fn node_details(
+/// Inspector details for one node. Stat/read work runs on a blocking worker.
+#[tauri::command]
+pub async fn node_details(
+    app: tauri::AppHandle,
     root_id: String,
     path: String,
-    state: State<'_, AppState>,
 ) -> Result<NodeDetails, String> {
-    state.node_details(&root_id, &path)
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        state.node_details(&root_id, &path)
+    })
+    .await
+    .map_err(|error| format!("node_details: worker failed: {error}"))?
 }
 
 /// Reveal one node in the OS file manager.
-#[tauri::command(async)]
-pub fn reveal(root_id: String, path: String, state: State<'_, AppState>) -> Result<(), String> {
-    state.reveal(&root_id, &path)
+#[tauri::command]
+pub async fn reveal(app: tauri::AppHandle, root_id: String, path: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        state.reveal(&root_id, &path)
+    })
+    .await
+    .map_err(|error| format!("reveal: worker failed: {error}"))?
 }
 
 /// Open one node with the OS default application.
-#[tauri::command(async)]
-pub fn open_path(root_id: String, path: String, state: State<'_, AppState>) -> Result<(), String> {
-    state.open_path(&root_id, &path)
+#[tauri::command]
+pub async fn open_path(app: tauri::AppHandle, root_id: String, path: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        state.open_path(&root_id, &path)
+    })
+    .await
+    .map_err(|error| format!("open_path: worker failed: {error}"))?
 }
 
-/// Build a depth-capped snapshot for the agent seam.
-#[tauri::command(async)]
-pub fn snapshot(
+/// Build a depth-capped snapshot for the agent seam. The recursive walk runs
+/// on a blocking worker.
+#[tauri::command]
+pub async fn snapshot(
+    app: tauri::AppHandle,
     root_id: String,
     depth: u8,
-    state: State<'_, AppState>,
 ) -> Result<GraphSnapshot, String> {
-    state.snapshot(&root_id, depth)
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        state.snapshot(&root_id, depth)
+    })
+    .await
+    .map_err(|error| format!("snapshot: worker failed: {error}"))?
 }
 
 /// Validate operations and return a plan with conflicts and warnings.
@@ -316,20 +363,30 @@ pub fn plan_import(
 }
 
 /// Suggest the first free Keep Both name in a folder.
-#[tauri::command(async)]
-pub fn next_available_name(
+#[tauri::command]
+pub async fn next_available_name(
+    app: tauri::AppHandle,
     root_id: String,
     dir: String,
     name: String,
-    state: State<'_, AppState>,
 ) -> Result<String, String> {
-    state.next_available_name(&root_id, &dir, &name)
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        state.next_available_name(&root_id, &dir, &name)
+    })
+    .await
+    .map_err(|error| format!("next_available_name: worker failed: {error}"))?
 }
 
 /// Reveal the platform Trash folder.
-#[tauri::command(async)]
-pub fn reveal_trash(state: State<'_, AppState>) -> Result<(), String> {
-    state.reveal_trash()
+#[tauri::command]
+pub async fn reveal_trash(app: tauri::AppHandle) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        state.reveal_trash()
+    })
+    .await
+    .map_err(|error| format!("reveal_trash: worker failed: {error}"))?
 }
 
 /// Apply a stored plan. Emits `op-progress` after each attempted step.

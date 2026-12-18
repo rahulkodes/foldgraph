@@ -8,7 +8,10 @@
     "test:navigation": "node --test scripts/navigation-test.mjs",
     "test:insight": "node --test scripts/insight-test.mjs",
     "test:design": "node --test scripts/design-test.mjs",
+    "test:perf": "node --test scripts/perf-test.mjs",
     "test:contrast": "node scripts/contrast-test.mjs",
-    "test:all": "npm run test:layout && npm run test:navigation && npm run test:insight && npm run test:design && npm run test:contrast"
+    "perf:bench": "node scripts/perf-bench.mjs --all",
+    "perf:bench:ci": "node scripts/perf-bench.mjs --ci",
+    "test:all": "npm run test:layout && npm run test:navigation && npm run test:insight && npm run test:design && npm run test:perf && npm run test:contrast"
   }
 }

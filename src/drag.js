@@ -24,6 +24,7 @@ const SPRING_DELAY = 600;
  * @param {(path: string) => void} options.onSpringOpen
  * @param {(selection: { dropId: string, paths: string[], destination: string, copy: boolean }) => void} options.onExternalDrop
  * @param {(path: string, event: PointerEvent) => void} options.onEnsureSelected
+ * @param {(state: { sources: string[], target: { path: string, kind: "row" | "group" } | null, invalid: { path: string, kind: "row" | "group" } | null }) => void} [options.onDragStateChange]
  */
 export function createDragController({
   viewport,
@@ -33,6 +34,7 @@ export function createDragController({
   onSpringOpen,
   onExternalDrop,
   onEnsureSelected,
+  onDragStateChange,
 }) {
   const ghost = document.getElementById("drag-ghost");
   const ghostIcon = document.getElementById("drag-ghost-icon");
@@ -129,18 +131,46 @@ export function createDragController({
     return { path: surface.path, element: surface.element };
   }
 
+  function elementKind(element) {
+    return element?.classList?.contains("file-row") ? "row" : "group";
+  }
+
+  function notifyDragState() {
+    if (!onDragStateChange) return;
+    const target = session?.target
+      ? {
+          path: session.target.path,
+          kind: elementKind(session.target.element),
+        }
+      : null;
+    const invalidElement = session?.invalidElement ?? null;
+    const invalidPath =
+      invalidElement?.dataset?.path ??
+      (session?.rejected && session.rejected !== "invalid"
+        ? session.rejected
+        : null);
+    const invalid =
+      invalidPath && session?.active
+        ? {
+            path: invalidPath,
+            kind: invalidElement ? elementKind(invalidElement) : "row",
+          }
+        : null;
+    onDragStateChange({
+      sources: session?.active ? [...(session.sources ?? [])] : [],
+      target: session?.active ? target : null,
+      invalid,
+    });
+  }
+
   function paintTarget(target) {
-    for (const element of groupsLayer.querySelectorAll(".is-drop-target")) {
-      element.classList.remove("is-drop-target");
-    }
-    for (const element of document.querySelectorAll(
-      ".breadcrumb__link.is-drop-target, .breadcrumb__current.is-drop-target, .sidebar-item.is-drop-target",
-    )) {
+    for (const element of document.querySelectorAll(".is-drop-target")) {
       element.classList.remove("is-drop-target");
     }
     if (target?.element?.isConnected) {
       target.element.classList.add("is-drop-target");
     }
+    notifyDragState();
   }
 
   function paintInvalid(element) {
@@ -152,6 +182,7 @@ export function createDragController({
       Boolean(element?.isConnected),
     );
     if (element?.isConnected) element.classList.add("is-drop-invalid");
+    if (session) session.invalidElement = element ?? null;
   }
 
   function clearSpringTimer() {
@@ -177,6 +208,7 @@ export function createDragController({
       row?.classList.add("is-dragging");
       group?.classList.add("is-dragging");
     }
+    notifyDragState();
   }
 
   function cssEscape(value) {
@@ -248,10 +280,11 @@ export function createDragController({
       session.target?.path !== target?.path ||
       session.target?.element !== target?.element
     ) {
-      paintTarget(target);
       session.target = target;
+      paintTarget(target);
       clearSpringTimer();
     }
+    notifyDragState();
     springLoad(target);
   }
 
@@ -525,12 +558,7 @@ export function createDragController({
   function cleanup({ suppressClick = false } = {}) {
     if (session) {
       clearSpringTimer();
-      for (const element of groupsLayer.querySelectorAll(".is-drop-target")) {
-        element.classList.remove("is-drop-target");
-      }
-      for (const element of document.querySelectorAll(
-        ".breadcrumb__link.is-drop-target, .breadcrumb__current.is-drop-target, .sidebar-item.is-drop-target",
-      )) {
+      for (const element of document.querySelectorAll(".is-drop-target")) {
         element.classList.remove("is-drop-target");
       }
       paintInvalid(null);
@@ -555,6 +583,7 @@ export function createDragController({
         window.removeEventListener("click", swallow, true);
       }, 0);
     }
+    notifyDragState();
   }
 
   groupsLayer.addEventListener("pointerdown", onPointerDown);
