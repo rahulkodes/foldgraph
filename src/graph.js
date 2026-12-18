@@ -2977,64 +2977,95 @@ export function createGraphView(options) {
       ? `all|${density}|${count}`
       : `${density}|${count}|${rowIndices.join(",")}`;
     if (entry.regionSignature === regionKey) return;
-    const previousRowPaths = new Set();
-    for (const node of entry.regionNodes) {
-      if (node.dataset?.path) previousRowPaths.add(node.dataset.path);
-      node.remove();
-    }
-    entry.regionNodes = [];
-    entry.rowPaths = new Set();
-    entry.regionSignature = regionKey;
-    if (group.folded) {
-      for (const path of previousRowPaths) {
-        const element = rowElements.get(path);
-        if (element) {
-          rowElements.delete(path);
-          releaseIconOwner(element);
-        }
-      }
-      return;
-    }
+
+    // Build the desired row/spacer sequence without touching the DOM first.
+    // Existing row elements that stay in the window are kept in place: moving
+    // or detaching them would blur the focused row and interrupt a drag.
+    const desired = [];
+    const desiredPaths = new Set();
     const metrics = densityMetrics(density);
     const rowHeight = metrics.rowHeight || ROW_HEIGHT;
-    const nodes = [];
-    let cursor = 0;
-    for (const index of rowIndices) {
-      if (index < 0 || index >= group.rows.length) continue;
-      if (index > cursor) {
+    if (!group.folded) {
+      let cursor = 0;
+      for (const index of rowIndices) {
+        if (index < 0 || index >= group.rows.length) continue;
+        const row = group.rows[index];
+        const path = row.node.path;
+        if (desiredPaths.has(path)) {
+          cursor = Math.max(cursor, index + 1);
+          continue;
+        }
+        if (index > cursor) {
+          desired.push({ type: "spacer", height: (index - cursor) * rowHeight });
+        }
+        desired.push({ type: "row", path, index });
+        desiredPaths.add(path);
+        cursor = index + 1;
+      }
+      if (cursor < group.rows.length) {
+        desired.push({
+          type: "spacer",
+          height: (group.rows.length - cursor) * rowHeight,
+        });
+      }
+    }
+
+    const currentRowElements = new Map();
+    for (const node of entry.regionNodes) {
+      if (node.classList?.contains("file-row") && node.dataset?.path) {
+        currentRowElements.set(node.dataset.path, node);
+      }
+    }
+
+    // Remove leaving rows and old spacers. Rows that remain in the desired
+    // window stay attached in their current order.
+    for (const node of entry.regionNodes) {
+      const path = node.dataset?.path;
+      if (path && desiredPaths.has(path)) continue;
+      if (path) {
+        if (rowElements.get(path) === node) rowElements.delete(path);
+        releaseIconOwner(node);
+      }
+      node.remove();
+    }
+
+    const resolved = [];
+    for (const item of desired) {
+      if (item.type === "spacer") {
         const spacer = document.createElement("div");
         spacer.className = "row-spacer";
         spacer.setAttribute("aria-hidden", "true");
-        spacer.style.height = `${(index - cursor) * rowHeight}px`;
-        nodes.push(spacer);
+        spacer.style.height = `${item.height}px`;
+        resolved.push({ element: spacer, keep: false });
+        continue;
       }
-      const row = group.rows[index];
+      const row = group.rows[item.index];
       const element = getRowElement(row, group);
-      nodes.push(element);
-      entry.rowPaths.add(row.node.path);
-      cursor = index + 1;
-    }
-    if (cursor < group.rows.length) {
-      const spacer = document.createElement("div");
-      spacer.className = "row-spacer";
-      spacer.setAttribute("aria-hidden", "true");
-      spacer.style.height = `${(group.rows.length - cursor) * rowHeight}px`;
-      nodes.push(spacer);
-    }
-    const anchor = entry.trailing[0] ?? null;
-    for (const node of nodes) {
-      if (anchor) entry.body.insertBefore(node, anchor);
-      else entry.body.appendChild(node);
-    }
-    entry.regionNodes = nodes;
-    for (const path of previousRowPaths) {
-      if (entry.rowPaths.has(path)) continue;
-      const element = rowElements.get(path);
-      if (element) {
-        rowElements.delete(path);
-        releaseIconOwner(element);
+      const previous = currentRowElements.get(item.path);
+      if (previous && previous !== element) {
+        // Same path but a changed row signature: retire the old element.
+        if (rowElements.get(item.path) === element) releaseIconOwner(previous);
+        previous.remove();
       }
+      resolved.push({
+        element,
+        keep: previous === element,
+      });
     }
+
+    // Insert only the entering rows and spacers, working backwards from the
+    // trailing slot so kept row elements are never moved or detached.
+    const anchor = entry.trailing[0] ?? null;
+    let next = anchor;
+    for (let index = resolved.length - 1; index >= 0; index -= 1) {
+      const { element, keep } = resolved[index];
+      if (!keep) entry.body.insertBefore(element, next);
+      next = element;
+    }
+
+    entry.regionNodes = resolved.map((item) => item.element);
+    entry.rowPaths = desiredPaths;
+    entry.regionSignature = regionKey;
   }
 
   function createCardEntry(group) {
@@ -3282,16 +3313,6 @@ export function createGraphView(options) {
     updatePerfCounts();
     perfStats.windowSyncMs = Math.round((performance.now() - started) * 100) / 100;
     perfStats.lastSyncAt = performance.now();
-  }
-
-  function deactivateAllElements() {
-    for (const path of [...groupElements.keys()]) deactivateCard(path);
-    for (const key of [...activeEdges.keys()]) deactivateEdge(key);
-    edgeElements = [];
-    activeEdges.clear();
-    edgeLayer.replaceChildren();
-    rowElements.clear();
-    groupElements.clear();
   }
 
   function render(tree, renderOptions = {}) {
@@ -4226,7 +4247,11 @@ export function createGraphView(options) {
 
   function onGroupsFocusOut() {
     setTimeout(() => {
-      if (!groupsLayer.contains(document.activeElement)) focusedPath = null;
+      if (groupsLayer.contains(document.activeElement) || !focusedPath) return;
+      focusedPath = null;
+      // Drop the former focus pin right away so an offscreen card does not
+      // linger in the DOM until the next camera or structural sync.
+      if (layout.groups.length > 0) syncWindowNow({ structural: false });
     }, 0);
   }
 

@@ -87,8 +87,12 @@ never measures DOM and never calls `layoutViolations()` (that helper remains tes
   are bounded (`CARD_POOL_LIMIT = 360`, `ROW_POOL_LIMIT = 1400`, `EDGE_POOL_LIMIT = 360`).
 - Card/row content signatures include node text/flags, row list, expansion, sort mode,
   size info, notes, and editing state. Unchanged cards are left alone on structural
-  renders; a row-window change reuses existing row elements for indices that remain
-  visible and only adds/removes the entering/leaving rows and spacers.
+  renders. Row-window sync is incremental: row elements that remain in the window stay
+  attached in place and are never moved or detached; only entering rows/spacers are
+  inserted and leaving rows are removed. This keeps DOM focus (`document.activeElement`),
+  the focused-path pin, and an active drag-source row intact while panning a tall card.
+  Losing focus outside the groups layer clears the focus pin and immediately re-runs the
+  window sync so the former pin does not linger in the DOM.
 - Detached card/row elements release their pending `get_icon` waiters. Queued requests
   with no waiters are skipped; in-flight results for a different root or released images
   are ignored. `ICON_CACHE_LIMIT = 256` LRU-bounds cached data URLs; concurrency stays 8.
@@ -139,6 +143,35 @@ explicit toggles. When enabled it updates at most 4 Hz, has `pointer-events: non
 `aria-hidden="true"`, and shows:
 `render <ms> · layout <ms> · frame <ms> · cards <n>/<total> · rows <n>/<total>`.
 It is documented in the README performance section.
+
+## Packaged WKWebView sanity check (2026-12-18)
+
+The release app was built with `scripts/build-dmg.sh` (DMG checksum
+`8900e4556984e3efb559f5293f03fb559c85b8ff14913c0ba7f4063a73e703bf`), launched from the
+mounted DMG copy, and exercised against a 621-file / 63-folder disk fixture (400-row
+`00-Big`, 100-item `100-Child`, 10-level `Chain-01`, 60 two-file folders). Because the
+CLI host has no macOS Accessibility permission, pointer/keyboard/wheel events were
+dispatched through the real DOM handlers inside the packaged WKWebView via WebKit JS
+evaluation on a re-signed copy of the same DMG binary (only `get-task-allow` added so
+lldb could evaluate JavaScript); the stock DMG app was also launched to verify the clean
+Welcome screen.
+
+| Check | Packaged WKWebView result |
+| --- | --- |
+| Fresh launch | Welcome screen; `perf.enabled() === false`, `#perf-hud` absent from DOM |
+| `window.foldgraph.perf.toggle()` | HUD appears, `pointer-events: none`, `aria-hidden="true"`; `render 1.0ms · layout 0.0ms · frame 1.0ms · cards 1/1 · rows 5/5` |
+| Reload at `tauri://localhost/?perf=1` | HUD on without console toggle (`perf.enabled() === true`) |
+| Select `00-Big` (400 rows) | `render 5.0ms · layout 1.0ms · frame 1.0ms · cards 2/2 · rows 198/463`; 135 of 400 rows instantiated; DOM 1,692 elements |
+| Expand 100-child card | Input → settled paint 64 ms; 0 long tasks; rows 100; `render 6.0ms · layout 0.0ms · frame 2.0ms · cards 2/3 · rows 163/168` |
+| Collapse 100-child card | 51 ms; 0 long tasks |
+| Steady pan/zoom while `00-Big` selected (120 frames) | 60 fps average; p50 17 ms, p95 18 ms (1 ms WKWebView timer resolution), 0 dropped; HUD `frame 1.0ms · cards 2/2 · rows 211/463`; DOM 1,770 |
+| Focus retention across row-window shift | Focused `big-226.txt` stayed the same DOM node and `document.activeElement` after a 140 px wheel pan; `big-133..267` → `big-143..277`; only the 10 leaving rows detached, focused row never detached; tab stop stayed `big-226.txt` |
+| Search → reveal deep chain | Query `deep-needle` revealed the 10-level chain and marked the row `.is-search-current` in 252 ms including the 200 ms debounce; 11 chain cards instantiated |
+| Command palette reveal | `⌘K` → `deep-needle` → Enter selected/focused the deep row, closed the palette, and moved the camera |
+| Minimap jump | 168×108 canvas click moved camera; selected deep row stayed instantiated while only 1/12 cards and 1/78 rows remained in the DOM |
+| Drag/drop + undo | Dragged `Folder-60` row onto `Folder-06`; ghost/valid drop target shown, move applied on disk, root count 63→62; `⌘Z` restored the folder on disk and in the graph |
+| Keyboard tree navigation | `End` selected/focused/materialized the last visible row; `Home` selected/focused the root header; one tab stop |
+| Inline rename + undo | `End` then Enter opened the focused inline editor; committing renamed `Folder-60` → `Folder-60-renamed` on disk; `⌘Z` restored it |
 
 ## Rust side audit
 

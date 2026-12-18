@@ -444,8 +444,12 @@ npm run perf:bench:ci         # same as --ci
 ```
 
 The **dev perf HUD** is off by default and absent from the DOM unless enabled with `?perf=1` or
-from devtools (`window.foldgraph.perf.toggle()`, `.enable()`, `.disable()`, `.stats()`). It shows
-last render/layout/frame time (ms) and instantiated cards/rows against layout totals at ≤ 4 Hz,
+from devtools (`window.foldgraph.perf.toggle()`, `.enable()`, `.disable()`, `.stats()`). The
+packaged release-app WKWebView sanity numbers (HUD off by default, `?perf=1` and console toggle,
+culling, focus retention, drag/search/keyboard/rename/minimap checks) are recorded in
+[`docs/decisions/0004-performance-budgets-and-culling.md`](docs/decisions/0004-performance-budgets-and-culling.md).
+When enabled it shows last render/layout/frame time (ms) and instantiated cards/rows against
+layout totals at ≤ 4 Hz,
 with `pointer-events: none` and `aria-hidden="true"`. `window.foldgraph.graph.getPerfStats()`
 always exposes the same counters (`layoutMs`, `renderMs`, `frameMs`, `windowSyncMs`,
 `instantiatedCards/totalCards`, `instantiatedRows/totalRows`, `instantiatedEdges/totalEdges`) for

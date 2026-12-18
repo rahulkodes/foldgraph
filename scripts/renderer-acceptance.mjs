@@ -10655,6 +10655,234 @@ async function runPass(deviceScaleFactor) {
     bigCardView,
   );
 
+  // Focus retention across row-window churn: a row that remains in the window
+  // must stay attached (same DOM node) so panning does not blur it or clear
+  // focusedPath.
+  const focusRowPath = `${CULL_BIG}/big-226.txt`;
+  await cullPage.evaluate((path) => {
+    const graph = window.foldgraph.graph;
+    const row = graph
+      .getLayout()
+      .rows.find((entry) => entry.node.path === path);
+    if (!row) return;
+    graph.centerOnWorldPoint(
+      { x: row.x + row.width / 2, y: row.y + row.height / 2 },
+      { animate: false },
+    );
+  }, focusRowPath);
+  await cullPage.waitForTimeout(120);
+  await cullPage.evaluate((path) => {
+    window.foldgraph.graph.focusItem(path, { moveCamera: false });
+  }, focusRowPath);
+  await cullPage.waitForTimeout(120);
+  const focusBefore = await cullPage.evaluate((path) => {
+    const owner = path.slice(0, path.lastIndexOf("/"));
+    const card = document.querySelector(
+      `.dir-group[data-path="${owner}"]`,
+    );
+    const row = document.querySelector(`.file-row[data-path="${path}"]`);
+    window.__rks156FocusRow = row;
+    window.__rks156FocusRemoved = [];
+    const body = row?.closest(".dir-group__body");
+    if (body) {
+      window.__rks156FocusObserver = new MutationObserver((records) => {
+        for (const record of records) {
+          for (const removed of record.removedNodes) {
+            if (
+              removed.nodeType === 1 &&
+              removed.classList?.contains("file-row")
+            ) {
+              window.__rks156FocusRemoved.push(removed.dataset.path);
+            }
+          }
+        }
+      });
+      window.__rks156FocusObserver.observe(body, { childList: true });
+    }
+    const rows = [
+      ...(card?.querySelectorAll(".file-row") ?? []),
+    ].map((element) => element.dataset.path);
+    return {
+      present: Boolean(row),
+      active: document.activeElement === row,
+      firstRow: rows[0] ?? null,
+      lastRow: rows.at(-1) ?? null,
+      rowCount: rows.length,
+      tabStop: window.foldgraph.graph.getTabStop(),
+    };
+  }, focusRowPath);
+  await cullPage.evaluate(() => {
+    const viewport = document.getElementById("viewport");
+    const rect = viewport.getBoundingClientRect();
+    viewport.dispatchEvent(
+      new WheelEvent("wheel", {
+        bubbles: true,
+        cancelable: true,
+        deltaY: 140,
+        clientX: rect.left + rect.width / 2,
+        clientY: rect.top + rect.height / 2,
+      }),
+    );
+  });
+  await cullPage.waitForTimeout(180);
+  const focusAfter = await cullPage.evaluate((path) => {
+    window.__rks156FocusObserver?.disconnect();
+    const owner = path.slice(0, path.lastIndexOf("/"));
+    const card = document.querySelector(
+      `.dir-group[data-path="${owner}"]`,
+    );
+    const row = document.querySelector(`.file-row[data-path="${path}"]`);
+    const rows = [
+      ...(card?.querySelectorAll(".file-row") ?? []),
+    ].map((element) => element.dataset.path);
+    return {
+      present: Boolean(row),
+      sameNode: row === window.__rks156FocusRow,
+      active: document.activeElement === row,
+      activePath: document.activeElement?.dataset?.path ?? null,
+      firstRow: rows[0] ?? null,
+      lastRow: rows.at(-1) ?? null,
+      rowCount: rows.length,
+      tabStop: window.foldgraph.graph.getTabStop(),
+      detachedRows: [...(window.__rks156FocusRemoved ?? [])],
+    };
+  }, focusRowPath);
+  check(
+    `${prefix}: RKS-156 panning a row-windowed card keeps the focused row attached and focused`,
+    focusBefore.present === true &&
+      focusBefore.active === true &&
+      focusBefore.tabStop === focusRowPath &&
+      focusAfter.present === true &&
+      focusAfter.sameNode === true &&
+      focusAfter.active === true &&
+      focusAfter.activePath === focusRowPath &&
+      focusAfter.tabStop === focusRowPath &&
+      focusAfter.firstRow !== focusBefore.firstRow &&
+      focusAfter.rowCount > 0 &&
+      focusAfter.rowCount < 400 &&
+      !focusAfter.detachedRows.includes(focusRowPath),
+    { before: focusBefore, after: focusAfter },
+  );
+
+  // Drag-source row retention across row-window churn: a dragged row pinned in
+  // the window must not be detached or re-created mid-drag when the row index
+  // window shifts, and its drag state/classes must survive the sync.
+  const dragRowPath = `${CULL_BIG}/big-230.txt`;
+  const dragBefore = await cullPage.evaluate((path) => {
+    const row = document.querySelector(`.file-row[data-path="${path}"]`);
+    const owner = path.slice(0, path.lastIndexOf("/"));
+    const card = document.querySelector(`.dir-group[data-path="${owner}"]`);
+    if (!row) return { present: false };
+    const rect = row.getBoundingClientRect();
+    window.__rks156DragRow = row;
+    window.__rks156DragRemoved = [];
+    const body = row.closest(".dir-group__body");
+    if (body) {
+      window.__rks156DragObserver = new MutationObserver((records) => {
+        for (const record of records) {
+          for (const removed of record.removedNodes) {
+            if (
+              removed.nodeType === 1 &&
+              removed.classList?.contains("file-row")
+            ) {
+              window.__rks156DragRemoved.push(removed.dataset.path);
+            }
+          }
+        }
+      });
+      window.__rks156DragObserver.observe(body, { childList: true });
+    }
+    row.dispatchEvent(
+      new PointerEvent("pointerdown", {
+        bubbles: true,
+        cancelable: true,
+        button: 0,
+        pointerId: 21,
+        clientX: rect.left + 24,
+        clientY: rect.top + rect.height / 2,
+        metaKey: true,
+      }),
+    );
+    window.dispatchEvent(
+      new PointerEvent("pointermove", {
+        bubbles: true,
+        cancelable: true,
+        pointerId: 21,
+        clientX: rect.left + 32,
+        clientY: rect.top + rect.height / 2 + 6,
+      }),
+    );
+    const rows = [
+      ...(card?.querySelectorAll(".file-row") ?? []),
+    ].map((element) => element.dataset.path);
+    return {
+      present: true,
+      dragging:
+        row.classList.contains("is-dragging") &&
+        window.foldgraph.graph.getPerfStats().instantiatedRows > 0,
+      ghost:
+        document.getElementById("drag-ghost")?.hidden === false,
+      firstRow: rows[0] ?? null,
+    };
+  }, dragRowPath);
+  await cullPage.evaluate(() => {
+    const viewport = document.getElementById("viewport");
+    const rect = viewport.getBoundingClientRect();
+    viewport.dispatchEvent(
+      new WheelEvent("wheel", {
+        bubbles: true,
+        cancelable: true,
+        deltaY: 140,
+        clientX: rect.left + rect.width / 2,
+        clientY: rect.top + rect.height / 2,
+      }),
+    );
+  });
+  await cullPage.waitForTimeout(180);
+  const dragAfter = await cullPage.evaluate((path) => {
+    window.__rks156DragObserver?.disconnect();
+    const owner = path.slice(0, path.lastIndexOf("/"));
+    const card = document.querySelector(
+      `.dir-group[data-path="${owner}"]`,
+    );
+    const row = document.querySelector(`.file-row[data-path="${path}"]`);
+    const rows = [
+      ...(card?.querySelectorAll(".file-row") ?? []),
+    ].map((element) => element.dataset.path);
+    return {
+      present: Boolean(row),
+      sameNode: row === window.__rks156DragRow,
+      dragging: row?.classList.contains("is-dragging") ?? false,
+      ghost: document.getElementById("drag-ghost")?.hidden === false,
+      firstRow: rows[0] ?? null,
+      detachedRows: [...(window.__rks156DragRemoved ?? [])],
+    };
+  }, dragRowPath);
+  await cullPage.keyboard.press("Escape");
+  await cullPage.waitForTimeout(80);
+  const dragCleared = await cullPage.evaluate(
+    (path) =>
+      !document
+        .querySelector(`.file-row[data-path="${path}"]`)
+        ?.classList.contains("is-dragging") &&
+      document.getElementById("drag-ghost")?.hidden === true,
+    dragRowPath,
+  );
+  check(
+    `${prefix}: RKS-156 panning during a drag keeps the source row attached with drag state`,
+    dragBefore.present === true &&
+      dragBefore.dragging === true &&
+      dragBefore.ghost === true &&
+      dragAfter.present === true &&
+      dragAfter.sameNode === true &&
+      dragAfter.dragging === true &&
+      dragAfter.ghost === true &&
+      dragAfter.firstRow !== dragBefore.firstRow &&
+      !dragAfter.detachedRows.includes(dragRowPath) &&
+      dragCleared === true,
+    { before: dragBefore, after: dragAfter, cleared: dragCleared },
+  );
+
   // Search reveal → select, then pan/zoom far away: the selected and
   // search-current row must remain instantiated (pinned) while DOM stays bounded.
   await cullPage.fill("#search-input", "needle-file");
