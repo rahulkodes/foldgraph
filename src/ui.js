@@ -15,6 +15,15 @@ import {
   kindLabel,
   plural,
 } from "./format.js";
+import {
+  formatFooterTotal,
+  formatLargestTotal,
+  formatPercent,
+  formatSizeProgress,
+  formatSizeSummary,
+  formatFlagNotes,
+  percentOf,
+} from "./insight.js";
 
 const PLATFORM_NAMES = {
   macos: "macOS",
@@ -88,6 +97,9 @@ export function renderToolbar(options) {
     theme,
     inspectorOpen,
     busy,
+    sortBy,
+    sortDir,
+    largestOpen,
   } = options;
 
   const files = document.getElementById("btn-files");
@@ -122,6 +134,39 @@ export function renderToolbar(options) {
   if (inspector) {
     inspector.classList.toggle("is-active", Boolean(inspectorOpen));
     inspector.setAttribute("aria-pressed", String(Boolean(inspectorOpen)));
+  }
+
+  const sortField = document.getElementById("sort-field");
+  if (sortField) {
+    sortField.disabled = !hasRoot;
+    const value = ["name", "size", "modified", "kind"].includes(sortBy)
+      ? sortBy
+      : "name";
+    if (sortField.value !== value) sortField.value = value;
+  }
+  const sortDirButton = document.getElementById("btn-sort-dir");
+  if (sortDirButton) {
+    const descending = sortDir === "desc";
+    sortDirButton.disabled = !hasRoot;
+    sortDirButton.setAttribute("aria-pressed", String(descending));
+    const label = descending
+      ? "Sort direction: descending"
+      : "Sort direction: ascending";
+    sortDirButton.setAttribute("aria-label", label);
+    sortDirButton.title = `${label}. Click to toggle.`;
+    sortDirButton.innerHTML = iconSvg(
+      descending ? "chevron-down" : "chevron-up",
+      14,
+    );
+  }
+  const largest = document.getElementById("btn-largest");
+  if (largest) {
+    largest.disabled = !hasRoot;
+    largest.setAttribute("aria-pressed", String(Boolean(largestOpen)));
+    largest.classList.toggle("is-active", Boolean(largestOpen));
+    largest.title = largestOpen
+      ? "Hide largest in this tree"
+      : "Largest in this tree";
   }
 
   const search = document.getElementById("search-input");
@@ -250,6 +295,7 @@ export function renderSidebar(options) {
     onOpen,
     recentError,
     onRemoveRecent,
+    rootSize,
   } = options;
   const location = document.getElementById("sidebar-location");
   const recentList = document.getElementById("sidebar-recents");
@@ -334,6 +380,19 @@ export function renderSidebar(options) {
       counts.textContent = `${plural(stats.total, "item")} · ${plural(stats.folders, "folder")} loaded`;
       footer.appendChild(counts);
 
+      if (rootSize) {
+        const total = document.createElement("span");
+        total.className = "sidebar-footer__total";
+        total.textContent = formatFooterTotal(rootSize);
+        const notes = formatFlagNotes(rootSize);
+        total.title = notes.length > 0 ? notes.join(" · ") : "Root folder total";
+        total.setAttribute(
+          "aria-label",
+          `${formatFooterTotal(rootSize)}${notes.length > 0 ? `, ${notes.join(", ")}` : ""}`,
+        );
+        footer.appendChild(total);
+      }
+
       const path = document.createElement("span");
       path.className = "sidebar-footer__path";
       path.textContent = root.path;
@@ -403,7 +462,19 @@ export function renderBreadcrumb(segments, onNavigate) {
  * @param {object} options
  */
 export function renderInspector(options) {
-  const { node, details, error, loading, iconFor } = options;
+  const {
+    node,
+    details,
+    error,
+    loading,
+    iconFor,
+    sizeInfo,
+    sizeJob,
+    sizeProgress,
+    sizeError,
+    onCalculateSize,
+    onCancelSize,
+  } = options;
   const body = document.getElementById("inspector-body");
   if (!body) return;
   body.replaceChildren();
@@ -442,17 +513,24 @@ export function renderInspector(options) {
   addDefinition(list, "Path", node.path, "mono break");
   const sizeValue =
     node.kind === "folder"
-      ? details?.size != null
-        ? formatBytes(details.size)
+      ? sizeInfo
+        ? formatBytes(sizeInfo.bytes)
         : "—"
       : formatBytes(details?.size ?? node.size);
   addDefinition(list, "Size", sizeValue, "mono");
 
   if (node.kind === "folder") {
-    const sizeNote = document.createElement("p");
-    sizeNote.className = "inspector__note";
-    sizeNote.textContent = "Folder size is computed only on request.";
-    list.appendChild(sizeNote);
+    list.appendChild(
+      buildFolderSizeBlock({
+        node,
+        sizeInfo,
+        sizeJob,
+        sizeProgress,
+        sizeError,
+        onCalculateSize,
+        onCancelSize,
+      }),
+    );
   }
 
   addDefinition(
@@ -480,6 +558,77 @@ export function renderInspector(options) {
   }
 
   setInspectorActionsEnabled(true);
+}
+
+/** On-demand folder size controls and result inside the inspector. */
+function buildFolderSizeBlock({
+  node,
+  sizeInfo,
+  sizeJob,
+  sizeProgress,
+  sizeError,
+  onCalculateSize,
+  onCancelSize,
+}) {
+  const block = document.createElement("div");
+  block.className = "inspector__size";
+
+  if (sizeJob) {
+    const running = document.createElement("p");
+    running.className = "inspector__size-progress";
+    running.setAttribute("role", "status");
+    running.setAttribute("aria-live", "polite");
+    running.dataset.jobId = sizeJob.jobId ?? "";
+    running.textContent = `Calculating… ${formatSizeProgress(sizeProgress)}`;
+    block.appendChild(running);
+
+    const cancel = document.createElement("button");
+    cancel.type = "button";
+    cancel.className = "button button--secondary inspector__size-action";
+    cancel.dataset.action = "cancel-size";
+    cancel.textContent = "Cancel";
+    cancel.setAttribute("aria-label", `Cancel calculating size of ${node.name}`);
+    cancel.addEventListener("click", () => onCancelSize?.());
+    block.appendChild(cancel);
+    return block;
+  }
+
+  if (sizeInfo) {
+    const summary = document.createElement("p");
+    summary.className = "inspector__size-summary";
+    summary.textContent = formatSizeSummary(sizeInfo);
+    block.appendChild(summary);
+    for (const note of formatFlagNotes(sizeInfo)) {
+      const line = document.createElement("p");
+      line.className = "inspector__size-note";
+      line.textContent = note;
+      block.appendChild(line);
+    }
+  }
+
+  if (sizeError) {
+    const failure = document.createElement("p");
+    failure.className = "inspector__error";
+    failure.innerHTML = `${iconSvg("alert", 13)}<span></span>`;
+    failure.querySelector("span").textContent = sizeError;
+    block.appendChild(failure);
+  }
+
+  const calculate = document.createElement("button");
+  calculate.type = "button";
+  calculate.className = "button button--secondary inspector__size-action";
+  calculate.dataset.action = "calculate-size";
+  calculate.textContent = sizeInfo ? "Recalculate size" : "Calculate size";
+  calculate.setAttribute(
+    "aria-label",
+    `${sizeInfo ? "Recalculate" : "Calculate"} size of ${node.name}`,
+  );
+  calculate.title = node.heavy
+    ? "Walk this heavy folder on demand (not listed in the graph)"
+    : "Walk this folder recursively to total its bytes";
+  calculate.addEventListener("click", () => onCalculateSize?.(node.path));
+  block.appendChild(calculate);
+  return block;
 }
 
 function addDefinition(list, label, value, className) {
@@ -530,6 +679,202 @@ export function showInspector(open) {
 export function isInspectorOpen() {
   const inspector = document.getElementById("inspector");
   return Boolean(inspector && !inspector.hidden);
+}
+
+/**
+ * Render the non-modal "Largest in this tree" panel docked in the viewport.
+ * @param {object} options
+ */
+export function renderLargestPanel(options) {
+  const panel = document.getElementById("largest-panel");
+  const body = document.getElementById("largest-panel-body");
+  if (!panel || !body) return;
+
+  const { open, root, state, onClose, onCancel, onScanAgain, onReveal, onToggleAll } =
+    options;
+  const visible = Boolean(open && root);
+  panel.hidden = !visible;
+  const close = document.getElementById("btn-close-largest");
+  if (close) close.onclick = () => onClose?.();
+  body.replaceChildren();
+  if (!visible) return;
+
+  const snapshot = state ?? { status: "idle" };
+  const status = snapshot.status ?? "idle";
+
+  if (status === "running") {
+    const progress = document.createElement("p");
+    progress.className = "largest-panel__progress";
+    progress.setAttribute("role", "status");
+    progress.setAttribute("aria-live", "polite");
+    progress.dataset.jobId = snapshot.jobId ?? "";
+    progress.textContent = `Scanning… ${formatSizeProgress(snapshot.progress)}`;
+    body.appendChild(progress);
+
+    const cancel = document.createElement("button");
+    cancel.type = "button";
+    cancel.className = "button button--secondary largest-panel__action";
+    cancel.dataset.action = "cancel-largest";
+    cancel.textContent = "Cancel";
+    cancel.addEventListener("click", () => onCancel?.());
+    body.appendChild(cancel);
+    return;
+  }
+
+  if (status === "cancelled") {
+    const note = document.createElement("p");
+    note.className = "largest-panel__cancelled";
+    note.textContent = "Cancelled";
+    body.appendChild(note);
+    const again = document.createElement("button");
+    again.type = "button";
+    again.className = "button button--secondary largest-panel__action";
+    again.dataset.action = "scan-again";
+    again.textContent = "Scan again";
+    again.addEventListener("click", () => onScanAgain?.());
+    body.appendChild(again);
+    return;
+  }
+
+  if (status === "error") {
+    const failure = document.createElement("p");
+    failure.className = "largest-panel__error";
+    failure.setAttribute("role", "alert");
+    failure.textContent = snapshot.error || "Could not scan this folder.";
+    body.appendChild(failure);
+    const again = document.createElement("button");
+    again.type = "button";
+    again.className = "button button--secondary largest-panel__action";
+    again.dataset.action = "scan-again";
+    again.textContent = "Scan again";
+    again.addEventListener("click", () => onScanAgain?.());
+    body.appendChild(again);
+    return;
+  }
+
+  if (status !== "done" || !snapshot.result) {
+    const idle = document.createElement("p");
+    idle.className = "largest-panel__idle";
+    idle.textContent = "Rank this tree's largest folders and files.";
+    body.appendChild(idle);
+    const scan = document.createElement("button");
+    scan.type = "button";
+    scan.className = "button button--secondary largest-panel__action";
+    scan.dataset.action = "scan-again";
+    scan.textContent = "Scan again";
+    scan.addEventListener("click", () => onScanAgain?.());
+    body.appendChild(scan);
+    return;
+  }
+
+  const result = snapshot.result;
+  const formatted = formatLargestTotal(result);
+  const total = document.createElement("p");
+  total.className = "largest-panel__total";
+  total.textContent = `Total: ${formatted.summary}`;
+  body.appendChild(total);
+
+  if (formatted.notes.length > 0) {
+    const flags = document.createElement("ul");
+    flags.className = "largest-panel__flags";
+    for (const note of formatted.notes) {
+      const item = document.createElement("li");
+      item.className = "largest-panel__flag";
+      item.textContent = note;
+      flags.appendChild(item);
+    }
+    body.appendChild(flags);
+  }
+
+  const entries = Array.isArray(result.entries) ? result.entries : [];
+  if (entries.length === 0) {
+    const empty = document.createElement("p");
+    empty.className = "largest-panel__idle";
+    empty.textContent = "No items to rank.";
+    body.appendChild(empty);
+    return;
+  }
+
+  const showAll = Boolean(snapshot.showAll);
+  const visibleEntries = showAll ? entries : entries.slice(0, 10);
+  const largest = entries[0]?.bytes ?? 0;
+  const list = document.createElement("ol");
+  list.className = "largest-panel__list";
+  for (const entry of visibleEntries) {
+    const item = document.createElement("li");
+    item.className = "largest-panel__item";
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "largest-panel__entry";
+    button.dataset.path = entry.path;
+    button.title = entry.path;
+    const percentText = formatPercent(entry.bytes, result.totalBytes);
+    button.setAttribute(
+      "aria-label",
+      `${entry.name}, ${formatBytes(entry.bytes)}, ${percentText} of total. Reveal in graph.`,
+    );
+
+    const line = document.createElement("span");
+    line.className = "largest-panel__entry-line";
+    const name = document.createElement("span");
+    name.className = "largest-panel__entry-name";
+    name.textContent = entry.name;
+    const value = document.createElement("span");
+    value.className = "largest-panel__entry-value";
+    value.textContent = `${formatBytes(entry.bytes)} · ${percentText}`;
+    line.append(name, value);
+
+    const track = document.createElement("span");
+    track.className = "largest-panel__bar";
+    track.setAttribute("aria-hidden", "true");
+    const fill = document.createElement("span");
+    fill.className = "largest-panel__bar-fill";
+    fill.style.width = `${Math.min(100, Math.max(0, percentOf(entry.bytes, largest)))}%`;
+    track.appendChild(fill);
+
+    button.append(line, track);
+    button.addEventListener("click", () => onReveal?.(entry.path));
+    item.appendChild(button);
+    list.appendChild(item);
+  }
+  body.appendChild(list);
+
+  if (entries.length > 10) {
+    const more = document.createElement("button");
+    more.type = "button";
+    more.className = "button button--secondary largest-panel__more";
+    more.dataset.action = "toggle-all";
+    more.setAttribute("aria-expanded", String(showAll));
+    more.textContent = showAll ? "Show top 10" : "Show all";
+    more.setAttribute(
+      "aria-label",
+      showAll
+        ? "Show top 10 largest items"
+        : `Show all ${entries.length} largest items`,
+    );
+    more.addEventListener("click", () => onToggleAll?.());
+    body.appendChild(more);
+  }
+}
+
+/**
+ * Update the progress line of a running size job in place. Only the text node
+ * changes: rebuilding the inspector or largest panel body on every
+ * `size-progress` event would replace the Cancel button, drop keyboard focus,
+ * and swallow pointer clicks.
+ * @param {{ kind?: string, jobId?: string | null, progress?: object }} options
+ */
+export function renderSizeProgress({ kind, jobId, progress } = {}) {
+  const isLargest = kind === "largest";
+  const bodyId = isLargest ? "largest-panel-body" : "inspector-body";
+  const selector = isLargest
+    ? ".largest-panel__progress"
+    : ".inspector__size-progress";
+  const line = document.getElementById(bodyId)?.querySelector(selector);
+  if (!line) return;
+  if (jobId != null && line.dataset.jobId !== jobId) return;
+  const prefix = isLargest ? "Scanning…" : "Calculating…";
+  line.textContent = `${prefix} ${formatSizeProgress(progress)}`;
 }
 
 /** Update the zoom HUD label. */

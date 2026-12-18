@@ -240,6 +240,61 @@
       "sheetGroup": null
     },
     {
+      "id": "view.sortName",
+      "label": "Sort by Name",
+      "paletteLabel": "Sort by Name",
+      "accelerator": null,
+      "menu": true,
+      "palette": false,
+      "aliases": ["sort name", "sort children"],
+      "precondition": "hasRoot",
+      "sheetGroup": null
+    },
+    {
+      "id": "view.sortSize",
+      "label": "Sort by Size",
+      "paletteLabel": "Sort by Size",
+      "accelerator": null,
+      "menu": true,
+      "palette": false,
+      "aliases": ["sort size", "largest first"],
+      "precondition": "hasRoot",
+      "sheetGroup": null
+    },
+    {
+      "id": "view.sortModified",
+      "label": "Sort by Modified",
+      "paletteLabel": "Sort by Modified",
+      "accelerator": null,
+      "menu": true,
+      "palette": false,
+      "aliases": ["sort modified", "sort date"],
+      "precondition": "hasRoot",
+      "sheetGroup": null
+    },
+    {
+      "id": "view.sortKind",
+      "label": "Sort by Kind",
+      "paletteLabel": "Sort by Kind",
+      "accelerator": null,
+      "menu": true,
+      "palette": false,
+      "aliases": ["sort kind", "sort type"],
+      "precondition": "hasRoot",
+      "sheetGroup": null
+    },
+    {
+      "id": "view.sortDescending",
+      "label": "Sort Descending",
+      "paletteLabel": "Sort descending",
+      "accelerator": null,
+      "menu": true,
+      "palette": false,
+      "aliases": ["reverse sort", "descending"],
+      "precondition": "hasRoot",
+      "sheetGroup": null
+    },
+    {
       "id": "view.inspector",
       "label": "Inspector",
       "paletteLabel": "Toggle inspector",

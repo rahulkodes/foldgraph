@@ -19,6 +19,7 @@ pub mod sample;
 pub mod scan;
 pub mod search;
 pub mod settings;
+pub mod sizes;
 pub mod undo;
 pub mod watch;
 pub mod window_state;

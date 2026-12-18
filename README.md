@@ -76,7 +76,32 @@ branch-group graph:
   0.25×–2×. Programmatic moves tween 180–350 ms ease-in-out unless reduced motion or Animations
   off applies them instantly.
 - Inspector with name, kind, path, size, modified date, permissions, symlink target, Reveal,
-  Open, and Copy Path. Folder size is intentionally a placeholder until T4/T6.
+  Open, and Copy Path. Folder sizes are calculated on request (RKS-154), never automatically.
+- On-demand size insight (RKS-154): selecting a folder offers **Calculate size**, which runs the
+  iterative Rust `tree_sizes` walk on a worker thread with throttled `size-progress` events and an
+  inline **Cancel** control (progress updates in place so Cancel keeps focus and stays clickable),
+  then shows `4.2 GB · 1,204 files` plus explicit `partial` (count of
+  unreadable items), `capped` (250,000-entry / 64-level limits), and `skippedHeavy` notes. Results
+  are cached per session by root + path and invalidated by watcher changes, mutations, and reloads;
+  files keep their own size without a button. A heavy folder's warning keeps **Load all** and adds
+  a separate **Calculate size** that sends `includeHeavy: true` without listing the folder. Known
+  sizes appear on folder card headers (`54 items · 4.2 GB`) and, after a root scan, the sidebar
+  footer shows `Total: 12.4 GB · 8,310 items` with a `partial` indicator.
+- Sorting (RKS-154): a toolbar sort field and ascending/descending toggle plus View → Sort By
+  (Name, Size, Modified, Kind, Sort Descending) reorder every card, including `+N more` previews;
+  selection and expanded state stay path-keyed and unaffected. Folders and files sort together
+  (interleaved, matching the Rust name order), with Name asc the default and deterministic name
+  tiebreaks for every key. Size uses known sizes only: files use their own size and folders use a
+  calculated total; folders without a size sort after known items in **both** directions and show
+  a subtle `?` instead of being treated as zero. `sortBy`/`sortDir` persist in settings and across
+  restarts.
+- Largest-items panel (RKS-154): the toolbar **Largest** button docks a non-modal
+  **Largest in this tree** panel that runs the bounded `largest_items` scan of the root (heavy
+  folders skipped, same limits) with progress and **Cancel**, labels partial/capped/skipped-heavy
+  results, lists the top 10 with bars, bytes, and percent of total, and expands to the top 100 via
+  **Show all**. Clicking an entry loads and reveals its card and selects it (falling back to the
+  deepest loaded ancestor with a toast when a truncated listing hides the leaf). Closing the panel,
+  starting another job, or changing/closing the root cancels the active scan.
 - First-run experience (RKS-153): a centred Welcome surface with the product mark, promise, Open
   Folder…, Try a sample workspace, and recents with relative last-opened times; fresh profiles get
   three sequential coach tips once after their first root open; empty folders say “This folder is
@@ -254,9 +279,9 @@ Data flows one way through the command bus: a folder is opened into the root reg
 renderer lists one directory at a time (`list_children`) or requests a depth-capped `snapshot`,
 and every mutation goes `plan_ops` / `plan_import` → `apply_plan` → `undo`. Plans carry a
 five-minute TTL and are revalidated at apply time; every applied batch writes a JSONL journal
-entry and returns an undo token. Rust emits `icon-ready`, `fs-changed`, `op-progress`, and
-`scan-error` events back to the renderer. The watcher re-lists only changed directories (250 ms
-debounce), with window focus as a fallback.
+entry and returns an undo token. Rust emits `icon-ready`, `fs-changed`, `op-progress`,
+`size-progress`, and `scan-error` events back to the renderer. The watcher re-lists only changed
+directories (250 ms debounce), with window focus as a fallback.
 
 ## Agent adapter
 
@@ -368,11 +393,14 @@ cargo test
 APPLE_SIGNING_IDENTITY="-" cargo tauri build --bundles app   # macOS app only; scripts/build-dmg.sh packages the DMG
 ```
 
-Run the pure layout regression test from the repository root (`npm run test:layout` is the
-package script; it is equivalent to `node --test scripts/layout-test.mjs`):
+Run the pure renderer regression suites from the repository root — `test:layout` (layout/camera
+contract), `test:navigation` (shortcuts, palette, minimap), and `test:insight` (sort comparators,
+unknown-size ordering, cache invalidation, formatting):
 
 ```bash
 npm run test:layout
+npm run test:navigation
+npm run test:insight
 ```
 
 Tests create temporary trees only; they never touch real user folders. The renderer has no
@@ -393,6 +421,9 @@ with `#[tauri::command(async)]` so filesystem work does not block the webview lo
 | `current_root` | Root to reopen at launch when `reopenLastRoot` is enabled, or `null` |
 | `list_children(rootId, dir)` *(async)* | One directory's sorted children + entry total |
 | `search_tree(rootId, query, showFiles, showHidden)` *(async)* | Whole-tree name search, 500 matches / 20 levels, skips unreadable directories |
+| `tree_sizes(rootId, paths, maxNodes?, maxDepth?, includeHeavy?, jobId?)` *(async)* | Recursive bytes/files/folders for one or more in-root paths, off the UI thread; emits `size-progress` |
+| `largest_items(rootId, path, limit?, maxNodes?, maxDepth?, includeHeavy?, jobId?)` *(async)* | Bounded post-order rank of the largest descendants (default 100, cap 200); shares the single size job and emits `size-progress` |
+| `cancel_size_job(jobId)` | Cancel the active size job when `jobId` matches; returns `true` when cancelled |
 | `watch_dirs(rootId, dirs)` *(async)* | Replace the watched expanded-directory set; emits `fs-changed` |
 | `permission_hint(rootId)` | macOS TCC area hint for a root, or `null` |
 | `open_privacy_settings()` *(async)* | Open Files and Folders privacy settings (macOS) |
@@ -411,7 +442,7 @@ with `#[tauri::command(async)]` so filesystem work does not block the webview lo
 | `journal_tail(limit)` | Newest-first JSONL journal entries, capped at 500 |
 | `root_settings(rootId)` | Automation opt-in for one root |
 | `set_root_automation(rootId, enabled)` | Persist a root's automation opt-in (`settings.json`) |
-| `app_settings()` | Persisted app preferences (depth, filters, trash confirm, animations, first-run/tips, startup, minimap) |
+| `app_settings()` | Persisted app preferences (depth, filters, trash confirm, animations, first-run/tips, startup, minimap, sortBy/sortDir) |
 | `update_settings(patch)` | Validate and persist a partial preferences update |
 | `create_sample_workspace(reset?)` | Create/reuse the safe synthetic sample under app data and open it as a root |
 | `remove_recent(path)` | Remove one recent entry and clear its launch pointer without closing the open root |
@@ -419,6 +450,15 @@ with `#[tauri::command(async)]` so filesystem work does not block the webview lo
 | `window_state()` | Saved window geometry, or `null` on first run |
 | `save_window_state(geometry)` | Persist outer window geometry in app data |
 | `set_menu_state(state)` | Enable/check native menu items from the renderer's selection/history snapshot |
+
+Size commands (`tree_sizes`, `largest_items`) run via `spawn_blocking` and share one active job:
+starting either cancels and supersedes the previous job, `cancel_size_job` only cancels a matching
+`jobId`, and `close_root` cancels the active job. Paths resolve through `resolve_leaf` inside the
+open root; per-entry `EACCES`/`ENOENT` failures count as `errors` and set `partial` instead of
+failing the command. Walks are iterative, skip symlinks, use default/clamped limits of 250,000
+nodes and 64 levels (`capped: true` when hit), and skip heavy folders (`node_modules`, `.git`,
+`target`, …) unless `includeHeavy: true` is explicit (`skippedHeavy: true`). Progress events
+`size-progress { jobId, done, totalBytes }` are throttled to at most every 100 ms.
 
 `plan_ops`/`plan_import` accept only paths (or recorded drop indices) inside the open root and
 store the normalized plan in Rust. Each `PlannedStep` carries `conflict`, `warning`, and
@@ -474,6 +514,7 @@ src/                      static renderer, served as-is by Tauri
   graph.js                pure layout + DOM groups + edges + pan/zoom/fit/overview + inline editors
   drag.js                 pointer drag, drop targets, ghost, spring-load, external drop hookup
   ops.js                  plan/conflict/apply/progress flow, undo/redo stacks, refresh
+  insight.js              pure child-sort comparator, unknown-size rules, size summaries, cache invalidation
   ui.js                   welcome, coach tips, sidebar, breadcrumb, inspector, sheets, context menu, toast
   icons.js                inline SVG chrome icons and image fallbacks
   format.js               bytes, dates, relative times, kinds, breadcrumbs, paths, friendly errors
@@ -507,6 +548,7 @@ src-tauri/
       names.rs            platform name validation and case-only rename support
       journal.rs          JSONL append + rotation
       settings.rs         app preferences + persisted per-root automation opt-in
+      sizes.rs            iterative folder-size and largest-items walkers, caps, flags, job registry
       window_state.rs     window geometry parse/save/clamp, pure and testable
 docs/                     product brief, decision records, design mocks, adapter guide
 ```
@@ -929,6 +971,24 @@ cards upward smoothly, manual wheel/pointer panning keeps the graph visible (≥
 Fit pads 32 px, centres, and clamps zoom to 0.5×–1.5×, oversized reveals zoom out to fit down to
 0.5×, and heavy-folder **Load all** keeps the grown card row-aligned without moving the owner card
 or camera.
+
+The RKS-154 checks cover on-demand size and sorting with a fake size-job bus: the footer shows
+loaded counts only before any calculation; selecting a folder shows `—` with **Calculate size**;
+the job sends `maxNodes: 250000`, `maxDepth: 64`, `includeHeavy: false`, and a fresh `jobId`;
+`size-progress` updates `Calculating… … · N items` in place so the focused Cancel control keeps its
+DOM identity and a real pointer click records `cancel_size_job` for both the inspector and the
+largest panel; completion renders the summary, caches the
+result, updates the card meta and accessible name, and a repeat selection reuses the cache without
+another `tree_sizes` call; `fs-changed` and a trashed file invalidate the cached size and force a
+fresh calculation; the heavy warning keeps **Load all** and adds **Calculate size** with
+`includeHeavy: true` and no listing; Size sort orders known sizes ascending and unknown folders
+last with `?` in both directions; `sortBy`/`sortDir` persist across reload while preserving
+selection, expansion, and `+N more` counts; Modified/Kind and direction reversals match; View menu
+sort checks sync; the Largest panel starts a bounded root scan with progress and Cancel, renders
+top-10 bars/percentages/flags and the footer total, expands to 100 via **Show all**, reveals and
+selects a deep item, labels capped scans, and clears/cancels on root change or close.
+`RECORDING_DIR=…` additionally captures `rks-154-calculate-sort-largest.webm` alongside the
+RKS-152 navigation recording.
 
 ## Security baseline
 

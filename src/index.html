@@ -92,6 +92,43 @@
             ></button>
           </div>
 
+          <div class="sort-control" role="group" aria-label="Sort items">
+            <select
+              id="sort-field"
+              class="sort-select"
+              aria-label="Sort by"
+              title="Sort by"
+              disabled
+            >
+              <option value="name">Name</option>
+              <option value="size">Size</option>
+              <option value="modified">Modified</option>
+              <option value="kind">Kind</option>
+            </select>
+            <button
+              type="button"
+              id="btn-sort-dir"
+              class="pill pill--icon sort-dir"
+              aria-label="Sort direction: ascending"
+              aria-pressed="false"
+              title="Sort direction: ascending"
+              disabled
+            ></button>
+          </div>
+
+          <button
+            type="button"
+            id="btn-largest"
+            class="pill pill--labeled pill--small"
+            aria-label="Largest in this tree"
+            aria-pressed="false"
+            title="Largest in this tree"
+            disabled
+          >
+            <span data-icon="bars" data-icon-size="14"></span>
+            <span>Largest</span>
+          </button>
+
           <form class="search" id="search-form" role="search">
             <span class="search__icon" data-icon="search" data-icon-size="14"></span>
             <input
@@ -232,6 +269,28 @@
           </div>
 
           <div class="banner" id="banner" role="alert" hidden></div>
+
+          <section
+            class="largest-panel"
+            id="largest-panel"
+            role="region"
+            aria-label="Largest in this tree"
+            hidden
+          >
+            <header class="largest-panel__header">
+              <h2 class="largest-panel__title">Largest in this tree</h2>
+              <button
+                type="button"
+                id="btn-close-largest"
+                class="pill pill--icon pill--small"
+                aria-label="Close Largest in this tree"
+                title="Close"
+                data-icon="close"
+                data-icon-size="14"
+              ></button>
+            </header>
+            <div class="largest-panel__body" id="largest-panel-body"></div>
+          </section>
 
           <div class="load-hud" id="load-hud" aria-label="Loading depth" hidden>
             <span class="load-hud__label" id="load-depth-label">Loaded 0 levels</span>

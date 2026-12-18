@@ -259,6 +259,138 @@ const NAV_FIXTURE = (() => {
 })();
 
 /**
+ * RKS-154 insight fixture: a deterministic 4.2 GB / 1,204-file Media tree, a
+ * small folder, an empty folder, an unreadable Locked folder (missing listing
+ * so the fake walker reports partial), a heavy node_modules folder, and a
+ * second root for switching away. Listings are in name order like Rust.
+ */
+const INSIGHT_ROOT = {
+  rootId: "root-insight",
+  path: "/Users/tester/insight",
+  name: "insight",
+  lastOpenedAt: 1765000200,
+};
+const OTHER_INSIGHT_ROOT = {
+  rootId: "root-insight-other",
+  path: "/Users/tester/insight-other",
+  name: "insight-other",
+  lastOpenedAt: 1765000150,
+};
+const IR = INSIGHT_ROOT.path;
+const IOR = OTHER_INSIGHT_ROOT.path;
+const INSIGHT_MEDIA = `${IR}/Media`;
+const INSIGHT_ALBUM_ONE = `${INSIGHT_MEDIA}/Album-01`;
+const INSIGHT_FEATURE = `${INSIGHT_ALBUM_ONE}/Feature`;
+const INSIGHT_HERO = `${INSIGHT_FEATURE}/hero.raw`;
+const INSIGHT_SMALL = `${IR}/Small`;
+const INSIGHT_HEAVY = `${IR}/node_modules`;
+const INSIGHT_HERO_BYTES =
+  4_509_715_661 - (1200 + 3) * 1024; // Media totals 4.2 GB with 1,204 files
+const INSIGHT_FIXTURE = (() => {
+  const fixture = {};
+  const pad2 = (value) => String(value).padStart(2, "0");
+  const pad3 = (value) => String(value).padStart(3, "0");
+  fixture[IOR] = [
+    node({
+      parentId: IOR,
+      name: "other.txt",
+      path: `${IOR}/other.txt`,
+      size: 10,
+      modifiedAt: 1765000000,
+    }),
+  ];
+  fixture[IR] = [
+    node({ parentId: IR, name: "Empty", path: `${IR}/Empty`, kind: "folder", hasChildren: true, childCount: 0, size: null, modifiedAt: 1765000100 }),
+    node({ parentId: IR, name: "Locked", path: `${IR}/Locked`, kind: "folder", hasChildren: true, childCount: 1, size: null, modifiedAt: 1765000400 }),
+    node({ parentId: IR, name: "Media", path: INSIGHT_MEDIA, kind: "folder", hasChildren: true, childCount: 15, size: null, modifiedAt: 1765000300 }),
+    node({ parentId: IR, name: "node_modules", path: INSIGHT_HEAVY, kind: "folder", hasChildren: true, childCount: 12, size: null, heavy: true, modifiedAt: 1765000200 }),
+    node({ parentId: IR, name: "notes.md", path: `${IR}/notes.md`, size: 2048, modifiedAt: 1765000500 }),
+    node({ parentId: IR, name: "Small", path: INSIGHT_SMALL, kind: "folder", hasChildren: true, childCount: 4, size: null, modifiedAt: 1765000600 }),
+  ];
+  fixture[`${IR}/Empty`] = [];
+  // Locked intentionally has no dirs entry: walking it counts an error and
+  // sets partial without failing the job.
+  fixture[`${IR}/Small`] = ["alpha.dat", "beta.dat", "delta.dat", "gamma.dat"].map(
+    (name, index) =>
+      node({
+        parentId: INSIGHT_SMALL,
+        name,
+        path: `${INSIGHT_SMALL}/${name}`,
+        size: 1024,
+        modifiedAt: 1765000600 + index,
+      }),
+  );
+  fixture[INSIGHT_HEAVY] = Array.from({ length: 12 }, (_, index) =>
+    node({
+      parentId: INSIGHT_HEAVY,
+      name: `pkg-${pad2(index + 1)}.js`,
+      path: `${INSIGHT_HEAVY}/pkg-${pad2(index + 1)}.js`,
+      size: 64,
+      modifiedAt: 1765000000,
+    }),
+  );
+  fixture[INSIGHT_FEATURE] = [
+    node({
+      parentId: INSIGHT_FEATURE,
+      name: "hero.raw",
+      path: INSIGHT_HERO,
+      size: INSIGHT_HERO_BYTES,
+      modifiedAt: 1765000000,
+    }),
+  ];
+  fixture[INSIGHT_ALBUM_ONE] = [
+    node({ parentId: INSIGHT_ALBUM_ONE, name: "Feature", path: INSIGHT_FEATURE, kind: "folder", hasChildren: true, childCount: 1, size: null, modifiedAt: 1765000000 }),
+    ...Array.from({ length: 100 }, (_, index) =>
+      node({
+        parentId: INSIGHT_ALBUM_ONE,
+        name: `img-${pad3(index + 1)}.dat`,
+        path: `${INSIGHT_ALBUM_ONE}/img-${pad3(index + 1)}.dat`,
+        size: 1024,
+        modifiedAt: 1765000000,
+      }),
+    ),
+  ];
+  for (let album = 2; album <= 12; album += 1) {
+    const dir = `${INSIGHT_MEDIA}/Album-${pad2(album)}`;
+    fixture[dir] = Array.from({ length: 100 }, (_, index) =>
+      node({
+        parentId: dir,
+        name: `img-${pad3(index + 1)}.dat`,
+        path: `${dir}/img-${pad3(index + 1)}.dat`,
+        size: 1024,
+        modifiedAt: 1765000000,
+      }),
+    );
+  }
+  fixture[INSIGHT_MEDIA] = [
+    ...Array.from({ length: 12 }, (_, index) => {
+      const album = index + 1;
+      const dir = `${INSIGHT_MEDIA}/Album-${pad2(album)}`;
+      return node({
+        parentId: INSIGHT_MEDIA,
+        name: `Album-${pad2(album)}`,
+        path: dir,
+        kind: "folder",
+        hasChildren: true,
+        childCount: album === 1 ? 101 : 100,
+        size: null,
+        modifiedAt: 1765000000 + album,
+      });
+    }),
+    ...["cover-a.png", "cover-b.png", "cover-c.png"].map((name, index) =>
+      node({
+        parentId: INSIGHT_MEDIA,
+        name,
+        path: `${INSIGHT_MEDIA}/${name}`,
+        size: 1024,
+        modifiedAt: 1765000200 + index,
+      }),
+    ),
+  ];
+  return fixture;
+})();
+
+/**
  * RKS-64 selection-only disclosure: the folder that opens a child sits past
  * the five-row preview, so the anchor row has to be kept explicitly.
  */
@@ -582,6 +714,7 @@ function installStub({
   ROOT,
   SAMPLE_ROOT: sampleRoot = null,
   SAMPLE_FIXTURE: sampleFixture = null,
+  EXTRA_RECENTS: extraRecents = [],
 }) {
   const LISTING_PAGE = 500;
   const calls = {
@@ -598,6 +731,7 @@ function installStub({
     sample: [],
     removeRecents: [],
     opens: [],
+    sizeCalls: [],
   };
   const listeners = new Map();
   const plans = new Map();
@@ -632,6 +766,8 @@ function installStub({
     animations: true,
     // Tri-state minimap preference: null = automatic (on for >20 cards).
     minimapVisible: null,
+    sortBy: "name",
+    sortDir: "asc",
     // The main passes simulate a returning user; `?firstRun=1` exercises a
     // fresh profile (coach tips), and `?tipsComplete=1` marks the tips done.
     firstRunComplete: !params.has("firstRun"),
@@ -653,11 +789,17 @@ function installStub({
           },
         ]
       : []
-    : [ROOT];
+    : [ROOT, ...extraRecents];
   let sampleInstalled = false;
   let permissionHint = null;
   let planSequence = 0;
   let undoSequence = 0;
+  let sizeJobSeq = 0;
+  let sizeDelayMs = 80;
+  let deferNextSizeJobFlag = false;
+  let deferredSizeJob = null;
+  let activeSizeJob = null;
+  let sizeFlagsOverride = null;
 
   const parentOf = (value) => value.slice(0, value.lastIndexOf("/")) || "/";
   const baseName = (value) => value.slice(value.lastIndexOf("/") + 1);
@@ -878,6 +1020,371 @@ function installStub({
       }
     }
     return { matches, truncated, skipped: 0 };
+  }
+
+  const HEAVY_DIR_NAMES = new Set([
+    "node_modules",
+    ".git",
+    ".venv",
+    "venv",
+    "env",
+    "target",
+    "dist",
+    "build",
+    "out",
+    ".next",
+    ".nuxt",
+    ".cache",
+    ".gradle",
+    ".dart_tool",
+    ".tox",
+    ".mypy_cache",
+    ".pytest_cache",
+    ".pnpm-store",
+    ".turbo",
+    ".parcel-cache",
+    "coverage",
+    "vendor",
+    "pods",
+    "deriveddata",
+    "__pycache__",
+    ".idea",
+    ".vs",
+  ]);
+
+  function isHeavyEntry(entry) {
+    return (
+      Boolean(entry?.heavy) ||
+      HEAVY_DIR_NAMES.has(String(entry?.name ?? "").toLowerCase())
+    );
+  }
+
+  /** The node or synthetic root-folder entry at `target`. */
+  function entryAt(target) {
+    const found = findNode(target);
+    if (found) return found;
+    if (dirs[target]) {
+      return {
+        id: target,
+        parentId: parentOf(target),
+        name: baseName(target),
+        path: target,
+        kind: "folder",
+        isSymlink: false,
+        isPackage: false,
+        heavy: false,
+        isHidden: false,
+        hasChildren: dirs[target].length > 0,
+        childCount: dirs[target].length,
+        size: null,
+        modifiedAt: 1765000000,
+        error: null,
+      };
+    }
+    return null;
+  }
+
+  /**
+   * Fake recursive size walk mirroring the Rust rules: skip symlinks, skip
+   * heavy folders unless included, count missing listings as partial errors,
+   * and rank descendants by bytes desc then path asc.
+   */
+  function walkFakeSize(target, includeHeavy, collectEntries = false, limit = 100) {
+    const flags = { errors: 0, partial: false, capped: false, skippedHeavy: false };
+    const entries = [];
+    const zero = { bytes: 0, files: 0, folders: 0, flags, entries };
+    const entry = entryAt(target);
+    if (!entry) {
+      flags.errors += 1;
+      flags.partial = true;
+      return zero;
+    }
+    if (entry.isSymlink) return zero;
+    if (entry.kind !== "folder") {
+      return {
+        bytes: Number(entry.size) || 0,
+        files: 1,
+        folders: 0,
+        flags,
+        entries,
+      };
+    }
+    if (!includeHeavy && isHeavyEntry(entry)) {
+      flags.skippedHeavy = true;
+      return zero;
+    }
+    const maxNodes = 250_000;
+    const maxDepth = 64;
+    let visited = 0;
+    const walkDir = (dirPath, depth) => {
+      let bytes = 0;
+      let files = 0;
+      let folders = 0;
+      const nodes = dirs[dirPath];
+      if (!nodes) {
+        flags.errors += 1;
+        flags.partial = true;
+        return { bytes, files, folders };
+      }
+      for (const item of nodes) {
+        if (item.isSymlink) continue;
+        const isFolder = item.kind === "folder";
+        if (isFolder && !includeHeavy && isHeavyEntry(item)) {
+          flags.skippedHeavy = true;
+          continue;
+        }
+        if (visited >= maxNodes) {
+          flags.capped = true;
+          break;
+        }
+        visited += 1;
+        if (isFolder) {
+          folders += 1;
+          if (depth >= maxDepth) {
+            flags.capped = true;
+            if (collectEntries) {
+              entries.push({
+                path: item.path,
+                parentId: item.parentId ?? dirPath,
+                name: item.name,
+                kind: "folder",
+                bytes: 0,
+              });
+            }
+            continue;
+          }
+          if (!dirs[item.path]) {
+            flags.errors += 1;
+            flags.partial = true;
+            if (collectEntries) {
+              entries.push({
+                path: item.path,
+                parentId: item.parentId ?? dirPath,
+                name: item.name,
+                kind: "folder",
+                bytes: 0,
+              });
+            }
+            continue;
+          }
+          const subtree = walkDir(item.path, depth + 1);
+          bytes += subtree.bytes;
+          files += subtree.files;
+          folders += subtree.folders;
+          if (collectEntries) {
+            entries.push({
+              path: item.path,
+              parentId: item.parentId ?? dirPath,
+              name: item.name,
+              kind: "folder",
+              bytes: subtree.bytes,
+            });
+          }
+        } else {
+          files += 1;
+          const len = Number(item.size) || 0;
+          bytes += len;
+          if (collectEntries) {
+            entries.push({
+              path: item.path,
+              parentId: item.parentId ?? dirPath,
+              name: item.name,
+              kind: "file",
+              bytes: len,
+            });
+          }
+        }
+      }
+      return { bytes, files, folders };
+    };
+    const totals = walkDir(target, 0);
+    if (sizeFlagsOverride) {
+      if (sizeFlagsOverride.capped) flags.capped = true;
+      if (sizeFlagsOverride.partial) flags.partial = true;
+      if (sizeFlagsOverride.skippedHeavy) flags.skippedHeavy = true;
+      if (sizeFlagsOverride.errors) {
+        flags.errors += Number(sizeFlagsOverride.errors) || 0;
+        flags.partial = true;
+      }
+    }
+    if (collectEntries) {
+      entries.sort(
+        (left, right) =>
+          right.bytes - left.bytes ||
+          (left.path < right.path ? -1 : left.path > right.path ? 1 : 0),
+      );
+      entries.splice(Math.max(0, limit));
+    }
+    return {
+      bytes: totals.bytes,
+      files: totals.files,
+      folders: totals.folders,
+      flags,
+      entries,
+    };
+  }
+
+  function fakeSizePayload(command, args) {
+    if (command === "tree_sizes") {
+      const paths = Array.isArray(args.paths) ? args.paths : [];
+      return {
+        jobId: args.jobId ?? null,
+        sizes: paths.map((path) => {
+          const result = walkFakeSize(
+            path,
+            Boolean(args.includeHeavy),
+            false,
+          );
+          return {
+            path,
+            bytes: result.bytes,
+            files: result.files,
+            folders: result.folders,
+            errors: result.flags.errors,
+            partial: result.flags.partial,
+            capped: result.flags.capped,
+            skippedHeavy: result.flags.skippedHeavy,
+          };
+        }),
+      };
+    }
+    const entry = entryAt(args.path);
+    if (!entry) throw new Error(`largest_items: path does not exist: ${args.path}`);
+    if (entry.kind !== "folder") {
+      throw new Error(`largest_items: path is not a folder: ${args.path}`);
+    }
+    const limit = Math.min(200, Math.max(1, Number(args.limit) || 100));
+    const result = walkFakeSize(
+      args.path,
+      Boolean(args.includeHeavy),
+      true,
+      limit,
+    );
+    return {
+      jobId: args.jobId ?? null,
+      path: args.path,
+      totalBytes: result.bytes,
+      files: result.files,
+      folders: result.folders,
+      errors: result.flags.errors,
+      partial: result.flags.partial,
+      capped: result.flags.capped,
+      skippedHeavy: result.flags.skippedHeavy,
+      entries: result.entries,
+    };
+  }
+
+  function startFakeSizeJob(command, args) {
+    if (activeSizeJob) {
+      const previous = activeSizeJob;
+      activeSizeJob = null;
+      previous.fail(new Error(`${previous.command}: cancelled`));
+    }
+    const jobId = args.jobId ?? `auto-size-${++sizeJobSeq}`;
+    const payload = fakeSizePayload(command, { ...args, jobId });
+    const totalItems =
+      command === "tree_sizes"
+        ? payload.sizes.reduce(
+            (sum, item) => sum + (item.files || 0) + (item.folders || 0),
+            0,
+          )
+        : (payload.files || 0) + (payload.folders || 0);
+    const totalBytes =
+      command === "tree_sizes"
+        ? payload.sizes.reduce((sum, item) => sum + (item.bytes || 0), 0)
+        : payload.totalBytes || 0;
+    let resolvePromise;
+    let rejectPromise;
+    const promise = new Promise((resolve, reject) => {
+      resolvePromise = resolve;
+      rejectPromise = reject;
+    });
+    const timers = [];
+    let job = null;
+    const clearTimers = () => {
+      while (timers.length > 0) clearTimeout(timers.pop());
+    };
+    const finish = () => {
+      if (!job || job.settled) return;
+      job.settled = true;
+      clearTimers();
+      if (activeSizeJob === job) activeSizeJob = null;
+      if (deferredSizeJob === job) deferredSizeJob = null;
+      window.__emit("size-progress", {
+        jobId,
+        done: totalItems,
+        totalBytes,
+      });
+      resolvePromise(payload);
+    };
+    const fail = (error) => {
+      if (!job || job.settled) return;
+      job.settled = true;
+      clearTimers();
+      if (activeSizeJob === job) activeSizeJob = null;
+      if (deferredSizeJob === job) deferredSizeJob = null;
+      rejectPromise(error);
+    };
+    job = {
+      jobId,
+      command,
+      args,
+      totalItems,
+      totalBytes,
+      settled: false,
+      finish,
+      fail,
+      emitProgress(done, bytes) {
+        window.__emit("size-progress", {
+          jobId,
+          done: Number(done) || 0,
+          totalBytes: Number(bytes) || 0,
+        });
+      },
+    };
+    activeSizeJob = job;
+    if (deferNextSizeJobFlag) {
+      deferNextSizeJobFlag = false;
+      deferredSizeJob = job;
+      window.__emit("size-progress", { jobId, done: 0, totalBytes: 0 });
+      return promise;
+    }
+    const delay = Math.max(0, Number(sizeDelayMs) || 0);
+    if (delay === 0) {
+      finish();
+      return promise;
+    }
+    timers.push(
+      setTimeout(() => {
+        if (!job.settled) {
+          window.__emit("size-progress", {
+            jobId,
+            done: Math.floor(totalItems * 0.35),
+            totalBytes: Math.floor(totalBytes * 0.35),
+          });
+        }
+      }, Math.floor(delay * 0.35)),
+    );
+    timers.push(
+      setTimeout(() => {
+        if (!job.settled) {
+          window.__emit("size-progress", {
+            jobId,
+            done: Math.floor(totalItems * 0.7),
+            totalBytes: Math.floor(totalBytes * 0.7),
+          });
+        }
+      }, Math.floor(delay * 0.7)),
+    );
+    timers.push(setTimeout(finish, delay));
+    return promise;
+  }
+
+  function cancelFakeSizeJob(jobId) {
+    if (!activeSizeJob || activeSizeJob.jobId !== jobId) return false;
+    const job = activeSizeJob;
+    job.fail(new Error(`${job.command}: cancelled`));
+    return true;
   }
 
   function applyStep(step) {
@@ -1104,6 +1611,13 @@ function installStub({
           showHidden: args.showHidden,
         });
         return searchTree(args.query, args.showFiles, args.showHidden);
+      case "tree_sizes":
+      case "largest_items":
+        calls.sizeCalls.push({ command, args: { ...args } });
+        return startFakeSizeJob(command, args);
+      case "cancel_size_job":
+        calls.sizeCalls.push({ command, args: { ...args } });
+        return cancelFakeSizeJob(args.jobId);
       case "watch_dirs":
         calls.watches.push({ rootId: args.rootId, dirs: args.dirs });
         return null;
@@ -1253,6 +1767,30 @@ function installStub({
       return id;
     },
     findNode,
+    setSizeDelay(ms) {
+      sizeDelayMs = Number(ms) || 0;
+    },
+    deferNextSizeJob() {
+      deferNextSizeJobFlag = true;
+    },
+    emitSizeProgress(done, totalBytes) {
+      const job = deferredSizeJob ?? activeSizeJob;
+      if (!job) return false;
+      job.emitProgress(done, totalBytes);
+      return true;
+    },
+    completeDeferredSizeJob() {
+      const job = deferredSizeJob ?? activeSizeJob;
+      if (!job) return false;
+      job.finish();
+      return true;
+    },
+    setSizeFlags(flags) {
+      sizeFlagsOverride = flags ?? null;
+    },
+    sizeCalls() {
+      return calls.sizeCalls;
+    },
   };
 }
 
@@ -8228,6 +8766,1264 @@ async function runPass(deviceScaleFactor) {
   );
   await shortcutPage.close();
 
+  // RKS-154: on-demand folder sizes, sort controls, and largest-items panel.
+  const insightPage = await browser.newPage({
+    viewport: { width: 1600, height: 1000 },
+    deviceScaleFactor,
+  });
+  watchPageErrors("insight", insightPage);
+  await insightPage.addInitScript(installStub, {
+    fixture: INSIGHT_FIXTURE,
+    ROOT: INSIGHT_ROOT,
+    EXTRA_RECENTS: [OTHER_INSIGHT_ROOT],
+  });
+  await insightPage.goto(
+    `http://127.0.0.1:${port}/index.html?defaults=1&persistSettings=1`,
+  );
+  await insightPage.waitForSelector(`.file-row[data-path="${IR}/Empty"]`, {
+    timeout: 15000,
+  });
+  await insightPage.waitForTimeout(350);
+
+  const insightBefore = await insightPage.evaluate((root) => {
+    const group = document.querySelector(`.dir-group[data-path="${root}"]`);
+    return {
+      hasTotal: Boolean(document.querySelector(".sidebar-footer__total")),
+      counts: document.querySelector(".sidebar-footer__counts")?.textContent ?? "",
+      sizes: window.foldgraph.state.sizes.size,
+      order: [...(group?.querySelectorAll(":scope > .dir-group__body > .file-row") ?? [])].map(
+        (row) => row.dataset.path,
+      ),
+      more: group?.querySelector(".group-more")?.textContent ?? null,
+    };
+  }, IR);
+  check(
+    `${prefix}: RKS-154 footer shows loaded counts only before any size calculation`,
+    insightBefore.hasTotal === false &&
+      insightBefore.counts.includes("item") &&
+      insightBefore.counts.includes("folder") &&
+      insightBefore.sizes === 0 &&
+      insightBefore.more === "+1 more",
+    insightBefore,
+  );
+
+  // Reveal all root rows, select Small, and open the inspector.
+  await insightPage.evaluate((root) => {
+    document
+      .querySelector(`.dir-group[data-path="${root}"] .group-more`)
+      ?.click();
+  }, IR);
+  await insightPage.waitForSelector(`.file-row[data-path="${INSIGHT_SMALL}"]`, {
+    timeout: 5000,
+  });
+  await insightPage.waitForTimeout(200);
+  await insightPage.evaluate((path) => {
+    document.querySelector(`.file-row[data-path="${path}"]`)?.click();
+  }, INSIGHT_SMALL);
+  await insightPage.waitForFunction(
+    (path) => window.foldgraph.state.selected === path,
+    INSIGHT_SMALL,
+    { timeout: 5000 },
+  );
+  await insightPage.waitForSelector(`.dir-group[data-path="${INSIGHT_SMALL}"]`, {
+    timeout: 5000,
+  });
+  await insightPage.evaluate(() => {
+    if (document.getElementById("app")?.dataset.inspector !== "open") {
+      document.getElementById("btn-inspector")?.click();
+    }
+  });
+  await insightPage.waitForSelector(
+    ".inspector__size-action[data-action='calculate-size']",
+    { timeout: 3000 },
+  );
+  await insightPage.waitForTimeout(200);
+  const smallInitial = await insightPage.evaluate((path) => {
+    const rows = [...document.querySelectorAll(".inspector__meta .inspector__row")];
+    const sizeRow = rows
+      .find((row) => row.querySelector("dt")?.textContent === "Size")
+      ?.querySelector("dd")?.textContent;
+    return {
+      sizeRow: sizeRow ?? null,
+      button:
+        document.querySelector(
+          ".inspector__size-action[data-action='calculate-size']",
+        )?.textContent ?? null,
+      card: Boolean(document.querySelector(`.dir-group[data-path="${path}"]`)),
+    };
+  }, INSIGHT_SMALL);
+  check(
+    `${prefix}: RKS-154 selecting a folder shows an uncached size and Calculate size`,
+    smallInitial.sizeRow === "—" &&
+      smallInitial.button === "Calculate size" &&
+      smallInitial.card === true,
+    smallInitial,
+  );
+
+  // Deferred job: progress state, size-progress event, then the cached result.
+  await insightPage.evaluate(() => window.__FAKE__.deferNextSizeJob());
+  await insightPage.evaluate(() => {
+    document
+      .querySelector(".inspector__size-action[data-action='calculate-size']")
+      ?.click();
+  });
+  await insightPage.waitForFunction(
+    () =>
+      document
+        .querySelector(".inspector__size-progress")
+        ?.textContent?.startsWith("Calculating…"),
+    undefined,
+    { timeout: 3000 },
+  );
+  const sizeRunning = await insightPage.evaluate(() => {
+    const treeCalls = window.__TAURI_CALLS__.sizeCalls.filter(
+      (call) => call.command === "tree_sizes",
+    );
+    const latest = treeCalls.at(-1)?.args ?? null;
+    return {
+      progress:
+        document.querySelector(".inspector__size-progress")?.textContent ?? "",
+      cancel: Boolean(
+        document.querySelector(
+          ".inspector__size-action[data-action='cancel-size']",
+        ),
+      ),
+      args: latest,
+    };
+  });
+  check(
+    `${prefix}: RKS-154 Calculate size runs tree_sizes with limits and inline progress`,
+    sizeRunning.progress.startsWith("Calculating…") &&
+      sizeRunning.cancel === true &&
+      sizeRunning.args?.rootId === INSIGHT_ROOT.rootId &&
+      JSON.stringify(sizeRunning.args?.paths) ===
+        JSON.stringify([INSIGHT_SMALL]) &&
+      sizeRunning.args?.maxNodes === 250000 &&
+      sizeRunning.args?.maxDepth === 64 &&
+      sizeRunning.args?.includeHeavy === false &&
+      typeof sizeRunning.args?.jobId === "string" &&
+      sizeRunning.args.jobId.length > 0,
+    sizeRunning,
+  );
+  await insightPage.evaluate(() => window.__FAKE__.emitSizeProgress(2, 2048));
+  await insightPage.waitForFunction(
+    () =>
+      document.querySelector(".inspector__size-progress")?.textContent?.includes("2 KB") &&
+      document
+        .querySelector(".inspector__size-progress")
+        ?.textContent?.includes("2 items"),
+    undefined,
+    { timeout: 3000 },
+  );
+  const progressText = await insightPage.evaluate(
+    () => document.querySelector(".inspector__size-progress")?.textContent ?? "",
+  );
+  check(
+    `${prefix}: RKS-154 size-progress updates the inline progress text`,
+    progressText === "Calculating… 2 KB · 2 items",
+    progressText,
+  );
+  await insightPage.evaluate(() => window.__FAKE__.completeDeferredSizeJob());
+  await insightPage.waitForFunction(
+    () =>
+      document.querySelector(".inspector__size-summary")?.textContent ===
+      "4 KB · 4 files",
+    undefined,
+    { timeout: 4000 },
+  );
+  await insightPage.waitForTimeout(150);
+  const smallDone = await insightPage.evaluate((path) => {
+    const rows = [...document.querySelectorAll(".inspector__meta .inspector__row")];
+    const sizeRow = rows
+      .find((row) => row.querySelector("dt")?.textContent === "Size")
+      ?.querySelector("dd")?.textContent;
+    const card = document.querySelector(`.dir-group[data-path="${path}"]`);
+    const cached = window.foldgraph.state.sizes.get(path);
+    return {
+      summary:
+        document.querySelector(".inspector__size-summary")?.textContent ?? null,
+      sizeRow: sizeRow ?? null,
+      cardSize: card?.querySelector(".dir-group__size")?.textContent ?? null,
+      headerAria:
+        card?.querySelector(".dir-group__header")?.getAttribute("aria-label") ??
+        null,
+      cached,
+      treeCalls: window.__TAURI_CALLS__.sizeCalls.filter(
+        (call) => call.command === "tree_sizes",
+      ).length,
+    };
+  }, INSIGHT_SMALL);
+  check(
+    `${prefix}: RKS-154 calculated size renders, caches, and updates the card meta`,
+    smallDone.summary === "4 KB · 4 files" &&
+      smallDone.sizeRow === "4 KB" &&
+      smallDone.cardSize?.includes("4 KB") &&
+      smallDone.headerAria?.includes("4 KB total") &&
+      smallDone.cached?.bytes === 4096 &&
+      smallDone.cached?.files === 4 &&
+      smallDone.cached?.folders === 0 &&
+      smallDone.treeCalls === 1,
+    smallDone,
+  );
+
+  // Cache hit: selecting elsewhere and back shows the cached size, no re-invoke.
+  await insightPage.evaluate((path) => {
+    document.querySelector(`.file-row[data-path="${path}"]`)?.click();
+  }, `${IR}/Empty`);
+  await insightPage.waitForFunction(
+    (path) => window.foldgraph.state.selected === path,
+    `${IR}/Empty`,
+    { timeout: 4000 },
+  );
+  await insightPage.waitForTimeout(120);
+  await insightPage.evaluate((path) => {
+    const header = document.querySelector(
+      `.dir-group[data-path="${path}"] .dir-group__header`,
+    );
+    if (header) header.click();
+    else document.querySelector(`.file-row[data-path="${path}"]`)?.click();
+  }, INSIGHT_SMALL);
+  await insightPage.waitForFunction(
+    (path) => window.foldgraph.state.selected === path,
+    INSIGHT_SMALL,
+    { timeout: 4000 },
+  );
+  await insightPage.waitForTimeout(160);
+  const smallCached = await insightPage.evaluate(() => ({
+    summary:
+      document.querySelector(".inspector__size-summary")?.textContent ?? null,
+    treeCalls: window.__TAURI_CALLS__.sizeCalls.filter(
+      (call) => call.command === "tree_sizes",
+    ).length,
+  }));
+  check(
+    `${prefix}: RKS-154 cached folder size is reused without another tree_sizes call`,
+    smallCached.summary === "4 KB · 4 files" && smallCached.treeCalls === 1,
+    smallCached,
+  );
+
+  // Watcher invalidation: fs-changed under the folder drops its cached size.
+  await insightPage.evaluate(
+    ({ rootId, dir }) => {
+      window.__emit("fs-changed", { rootId, dir, removed: false });
+    },
+    { rootId: INSIGHT_ROOT.rootId, dir: INSIGHT_SMALL },
+  );
+  await insightPage.waitForFunction(
+    (path) =>
+      !window.foldgraph.state.sizes.has(path) &&
+      Boolean(
+        document.querySelector(".inspector__size-action[data-action='calculate-size']"),
+      ),
+    INSIGHT_SMALL,
+    { timeout: 4000 },
+  );
+  await insightPage.waitForTimeout(120);
+  const watchedInvalidation = await insightPage.evaluate((path) => ({
+    cached: window.foldgraph.state.sizes.has(path),
+    summary:
+      document.querySelector(".inspector__size-summary")?.textContent ?? null,
+    button:
+      document.querySelector(
+        ".inspector__size-action[data-action='calculate-size']",
+      )?.textContent ?? null,
+  }), INSIGHT_SMALL);
+  check(
+    `${prefix}: RKS-154 fs-changed invalidates the cached folder size`,
+    watchedInvalidation.cached === false &&
+      watchedInvalidation.summary === null &&
+      watchedInvalidation.button === "Calculate size",
+    watchedInvalidation,
+  );
+  await insightPage.evaluate(() => {
+    document
+      .querySelector(".inspector__size-action[data-action='calculate-size']")
+      ?.click();
+  });
+  await insightPage.waitForFunction(
+    (path) =>
+      window.foldgraph.state.sizes.has(path) &&
+      document.querySelector(".inspector__size-summary")?.textContent ===
+        "4 KB · 4 files",
+    INSIGHT_SMALL,
+    { timeout: 4000 },
+  );
+  const recalcCount = await insightPage.evaluate(
+    () =>
+      window.__TAURI_CALLS__.sizeCalls.filter(
+        (call) => call.command === "tree_sizes",
+      ).length,
+  );
+  check(
+    `${prefix}: RKS-154 recalculating after invalidation runs a fresh job`,
+    recalcCount === 2,
+    recalcCount,
+  );
+
+  // Apply-plan mutation: trashing a file inside Small invalidates its cache.
+  await insightPage.evaluate((path) => {
+    document.querySelector(`.file-row[data-path="${path}"]`)?.click();
+  }, `${INSIGHT_SMALL}/alpha.dat`);
+  await insightPage.waitForFunction(
+    (path) => window.foldgraph.state.selected === path,
+    `${INSIGHT_SMALL}/alpha.dat`,
+    { timeout: 4000 },
+  );
+  await insightPage.evaluate(() =>
+    window.__emit("menu-action", { id: "edit.trash" }),
+  );
+  await insightPage.waitForFunction(
+    () =>
+      document.getElementById("sheet-layer")?.hidden === false &&
+      document.getElementById("sheet-title")?.textContent?.includes("Trash"),
+    undefined,
+    { timeout: 4000 },
+  );
+  await insightPage.click('#sheet-footer button:has-text("Move to Trash")');
+  await insightPage
+    .waitForFunction(
+      () =>
+        document.getElementById("progress-layer")?.hidden !== false &&
+        document.getElementById("sheet-layer")?.hidden !== false,
+      undefined,
+      { timeout: 8000 },
+    )
+    .catch(() => {});
+  await insightPage.waitForFunction(
+    (path) => !window.foldgraph.state.sizes.has(path),
+    INSIGHT_SMALL,
+    { timeout: 5000 },
+  );
+  await insightPage.waitForTimeout(250);
+  const afterTrash = await insightPage.evaluate(
+    ({ path, small }) => ({
+      cached: window.foldgraph.state.sizes.has(small),
+      fileExists: window.__FAKE__.exists(path),
+      applies: window.__TAURI_CALLS__.applies.length,
+    }),
+    { path: `${INSIGHT_SMALL}/alpha.dat`, small: INSIGHT_SMALL },
+  );
+  check(
+    `${prefix}: RKS-154 trashing a file invalidates its folder cache`,
+    afterTrash.cached === false &&
+      afterTrash.fileExists === false &&
+      afterTrash.applies >= 1,
+    afterTrash,
+  );
+  await insightPage.evaluate((root) => {
+    document
+      .querySelector(`.dir-group[data-path="${root}"] .group-more`)
+      ?.click();
+  }, IR);
+  await insightPage.waitForSelector(`.file-row[data-path="${INSIGHT_SMALL}"]`, {
+    timeout: 4000,
+  });
+  await insightPage.waitForTimeout(120);
+  await insightPage.evaluate((path) => {
+    const header = document.querySelector(
+      `.dir-group[data-path="${path}"] .dir-group__header`,
+    );
+    if (header) header.click();
+    else document.querySelector(`.file-row[data-path="${path}"]`)?.click();
+  }, INSIGHT_SMALL);
+  await insightPage.waitForFunction(
+    () => document.querySelector(".inspector__name")?.textContent === "Small",
+    undefined,
+    { timeout: 4000 },
+  );
+  await insightPage.waitForTimeout(150);
+  const afterTrashInspector = await insightPage.evaluate(() => ({
+    summary:
+      document.querySelector(".inspector__size-summary")?.textContent ?? null,
+    button:
+      document.querySelector(
+        ".inspector__size-action[data-action='calculate-size']",
+      )?.textContent ?? null,
+  }));
+  check(
+    `${prefix}: RKS-154 selecting the mutated folder offers a fresh calculation`,
+    afterTrashInspector.summary === null &&
+      afterTrashInspector.button === "Calculate size",
+    afterTrashInspector,
+  );
+  await insightPage.evaluate(() => {
+    document
+      .querySelector(".inspector__size-action[data-action='calculate-size']")
+      ?.click();
+  });
+  await insightPage.waitForFunction(
+    () =>
+      document.querySelector(".inspector__size-summary")?.textContent ===
+      "3 KB · 3 files",
+    undefined,
+    { timeout: 4000 },
+  );
+  const smallAfterTrash = await insightPage.evaluate(
+    () =>
+      document.querySelector(".inspector__size-summary")?.textContent ?? null,
+  );
+  check(
+    `${prefix}: RKS-154 recalculation reflects the trashed file`,
+    smallAfterTrash === "3 KB · 3 files",
+    smallAfterTrash,
+  );
+
+  // Progress updates stay in place: the focused Cancel button keeps its DOM
+  // identity and a real pointer click cancels the active tree_sizes job.
+  await insightPage.evaluate(() => window.__FAKE__.deferNextSizeJob());
+  await insightPage.click(
+    ".inspector__size-action[data-action='calculate-size']",
+  );
+  await insightPage.waitForFunction(
+    () =>
+      document
+        .querySelector(".inspector__size-progress")
+        ?.textContent?.startsWith("Calculating…"),
+    undefined,
+    { timeout: 3000 },
+  );
+  const inspectorCancelJobId = await insightPage.evaluate(() => {
+    const button = document.querySelector(
+      ".inspector__size-action[data-action='cancel-size']",
+    );
+    button?.focus();
+    window.__INSPECTOR_CANCEL_NODE__ = button;
+    return (
+      window.__TAURI_CALLS__.sizeCalls
+        .filter((call) => call.command === "tree_sizes")
+        .at(-1)?.args?.jobId ?? null
+    );
+  });
+  await insightPage.evaluate(() => window.__FAKE__.emitSizeProgress(3, 1024));
+  await insightPage.waitForFunction(
+    () =>
+      document
+        .querySelector(".inspector__size-progress")
+        ?.textContent?.includes("3 items"),
+    undefined,
+    { timeout: 3000 },
+  );
+  const inspectorCancelFocus = await insightPage.evaluate(() => {
+    const line = document.querySelector(".inspector__size-progress");
+    const button = document.querySelector(
+      ".inspector__size-action[data-action='cancel-size']",
+    );
+    return {
+      focused: document.activeElement === button,
+      sameNode: button !== null && button === window.__INSPECTOR_CANCEL_NODE__,
+      action: document.activeElement?.dataset?.action ?? null,
+      role: line?.getAttribute("role") ?? null,
+      live: line?.getAttribute("aria-live") ?? null,
+      progress: line?.textContent ?? "",
+    };
+  });
+  await insightPage.click(".inspector__size-action[data-action='cancel-size']");
+  await insightPage.waitForFunction(
+    () =>
+      !document.querySelector(".inspector__size-progress") &&
+      document.querySelector(
+        ".inspector__size-action[data-action='calculate-size']",
+      )?.textContent === "Recalculate size",
+    undefined,
+    { timeout: 3000 },
+  );
+  const inspectorCancelled = await insightPage.evaluate(() => ({
+    cancelCall:
+      window.__TAURI_CALLS__.sizeCalls
+        .filter((call) => call.command === "cancel_size_job")
+        .at(-1)?.args?.jobId ?? null,
+    summary:
+      document.querySelector(".inspector__size-summary")?.textContent ?? null,
+    progressGone: !document.querySelector(".inspector__size-progress"),
+  }));
+  check(
+    `${prefix}: RKS-154 size-progress keeps inspector Cancel focused and pointer click cancels the job`,
+    inspectorCancelJobId !== null &&
+      inspectorCancelFocus.focused === true &&
+      inspectorCancelFocus.sameNode === true &&
+      inspectorCancelFocus.action === "cancel-size" &&
+      inspectorCancelFocus.role === "status" &&
+      inspectorCancelFocus.live === "polite" &&
+      inspectorCancelFocus.progress === "Calculating… 1 KB · 3 items" &&
+      inspectorCancelled.cancelCall === inspectorCancelJobId &&
+      inspectorCancelled.progressGone === true &&
+      inspectorCancelled.summary === "3 KB · 3 files",
+    { inspectorCancelJobId, inspectorCancelFocus, inspectorCancelled },
+  );
+
+  // Heavy folder warning keeps Load all and adds Calculate size (includeHeavy).
+  const heavyListsBefore = await insightPage.evaluate(
+    (path) =>
+      window.__TAURI_CALLS__.lists.filter((call) => call.dir === path).length,
+    INSIGHT_HEAVY,
+  );
+  await insightPage.evaluate((path) => {
+    document.querySelector(`.file-row[data-path="${path}"]`)?.click();
+  }, INSIGHT_HEAVY);
+  await insightPage.waitForFunction(
+    (path) => window.foldgraph.state.selected === path,
+    INSIGHT_HEAVY,
+    { timeout: 4000 },
+  );
+  await insightPage.waitForSelector(
+    `.dir-group[data-path="${INSIGHT_HEAVY}"] .group-note--heavy`,
+    { timeout: 4000 },
+  );
+  await insightPage.waitForTimeout(200);
+  const heavyNote = await insightPage.evaluate((path) => {
+    const note = document.querySelector(
+      `.dir-group[data-path="${path}"] .group-note--heavy`,
+    );
+    return {
+      actions: [...(note?.querySelectorAll(".group-note__action") ?? [])].map(
+        (button) => button.textContent,
+      ),
+      firstAction:
+        note?.querySelector(".group-note__action")?.textContent ?? null,
+      calc: note?.querySelector(".group-note__calc")?.textContent ?? null,
+      fits: note ? note.scrollHeight <= note.clientHeight + 1 : false,
+      lists: window.__TAURI_CALLS__.lists.filter((call) => call.dir === path)
+        .length,
+    };
+  }, INSIGHT_HEAVY);
+  check(
+    `${prefix}: RKS-154 heavy warning keeps Load all and adds Calculate size`,
+    heavyNote.firstAction === "Load all" &&
+      heavyNote.calc === "Calculate size" &&
+      heavyNote.actions.includes("Load all") &&
+      heavyNote.lists === heavyListsBefore &&
+      heavyNote.fits === true,
+    heavyNote,
+  );
+  await insightPage.evaluate(() => window.__FAKE__.setSizeDelay(0));
+  await insightPage.evaluate((path) => {
+    document
+      .querySelector(`.dir-group[data-path="${path}"] .group-note__calc`)
+      ?.click();
+  }, INSIGHT_HEAVY);
+  await insightPage.waitForFunction(
+    (path) => window.foldgraph.state.sizes.has(path),
+    INSIGHT_HEAVY,
+    { timeout: 4000 },
+  );
+  await insightPage.waitForTimeout(180);
+  const heavyCalc = await insightPage.evaluate((path) => {
+    const treeCalls = window.__TAURI_CALLS__.sizeCalls.filter(
+      (call) => call.command === "tree_sizes",
+    );
+    const latest = treeCalls.at(-1)?.args ?? null;
+    const card = document.querySelector(`.dir-group[data-path="${path}"]`);
+    const note = card?.querySelector(".group-note--heavy");
+    return {
+      args: latest,
+      lists: window.__TAURI_CALLS__.lists.filter((call) => call.dir === path)
+        .length,
+      summary:
+        document.querySelector(".inspector__size-summary")?.textContent ?? null,
+      cardSize: card?.querySelector(".dir-group__size")?.textContent ?? null,
+      noteStill: Boolean(note),
+      loadAll: note?.querySelector(".group-note__action")?.textContent ?? null,
+    };
+  }, INSIGHT_HEAVY);
+  check(
+    `${prefix}: RKS-154 heavy Calculate size sends includeHeavy without listing`,
+    heavyCalc.args?.includeHeavy === true &&
+      JSON.stringify(heavyCalc.args?.paths) ===
+        JSON.stringify([INSIGHT_HEAVY]) &&
+      heavyCalc.lists === heavyListsBefore &&
+      heavyCalc.summary === "768 B · 12 files" &&
+      heavyCalc.cardSize?.includes("768 B") &&
+      heavyCalc.noteStill === true &&
+      heavyCalc.loadAll === "Load all",
+    heavyCalc,
+  );
+  await insightPage.evaluate(() => window.__FAKE__.setSizeDelay(80));
+
+  // Sorting: Size asc/desc, unknown folders last with ?, persistence, order.
+  const readRootOrder = (page) =>
+    page.evaluate((root) => {
+      const group = document.querySelector(`.dir-group[data-path="${root}"]`);
+      return [...(group?.querySelectorAll(":scope > .dir-group__body > .file-row") ?? [])].map(
+        (row) => row.dataset.path,
+      );
+    }, IR);
+  await insightPage.selectOption("#sort-field", "size");
+  await insightPage.waitForFunction(
+    () => window.foldgraph.state.settings.sortBy === "size",
+    undefined,
+    { timeout: 4000 },
+  );
+  await insightPage.waitForTimeout(220);
+  const sizeAsc = await insightPage.evaluate(
+    ({ path, smallPath, heavyPath }) => {
+      const unknown = document.querySelector(
+        `.dir-group[data-path="${path}"] .dir-group__size-unknown`,
+      );
+      const small = document.querySelector(
+        `.dir-group[data-path="${smallPath}"] .dir-group__size`,
+      );
+      return {
+        unknown: unknown?.textContent ?? null,
+        unknownAria: unknown?.getAttribute("aria-label") ?? null,
+        smallSize: small?.textContent ?? null,
+        selected: window.foldgraph.state.selected,
+        expandedSmall: window.foldgraph.state.expanded.has(smallPath),
+        expandedHeavy: window.foldgraph.state.expanded.has(heavyPath),
+      };
+    },
+    { path: `${IR}/Empty`, smallPath: INSIGHT_SMALL, heavyPath: INSIGHT_HEAVY },
+  );
+  const sizeAscOrder = await readRootOrder(insightPage);
+  check(
+    `${prefix}: RKS-154 sort by Size orders known sizes ascending and unknown folders last with ?`,
+    JSON.stringify(sizeAscOrder) ===
+      JSON.stringify([
+        INSIGHT_HEAVY,
+        `${IR}/notes.md`,
+        INSIGHT_SMALL,
+        `${IR}/Empty`,
+        `${IR}/Locked`,
+        INSIGHT_MEDIA,
+      ]) &&
+      sizeAsc.unknown === "?" &&
+      sizeAsc.unknownAria === "size not calculated" &&
+      sizeAsc.smallSize?.includes("3 KB") &&
+      sizeAsc.selected === INSIGHT_HEAVY &&
+      sizeAsc.expandedSmall === true &&
+      sizeAsc.expandedHeavy === true,
+    { order: sizeAscOrder, sizeAsc },
+  );
+  await insightPage.click("#btn-sort-dir");
+  await insightPage.waitForFunction(
+    () => window.foldgraph.state.settings.sortDir === "desc",
+    undefined,
+    { timeout: 4000 },
+  );
+  await insightPage.waitForTimeout(220);
+  const sizeDescOrder = await readRootOrder(insightPage);
+  check(
+    `${prefix}: RKS-154 size descending keeps unknown folders last, never as zero`,
+    JSON.stringify(sizeDescOrder) ===
+      JSON.stringify([
+        INSIGHT_SMALL,
+        `${IR}/notes.md`,
+        INSIGHT_HEAVY,
+        `${IR}/Empty`,
+        `${IR}/Locked`,
+        INSIGHT_MEDIA,
+      ]),
+    sizeDescOrder,
+  );
+
+  // Persist Size desc across reload (fresh session clears the size cache).
+  await insightPage.reload();
+  await insightPage.waitForSelector(`.file-row[data-path="${IR}/Empty"]`, {
+    timeout: 15000,
+  });
+  await insightPage.waitForFunction(
+    () =>
+      window.foldgraph.state.settings.sortBy === "size" &&
+      window.foldgraph.state.settings.sortDir === "desc",
+    undefined,
+    { timeout: 4000 },
+  );
+  await insightPage.waitForTimeout(250);
+  const persistedSort = await insightPage.evaluate((root) => {
+    const group = document.querySelector(`.dir-group[data-path="${root}"]`);
+    return {
+      sortBy: window.foldgraph.state.settings.sortBy,
+      sortDir: window.foldgraph.state.settings.sortDir,
+      select: document.getElementById("sort-field")?.value ?? null,
+      selectDisabled: document.getElementById("sort-field")?.disabled ?? null,
+      pressed: document
+        .getElementById("btn-sort-dir")
+        ?.getAttribute("aria-pressed"),
+      sizes: window.foldgraph.state.sizes.size,
+      more: group?.querySelector(".group-more")?.textContent ?? null,
+      rows: [...(group?.querySelectorAll(":scope > .dir-group__body > .file-row") ?? [])].map(
+        (row) => row.dataset.path,
+      ),
+    };
+  }, IR);
+  check(
+    `${prefix}: RKS-154 sort preferences persist across reload and keep +N counts`,
+    persistedSort.sortBy === "size" &&
+      persistedSort.sortDir === "desc" &&
+      persistedSort.select === "size" &&
+      persistedSort.selectDisabled === false &&
+      persistedSort.pressed === "true" &&
+      persistedSort.sizes === 0 &&
+      persistedSort.more === "+1 more" &&
+      JSON.stringify(persistedSort.rows) ===
+        JSON.stringify([
+          `${IR}/notes.md`,
+          `${IR}/Empty`,
+          `${IR}/Locked`,
+          INSIGHT_MEDIA,
+          INSIGHT_HEAVY,
+        ]),
+    persistedSort,
+  );
+
+  // Reveal root rows so every sibling is present for Modified/Kind checks.
+  await insightPage.evaluate((root) => {
+    document
+      .querySelector(`.dir-group[data-path="${root}"] .group-more`)
+      ?.click();
+  }, IR);
+  await insightPage.waitForTimeout(220);
+  await insightPage.selectOption("#sort-field", "modified");
+  await insightPage.waitForFunction(
+    () => window.foldgraph.state.settings.sortBy === "modified",
+    undefined,
+    { timeout: 4000 },
+  );
+  await insightPage.click("#btn-sort-dir"); // desc -> asc
+  await insightPage.waitForFunction(
+    () => window.foldgraph.state.settings.sortDir === "asc",
+    undefined,
+    { timeout: 4000 },
+  );
+  await insightPage.waitForTimeout(220);
+  const modifiedAsc = await readRootOrder(insightPage);
+  check(
+    `${prefix}: RKS-154 sort by Modified orders timestamps ascending`,
+    JSON.stringify(modifiedAsc) ===
+      JSON.stringify([
+        `${IR}/Empty`,
+        INSIGHT_HEAVY,
+        INSIGHT_MEDIA,
+        `${IR}/Locked`,
+        `${IR}/notes.md`,
+        INSIGHT_SMALL,
+      ]),
+    modifiedAsc,
+  );
+  await insightPage.click("#btn-sort-dir");
+  await insightPage.waitForFunction(
+    () => window.foldgraph.state.settings.sortDir === "desc",
+    undefined,
+    { timeout: 4000 },
+  );
+  await insightPage.waitForTimeout(220);
+  const modifiedDesc = await readRootOrder(insightPage);
+  check(
+    `${prefix}: RKS-154 sort direction reverses Modified order`,
+    JSON.stringify(modifiedDesc) ===
+      JSON.stringify([
+        INSIGHT_SMALL,
+        `${IR}/notes.md`,
+        `${IR}/Locked`,
+        INSIGHT_MEDIA,
+        INSIGHT_HEAVY,
+        `${IR}/Empty`,
+      ]),
+    modifiedDesc,
+  );
+
+  await insightPage.selectOption("#sort-field", "kind");
+  await insightPage.waitForFunction(
+    () => window.foldgraph.state.settings.sortBy === "kind",
+    undefined,
+    { timeout: 4000 },
+  );
+  await insightPage.click("#btn-sort-dir"); // desc -> asc
+  await insightPage.waitForFunction(
+    () => window.foldgraph.state.settings.sortDir === "asc",
+    undefined,
+    { timeout: 4000 },
+  );
+  await insightPage.waitForTimeout(220);
+  const kindAsc = await readRootOrder(insightPage);
+  check(
+    `${prefix}: RKS-154 sort by Kind orders folders before Markdown with name tiebreaks`,
+    JSON.stringify(kindAsc) ===
+      JSON.stringify([
+        `${IR}/Empty`,
+        `${IR}/Locked`,
+        INSIGHT_MEDIA,
+        INSIGHT_HEAVY,
+        INSIGHT_SMALL,
+        `${IR}/notes.md`,
+      ]),
+    kindAsc,
+  );
+
+  // View menu sort items share one setSort path and sync MenuState.
+  await insightPage.evaluate(() =>
+    window.__emit("menu-action", { id: "view.sortSize" }),
+  );
+  await insightPage.waitForFunction(
+    () =>
+      window.foldgraph.state.settings.sortBy === "size" &&
+      window.__TAURI_CALLS__.menuStates.at(-1)?.sortBy === "size",
+    undefined,
+    { timeout: 4000 },
+  );
+  const menuSortSize = await insightPage.evaluate(() => ({
+    sortBy: window.foldgraph.state.settings.sortBy,
+    sortDir: window.foldgraph.state.settings.sortDir,
+    menuState: window.__TAURI_CALLS__.menuStates.at(-1) ?? null,
+  }));
+  await insightPage.evaluate(() =>
+    window.__emit("menu-action", { id: "view.sortDescending" }),
+  );
+  await insightPage.waitForFunction(
+    () =>
+      window.foldgraph.state.settings.sortDir === "desc" &&
+      window.__TAURI_CALLS__.menuStates.at(-1)?.sortDir === "desc",
+    undefined,
+    { timeout: 4000 },
+  );
+  const menuSortDir = await insightPage.evaluate(
+    () => window.__TAURI_CALLS__.menuStates.at(-1)?.sortDir ?? null,
+  );
+  await insightPage.evaluate(() =>
+    window.__emit("menu-action", { id: "view.sortName" }),
+  );
+  await insightPage.waitForFunction(
+    () =>
+      window.foldgraph.state.settings.sortBy === "name" &&
+      window.__TAURI_CALLS__.menuStates.at(-1)?.sortBy === "name",
+    undefined,
+    { timeout: 4000 },
+  );
+  const menuSortName = await insightPage.evaluate(
+    () => window.__TAURI_CALLS__.menuStates.at(-1)?.sortBy ?? null,
+  );
+  check(
+    `${prefix}: RKS-154 View menu sort actions persist and sync check state`,
+    menuSortSize.sortBy === "size" &&
+      menuSortSize.sortDir === "asc" &&
+      menuSortSize.menuState?.sortBy === "size" &&
+      menuSortSize.menuState?.sortDir === "asc" &&
+      menuSortDir === "desc" &&
+      menuSortName === "name",
+    { menuSortSize, menuSortDir, menuSortName },
+  );
+
+  // Largest in this tree: deferred scan, flags, top 10, Show all, reveal.
+  const beforeLargestTotal = await insightPage.evaluate(
+    () => Boolean(document.querySelector(".sidebar-footer__total")),
+  );
+  await insightPage.evaluate(() => window.__FAKE__.deferNextSizeJob());
+  await insightPage.click("#btn-largest");
+  await insightPage.waitForFunction(
+    () =>
+      document.getElementById("largest-panel")?.hidden === false &&
+      document
+        .querySelector(".largest-panel__progress")
+        ?.textContent?.startsWith("Scanning…"),
+    undefined,
+    { timeout: 4000 },
+  );
+  const largestRunning = await insightPage.evaluate(() => {
+    const calls = window.__TAURI_CALLS__.sizeCalls.filter(
+      (call) => call.command === "largest_items",
+    );
+    return {
+      args: calls.at(-1)?.args ?? null,
+      progress:
+        document.querySelector(".largest-panel__progress")?.textContent ?? "",
+      cancel: Boolean(
+        document.querySelector(
+          ".largest-panel__action[data-action='cancel-largest']",
+        ),
+      ),
+      pressed: document
+        .getElementById("btn-largest")
+        ?.getAttribute("aria-pressed"),
+    };
+  });
+  check(
+    `${prefix}: RKS-154 Largest opens a bounded scan with progress and Cancel`,
+    beforeLargestTotal === false &&
+      largestRunning.progress.startsWith("Scanning…") &&
+      largestRunning.cancel === true &&
+      largestRunning.pressed === "true" &&
+      largestRunning.args?.path === IR &&
+      largestRunning.args?.limit === 100 &&
+      largestRunning.args?.maxNodes === 250000 &&
+      largestRunning.args?.maxDepth === 64 &&
+      largestRunning.args?.includeHeavy === false &&
+      typeof largestRunning.args?.jobId === "string",
+    { beforeLargestTotal, largestRunning },
+  );
+  await insightPage.evaluate(() =>
+    window.__FAKE__.emitSizeProgress(500, 2_147_483_648),
+  );
+  await insightPage.waitForFunction(
+    () =>
+      document
+        .querySelector(".largest-panel__progress")
+        ?.textContent?.includes("2 GB") &&
+      document
+        .querySelector(".largest-panel__progress")
+        ?.textContent?.includes("500 items"),
+    undefined,
+    { timeout: 3000 },
+  );
+  const largestProgress = await insightPage.evaluate(
+    () => document.querySelector(".largest-panel__progress")?.textContent ?? "",
+  );
+  check(
+    `${prefix}: RKS-154 largest scan streams size-progress`,
+    largestProgress === "Scanning… 2 GB · 500 items",
+    largestProgress,
+  );
+  await insightPage.evaluate(() => window.__FAKE__.completeDeferredSizeJob());
+  await insightPage.waitForFunction(
+    () =>
+      document.querySelectorAll(".largest-panel__entry").length === 10 &&
+      document.querySelector(".largest-panel__total")?.textContent?.startsWith(
+        "Total:",
+      ),
+    undefined,
+    { timeout: 8000 },
+  );
+  await insightPage.waitForTimeout(250);
+  const largestDone = await insightPage.evaluate((root) => {
+    const entries = [
+      ...document.querySelectorAll(".largest-panel__entry"),
+    ].map((entry) => ({
+      path: entry.dataset.path,
+      name: entry.querySelector(".largest-panel__entry-name")?.textContent,
+      value: entry.querySelector(".largest-panel__entry-value")?.textContent,
+      width: entry.querySelector(".largest-panel__bar-fill")?.style?.width,
+    }));
+    const rootCardSize = document
+      .querySelector(`.dir-group[data-path="${root}"] .dir-group__size`)
+      ?.textContent;
+    const cached = window.foldgraph.state.sizes.get(root);
+    return {
+      total: document.querySelector(".largest-panel__total")?.textContent,
+      flags: [...document.querySelectorAll(".largest-panel__flag")].map(
+        (flag) => flag.textContent,
+      ),
+      entries,
+      footer: document.querySelector(".sidebar-footer__total")?.textContent,
+      footerTitle:
+        document.querySelector(".sidebar-footer__total")?.title ?? null,
+      rootCardSize: rootCardSize ?? null,
+      cached,
+      showAll:
+        document.querySelector(".largest-panel__more")?.textContent ?? null,
+    };
+  }, IR);
+  const expectedTop = [
+    INSIGHT_MEDIA,
+    INSIGHT_ALBUM_ONE,
+    INSIGHT_FEATURE,
+    INSIGHT_HERO,
+    `${INSIGHT_MEDIA}/Album-02`,
+    `${INSIGHT_MEDIA}/Album-03`,
+    `${INSIGHT_MEDIA}/Album-04`,
+    `${INSIGHT_MEDIA}/Album-05`,
+    `${INSIGHT_MEDIA}/Album-06`,
+    `${INSIGHT_MEDIA}/Album-07`,
+  ];
+  check(
+    `${prefix}: RKS-154 Largest lists the top 10 with bars, percentages, flags, and footer total`,
+    largestDone.total === "Total: 4.2 GB · 1,226 items" &&
+      largestDone.flags.includes("1 item unreadable") &&
+      largestDone.flags.includes("heavy folders skipped") &&
+      JSON.stringify(largestDone.entries.map((entry) => entry.path)) ===
+        JSON.stringify(expectedTop) &&
+      largestDone.entries.every(
+        (entry) =>
+          /%$/.test(entry.value ?? "") &&
+          typeof entry.width === "string" &&
+          entry.width.endsWith("%"),
+      ) &&
+      largestDone.showAll === "Show all" &&
+      largestDone.footer === "Total: 4.2 GB · 1,226 items · partial" &&
+      largestDone.footerTitle?.includes("1 item unreadable") &&
+      largestDone.footerTitle?.includes("heavy folders skipped") &&
+      largestDone.rootCardSize?.includes("4.2 GB") &&
+      largestDone.cached?.bytes === 4_509_721_805 &&
+      largestDone.cached?.partial === true &&
+      largestDone.cached?.skippedHeavy === true,
+    largestDone,
+  );
+
+  await insightPage.click(".largest-panel__more");
+  await insightPage.waitForFunction(
+    () =>
+      document.querySelectorAll(".largest-panel__entry").length === 100 &&
+      document.querySelector(".largest-panel__more")?.textContent ===
+        "Show top 10",
+    undefined,
+    { timeout: 4000 },
+  );
+  const showAllState = await insightPage.evaluate(() => ({
+    count: document.querySelectorAll(".largest-panel__entry").length,
+    expanded: document
+      .querySelector(".largest-panel__more")
+      ?.getAttribute("aria-expanded"),
+  }));
+  await insightPage.click(".largest-panel__more");
+  await insightPage.waitForFunction(
+    () =>
+      document.querySelectorAll(".largest-panel__entry").length === 10 &&
+      document.querySelector(".largest-panel__more")?.textContent ===
+        "Show all",
+    undefined,
+    { timeout: 4000 },
+  );
+  const showTopState = await insightPage.evaluate(() => ({
+    count: document.querySelectorAll(".largest-panel__entry").length,
+    expanded: document
+      .querySelector(".largest-panel__more")
+      ?.getAttribute("aria-expanded"),
+  }));
+  check(
+    `${prefix}: RKS-154 Show all expands the top 100 list and toggles back`,
+    showAllState.count === 100 &&
+      showAllState.expanded === "true" &&
+      showTopState.count === 10 &&
+      showTopState.expanded === "false",
+    { showAllState, showTopState },
+  );
+
+  await insightPage.evaluate((path) => {
+    document
+      .querySelector(`.largest-panel__entry[data-path="${path}"]`)
+      ?.click();
+  }, INSIGHT_HERO);
+  await insightPage.waitForFunction(
+    (path) =>
+      window.foldgraph.state.selected === path &&
+      Boolean(document.querySelector(`.file-row[data-path="${path}"]`)),
+    INSIGHT_HERO,
+    { timeout: 8000 },
+  );
+  await insightPage.waitForTimeout(300);
+  const revealed = await insightPage.evaluate(
+    ({ path, media, album, feature }) => ({
+      selected: window.foldgraph.state.selected,
+      selectedRow: document
+        .querySelector(`.file-row[data-path="${path}"]`)
+        ?.classList.contains("is-primary"),
+      mediaCard: Boolean(
+        document.querySelector(`.dir-group[data-path="${media}"]`),
+      ),
+      albumCard: Boolean(
+        document.querySelector(`.dir-group[data-path="${album}"]`),
+      ),
+      featureCard: Boolean(
+        document.querySelector(`.dir-group[data-path="${feature}"]`),
+      ),
+      loaded: [media, album, feature].every(
+        (dir) => window.foldgraph.state.listings.get(dir)?.loaded === true,
+      ),
+      panelOpen: document.getElementById("largest-panel")?.hidden === false,
+    }),
+    {
+      path: INSIGHT_HERO,
+      media: INSIGHT_MEDIA,
+      album: INSIGHT_ALBUM_ONE,
+      feature: INSIGHT_FEATURE,
+    },
+  );
+  check(
+    `${prefix}: RKS-154 clicking a largest entry reveals and selects the deep card`,
+    revealed.selected === INSIGHT_HERO &&
+      revealed.selectedRow === true &&
+      revealed.mediaCard &&
+      revealed.albumCard &&
+      revealed.featureCard &&
+      revealed.loaded &&
+      revealed.panelOpen,
+    revealed,
+  );
+
+  // Cancel stops promptly and records cancel_size_job; Scan again + capped flag.
+  await insightPage.click("#btn-close-largest");
+  await insightPage.waitForFunction(
+    () => document.getElementById("largest-panel")?.hidden === true,
+    undefined,
+    { timeout: 3000 },
+  );
+  await insightPage.evaluate(() => window.__FAKE__.deferNextSizeJob());
+  await insightPage.click("#btn-largest");
+  await insightPage.waitForFunction(
+    () =>
+      document.getElementById("largest-panel")?.hidden === false &&
+      document
+        .querySelector(".largest-panel__progress")
+        ?.textContent?.startsWith("Scanning…"),
+    undefined,
+    { timeout: 3000 },
+  );
+  const cancelJobId = await insightPage.evaluate(() => {
+    const button = document.querySelector(
+      ".largest-panel__action[data-action='cancel-largest']",
+    );
+    button?.focus();
+    window.__LARGEST_CANCEL_NODE__ = button;
+    return (
+      window.__TAURI_CALLS__.sizeCalls
+        .filter((call) => call.command === "largest_items")
+        .at(-1)?.args?.jobId ?? null
+    );
+  });
+  await insightPage.evaluate(() =>
+    window.__FAKE__.emitSizeProgress(420, 1_073_741_824),
+  );
+  await insightPage.waitForFunction(
+    () =>
+      document
+        .querySelector(".largest-panel__progress")
+        ?.textContent?.includes("420 items"),
+    undefined,
+    { timeout: 3000 },
+  );
+  const largestCancelFocus = await insightPage.evaluate(() => {
+    const line = document.querySelector(".largest-panel__progress");
+    const button = document.querySelector(
+      ".largest-panel__action[data-action='cancel-largest']",
+    );
+    return {
+      focused: document.activeElement === button,
+      sameNode: button !== null && button === window.__LARGEST_CANCEL_NODE__,
+      action: document.activeElement?.dataset?.action ?? null,
+      role: line?.getAttribute("role") ?? null,
+      live: line?.getAttribute("aria-live") ?? null,
+      progress: line?.textContent ?? "",
+    };
+  });
+  await insightPage.click(
+    ".largest-panel__action[data-action='cancel-largest']",
+  );
+  await insightPage.waitForFunction(
+    () =>
+      document.querySelector(".largest-panel__cancelled")?.textContent ===
+        "Cancelled" &&
+      document.querySelector(".largest-panel__action[data-action='scan-again']")
+        ?.textContent === "Scan again",
+    undefined,
+    { timeout: 1500 },
+  );
+  const cancelledScan = await insightPage.evaluate(() => ({
+    cancelCall: window.__TAURI_CALLS__.sizeCalls
+      .filter((call) => call.command === "cancel_size_job")
+      .at(-1)?.args?.jobId ?? null,
+    status: document.querySelector(".largest-panel__cancelled")?.textContent,
+  }));
+  check(
+    `${prefix}: RKS-154 largest Cancel keeps focus across progress and pointer click cancels the job`,
+    cancelJobId !== null &&
+      largestCancelFocus.focused === true &&
+      largestCancelFocus.sameNode === true &&
+      largestCancelFocus.action === "cancel-largest" &&
+      largestCancelFocus.role === "status" &&
+      largestCancelFocus.live === "polite" &&
+      largestCancelFocus.progress === "Scanning… 1 GB · 420 items" &&
+      cancelledScan.cancelCall === cancelJobId &&
+      cancelledScan.status === "Cancelled",
+    { cancelJobId, largestCancelFocus, cancelledScan },
+  );
+  await insightPage.evaluate(() => window.__FAKE__.setSizeDelay(80));
+  await insightPage.evaluate(() =>
+    window.__FAKE__.setSizeFlags({ capped: true }),
+  );
+  await insightPage.click(
+    ".largest-panel__action[data-action='scan-again']",
+  );
+  await insightPage.waitForFunction(
+    () =>
+      document.querySelectorAll(".largest-panel__entry").length === 10 &&
+      [...document.querySelectorAll(".largest-panel__flag")].some((flag) =>
+        flag.textContent.includes("stopped at the 250,000-item / 64-level limit"),
+      ),
+    undefined,
+    { timeout: 8000 },
+  );
+  const cappedFlags = await insightPage.evaluate(() => [
+    ...document.querySelectorAll(".largest-panel__flag"),
+  ].map((flag) => flag.textContent));
+  check(
+    `${prefix}: RKS-154 largest scan labels capped scans explicitly`,
+    cappedFlags.includes("stopped at the 250,000-item / 64-level limit") &&
+      cappedFlags.includes("1 item unreadable") &&
+      cappedFlags.includes("heavy folders skipped"),
+    cappedFlags,
+  );
+  await insightPage.evaluate(() => window.__FAKE__.setSizeFlags(null));
+
+  // Root change closes the panel and cancels a running job.
+  await insightPage.evaluate((path) => {
+    document
+      .querySelector(`.sidebar-recent .sidebar-item[title="${path}"]`)
+      ?.click();
+  }, IOR);
+  await insightPage.waitForFunction(
+    (rootId) =>
+      window.foldgraph.state.root?.rootId === rootId &&
+      document.getElementById("largest-panel")?.hidden === true,
+    OTHER_INSIGHT_ROOT.rootId,
+    { timeout: 8000 },
+  );
+  await insightPage.waitForTimeout(250);
+  const otherRoot = await insightPage.evaluate(() => ({
+    rootId: window.foldgraph.state.root?.rootId ?? null,
+    panelHidden: document.getElementById("largest-panel")?.hidden ?? null,
+    sizes: window.foldgraph.state.sizes.size,
+    hasTotal: Boolean(document.querySelector(".sidebar-footer__total")),
+  }));
+  check(
+    `${prefix}: RKS-154 root change clears sizes and closes the largest panel`,
+    otherRoot.rootId === OTHER_INSIGHT_ROOT.rootId &&
+      otherRoot.panelHidden === true &&
+      otherRoot.sizes === 0 &&
+      otherRoot.hasTotal === false,
+    otherRoot,
+  );
+  await insightPage.evaluate(() => window.__FAKE__.setSizeDelay(3000));
+  await insightPage.click("#btn-largest");
+  await insightPage.waitForFunction(
+    () =>
+      document.getElementById("largest-panel")?.hidden === false &&
+      document
+        .querySelector(".largest-panel__progress")
+        ?.textContent?.startsWith("Scanning…"),
+    undefined,
+    { timeout: 3000 },
+  );
+  const switchedCancelJobId = await insightPage.evaluate(
+    () =>
+      window.__TAURI_CALLS__.sizeCalls
+        .filter((call) => call.command === "largest_items")
+        .at(-1)?.args?.jobId ?? null,
+  );
+  await insightPage.evaluate((path) => {
+    document
+      .querySelector(`.sidebar-recent .sidebar-item[title="${path}"]`)
+      ?.click();
+  }, IR);
+  await insightPage.waitForFunction(
+    (rootId) =>
+      window.foldgraph.state.root?.rootId === rootId &&
+      document.getElementById("largest-panel")?.hidden === true,
+    INSIGHT_ROOT.rootId,
+    { timeout: 8000 },
+  );
+  const switchedCancel = await insightPage.evaluate(() => ({
+    cancelCall: window.__TAURI_CALLS__.sizeCalls
+      .filter((call) => call.command === "cancel_size_job")
+      .at(-1)?.args?.jobId ?? null,
+    panelHidden: document.getElementById("largest-panel")?.hidden ?? null,
+  }));
+  check(
+    `${prefix}: RKS-154 switching roots cancels a running largest scan`,
+    switchedCancelJobId !== null &&
+      switchedCancel.cancelCall === switchedCancelJobId &&
+      switchedCancel.panelHidden === true,
+    { switchedCancelJobId, switchedCancel },
+  );
+  await insightPage.evaluate(() => window.__FAKE__.setSizeDelay(80));
+  await insightPage.close();
+
   if (RECORDING_DIR && deviceScaleFactor === 1) {
     fs.mkdirSync(RECORDING_DIR, { recursive: true });
     const recordContext = await browser.newContext({
@@ -8334,6 +10130,105 @@ async function runPass(deviceScaleFactor) {
       // The raw recording is optional cleanup.
     }
     console.log(`Recorded navigation demo: ${targetPath}`);
+
+    // RKS-154 recording: calculate size -> sort by size -> largest items.
+    const insightContext = await browser.newContext({
+      viewport: { width: 1280, height: 800 },
+      deviceScaleFactor,
+      recordVideo: {
+        dir: RECORDING_DIR,
+        size: { width: 1280, height: 800 },
+      },
+    });
+    const insightRecordPage = await insightContext.newPage();
+    await insightRecordPage.addInitScript(installStub, {
+      fixture: INSIGHT_FIXTURE,
+      ROOT: INSIGHT_ROOT,
+    });
+    await insightRecordPage.goto(
+      `http://127.0.0.1:${port}/index.html?defaults=1`,
+    );
+    await insightRecordPage.waitForSelector(
+      `.file-row[data-path="${IR}/Empty"]`,
+      { timeout: 15000 },
+    );
+    await insightRecordPage.waitForTimeout(400);
+    await insightRecordPage.evaluate((root) => {
+      document
+        .querySelector(`.dir-group[data-path="${root}"] .group-more`)
+        ?.click();
+    }, IR);
+    await insightRecordPage.waitForSelector(
+      `.file-row[data-path="${INSIGHT_SMALL}"]`,
+      { timeout: 5000 },
+    );
+    await insightRecordPage.evaluate((path) => {
+      document.querySelector(`.file-row[data-path="${path}"]`)?.click();
+    }, INSIGHT_SMALL);
+    await insightRecordPage.waitForFunction(
+      (path) => window.foldgraph.state.selected === path,
+      INSIGHT_SMALL,
+      { timeout: 5000 },
+    );
+    await insightRecordPage.evaluate(() => {
+      if (document.getElementById("app")?.dataset.inspector !== "open") {
+        document.getElementById("btn-inspector")?.click();
+      }
+      window.__FAKE__.setSizeDelay(900);
+    });
+    await insightRecordPage.waitForSelector(
+      ".inspector__size-action[data-action='calculate-size']",
+      { timeout: 3000 },
+    );
+    await insightRecordPage.waitForTimeout(350);
+    await insightRecordPage.click(
+      ".inspector__size-action[data-action='calculate-size']",
+    );
+    await insightRecordPage.waitForFunction(
+      () =>
+        document.querySelector(".inspector__size-summary")?.textContent ===
+        "4 KB · 4 files",
+      undefined,
+      { timeout: 5000 },
+    );
+    await insightRecordPage.waitForTimeout(450);
+    await insightRecordPage.selectOption("#sort-field", "size");
+    await insightRecordPage.waitForFunction(
+      () => window.foldgraph.state.settings.sortBy === "size",
+      undefined,
+      { timeout: 3000 },
+    );
+    await insightRecordPage.waitForTimeout(450);
+    await insightRecordPage.click("#btn-sort-dir");
+    await insightRecordPage.waitForFunction(
+      () => window.foldgraph.state.settings.sortDir === "desc",
+      undefined,
+      { timeout: 3000 },
+    );
+    await insightRecordPage.waitForTimeout(500);
+    await insightRecordPage.evaluate(() => window.__FAKE__.setSizeDelay(700));
+    await insightRecordPage.click("#btn-largest");
+    await insightRecordPage.waitForFunction(
+      () => document.querySelectorAll(".largest-panel__entry").length === 10,
+      undefined,
+      { timeout: 8000 },
+    );
+    await insightRecordPage.waitForTimeout(900);
+    const insightVideo = insightRecordPage.video();
+    await insightRecordPage.close();
+    await insightContext.close();
+    const insightRaw = await insightVideo.path();
+    const insightTarget = path.join(
+      RECORDING_DIR,
+      "rks-154-calculate-sort-largest.webm",
+    );
+    fs.copyFileSync(insightRaw, insightTarget);
+    try {
+      fs.unlinkSync(insightRaw);
+    } catch {
+      // The raw recording is optional cleanup.
+    }
+    console.log(`Recorded insight demo: ${insightTarget}`);
   }
 
   await navPage.close();

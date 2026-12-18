@@ -8,7 +8,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Display;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::core::apply::{self, ApplyError, Approval, OpProgress, SystemTrash};
 use crate::core::icons::{self, IconCache, IconKey};
@@ -25,6 +26,9 @@ use crate::core::sample;
 use crate::core::scan::{self, DirListing, GraphSnapshot, DEFAULT_ENTRY_LIMIT};
 use crate::core::search::{self, SearchResults};
 use crate::core::settings::{AppSettings, RootSettings, SettingsPatch, SettingsStore};
+use crate::core::sizes::{
+    self, LargestItemsResult, SizeJobs, SizeLimits, SizeProgress, TreeSizesResult,
+};
 use crate::core::undo::{self, UndoRecord};
 use crate::core::watch::{self, FsSink, WatchManager};
 use crate::core::window_state::{self, WindowGeometry};
@@ -177,6 +181,7 @@ pub struct AppState {
     /// persist in the opposite order; reads still use only `settings`.
     settings_io: Mutex<()>,
     stops: Mutex<HashSet<String>>,
+    size_jobs: Mutex<SizeJobs>,
     watches: Mutex<WatchManager>,
 }
 
@@ -197,6 +202,7 @@ impl AppState {
             settings: Mutex::new(settings),
             settings_io: Mutex::new(()),
             stops: Mutex::new(HashSet::new()),
+            size_jobs: Mutex::new(SizeJobs::default()),
             app_data_dir,
             watches: Mutex::new(WatchManager::new()),
         }
@@ -263,6 +269,7 @@ impl AppState {
         // The watch set is independent of the registry lock and never I/O
         // under `roots`; drop it only after the root is gone.
         self.watches().clear(root_id);
+        self.size_jobs().cancel_all();
         match write {
             Ok(write) => {
                 if let Err(error) = write.write() {
@@ -325,6 +332,64 @@ impl AppState {
 
         search::search_tree(&root, query, show_files, show_hidden)
             .map_err(|error| Self::command_error("search_tree", error))
+    }
+
+    /// Recursive sizes for one or more folders inside an open root. Starting
+    /// either size command cancels and supersedes the previously active job.
+    pub fn tree_sizes<F>(
+        &self,
+        root_id: &str,
+        paths: Vec<String>,
+        limits: SizeLimits,
+        job_id: Option<String>,
+        mut progress: F,
+    ) -> Result<TreeSizesResult, String>
+    where
+        F: FnMut(SizeProgress),
+    {
+        let root_path = self.root_path(root_id)?;
+        let root =
+            RootDir::new(&root_path).map_err(|error| Self::command_error("tree_sizes", error))?;
+        let (job_id, cancel) = self.start_size_job(job_id);
+        let sizes = sizes::tree_sizes(&root, &paths, limits, &job_id, &cancel, &mut progress)
+            .map_err(|error| Self::command_error("tree_sizes", error))?;
+        Ok(TreeSizesResult { job_id, sizes })
+    }
+
+    /// Ranked largest items under one folder inside an open root. Shares the
+    /// single active size job with `tree_sizes`, so starting it supersedes a
+    /// running folder calculation and vice versa.
+    pub fn largest_items<F>(
+        &self,
+        root_id: &str,
+        path: &str,
+        limit: Option<usize>,
+        limits: SizeLimits,
+        job_id: Option<String>,
+        mut progress: F,
+    ) -> Result<LargestItemsResult, String>
+    where
+        F: FnMut(SizeProgress),
+    {
+        let root_path = self.root_path(root_id)?;
+        let root = RootDir::new(&root_path)
+            .map_err(|error| Self::command_error("largest_items", error))?;
+        let (job_id, cancel) = self.start_size_job(job_id);
+        sizes::largest_items(&root, path, limit, limits, &job_id, &cancel, &mut progress)
+            .map_err(|error| Self::command_error("largest_items", error))
+    }
+
+    /// Ask the running size job to stop. A mismatched id is ignored.
+    pub fn cancel_size_job(&self, job_id: &str) -> bool {
+        self.size_jobs().cancel(job_id)
+    }
+
+    fn start_size_job(&self, requested: Option<String>) -> (String, Arc<AtomicBool>) {
+        let job_id = requested
+            .filter(|id| !id.trim().is_empty())
+            .unwrap_or_else(|| Uuid::new_v4().to_string());
+        let cancel = self.size_jobs().start(job_id.clone());
+        (job_id, cancel)
     }
 
     /// Replace the watch set for one root with the root plus the eligible
@@ -896,6 +961,12 @@ impl AppState {
 
     fn stops(&self) -> MutexGuard<'_, HashSet<String>> {
         self.stops
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn size_jobs(&self) -> MutexGuard<'_, SizeJobs> {
+        self.size_jobs
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }

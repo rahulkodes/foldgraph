@@ -18,8 +18,9 @@ or add a parallel planner.
 | Pure core | `src-tauri/src/core/` | No `tauri` imports; scan, plan, apply, undo, journal, settings |
 
 An in-process adapter calls the same `AppState` methods (`snapshot`, `plan_ops`, `plan_import`,
-`apply_plan`, `undo`, `journal_tail`, `root_settings`, `set_root_automation`). The renderer calls
-them through `invoke("…")`. Both take the identical arguments and return the identical JSON.
+`apply_plan`, `undo`, `journal_tail`, `root_settings`, `set_root_automation`, `tree_sizes`,
+`largest_items`, `cancel_size_job`). The renderer calls them through `invoke("…")`. Both take the
+identical arguments and return the identical JSON.
 
 ## Commands
 
@@ -32,6 +33,9 @@ Arguments and return values are camelCase on the wire. Failures are `Err(String)
 | `close_root` | `rootId` | — |
 | `list_children` | `rootId`, `dir` | `DirListing` (one level, sorted, capped at 500) |
 | `search_tree` | `rootId`, `query`, `showFiles`, `showHidden` | `SearchResults` (bounded name walk, capped at 500 matches / 20 levels) |
+| `tree_sizes` | `rootId`, `paths: string[]`, `maxNodes?`, `maxDepth?`, `includeHeavy?`, `jobId?` | `TreeSizesResult`; off the UI thread, emits `size-progress` |
+| `largest_items` | `rootId`, `path`, `limit?`, `maxNodes?`, `maxDepth?`, `includeHeavy?`, `jobId?` | `LargestItemsResult`; off the UI thread, emits `size-progress` |
+| `cancel_size_job` | `jobId` | Boolean: `true` when the matching active job was flagged |
 | `snapshot` | `rootId`, `depth` (`0–4`) | `GraphSnapshot` |
 | `plan_ops` | `rootId`, `ops: Operation[]` | `OperationPlan` |
 | `plan_import` | `rootId`, `dropId`, `destinationDir`, `mode` (`move` \| `copy`), `items: ImportItem[]` | `OperationPlan` |
@@ -43,6 +47,36 @@ Arguments and return values are camelCase on the wire. Failures are `Err(String)
 | `stop_plan` | `planId` | — (asks a running apply to stop after the current step) |
 | `create_sample_workspace` | `reset` (optional boolean, default `false`) | `RootInfo`; creates/reuses `<app data>/FoldGraph Sample/`, opens it, and records a recent |
 | `remove_recent` | `path` | Updated `RootInfo[]`; removes one recents entry and clears the launch pointer if it matched, never closing an open root |
+
+Read-only size insight (`tree_sizes`, `largest_items`) is on demand: the renderer calls it only
+when the user clicks **Calculate size**/**Recalculate** or opens **Largest in this tree**, and an
+adapter should treat it the same way (no automatic background scan). Both commands run the
+iterative walk on a `spawn_blocking` worker, never the UI thread, and share **one** active job:
+starting either command cancels and supersedes the previous job, `cancel_size_job` flags the job
+only when `jobId` matches, and `close_root` cancels the active job. Walks check for cancellation
+per directory and every ~512 entries; a cancelled walk fails the command with `tree_sizes: cancelled`
+or `largest_items: cancelled` instead of returning a partial result.
+
+Limits resolve with defaults and hard clamps: `maxNodes` defaults and clamps to **250,000**
+(minimum 1), `maxDepth` defaults and clamps to **64** levels below the requested folder, and
+`includeHeavy` defaults to `false`. Hitting either limit stops the walk and sets `capped: true`;
+at the depth cap folders still count but are not descended into. Walks skip symlinks entirely
+(never followed, not counted), count directories in `folders` and regular files in `files`, and
+sum `len()` into `bytes`. Heavy directories (`node_modules`, `.git`, `target`, … via
+`scan::is_heavy_dir`) are not opened unless `includeHeavy: true` and set `skippedHeavy: true`; a
+requested path that is itself heavy returns zero totals plus `skippedHeavy: true` unless
+`includeHeavy: true`. Per-entry `EACCES`/`ENOENT`/unreadable directories increment `errors`, set
+`partial: true`, and continue; an unreadable requested directory returns zero totals + `partial` +
+its error count rather than a command error. Paths are validated with `RootDir::resolve_leaf`
+inside the open root, so escaping, `..`, absolute-outside-root, and missing requests fail the
+command with the usual `tree_sizes: …` / `largest_items: …` error prefix. `largest_items` rejects
+a non-directory target and returns zero totals for a symlink target.
+
+Progress events are emitted as `size-progress` with `{ jobId, done, totalBytes }` at most once per
+100 ms, plus one final event per requested path/scan; stale ids belong to superseded jobs and must
+be ignored by renderers. The renderer keys results and in-flight progress by `jobId`, clears its
+session size cache and cancels the active job on root switch/close, and invalidates cached size
+entries on watcher changes and after mutations.
 
 Discovery helpers the adapter can reuse: `app_info`, `recents`, `current_root`, `pick_folder`,
 `node_details`, `get_icon`, `reveal`, `open_path`, `reveal_trash`, `next_available_name`.
@@ -201,6 +235,66 @@ a second directory. `truncated` is true when the 5,000-node cap was hit. `kind` 
 `"file"`; packages are files with `isPackage: true`. `heavy` marks a folder whose name means it
 usually holds thousands of generated entries (`node_modules`, `.git`, `target`, …); the UI keeps
 those at their preview until the user asks for them, and the field is advisory for adapters.
+
+### `TreeSizesResult` and `SizeInfo`
+
+```json
+{
+  "jobId": "size-1-1765000000000",
+  "sizes": [
+    {
+      "path": "/Users/me/Inbox/Projects",
+      "bytes": 4294967296,
+      "files": 1204,
+      "folders": 17,
+      "errors": 1,
+      "partial": true,
+      "capped": false,
+      "skippedHeavy": false
+    }
+  ]
+}
+```
+
+One `SizeInfo` is returned per requested path in request order; `bytes` is the recursive sum for a
+folder or the file's own length for a requested file, and `folders` counts subdirectories below the
+requested folder (excluding the requested folder itself). `errors` counts entries that could not be
+stat'd or listed; `partial` is true when any such error occurred. A requested symlink returns zero
+totals. Flag texts must be surfaced by callers: `capped` means the node/depth cap stopped the walk,
+`skippedHeavy` means heavy folders were left out, and `partial` means totals are incomplete.
+
+### `LargestItemsResult` and `LargestEntry`
+
+```json
+{
+  "jobId": "size-2-1765000000000",
+  "path": "/Users/me/Inbox",
+  "totalBytes": 4509721805,
+  "files": 1209,
+  "folders": 17,
+  "errors": 1,
+  "partial": true,
+  "capped": false,
+  "skippedHeavy": true,
+  "entries": [
+    {
+      "path": "/Users/me/Inbox/Media/Album-01/Feature/hero.raw",
+      "parentId": "/Users/me/Inbox/Media/Album-01/Feature",
+      "name": "hero.raw",
+      "kind": "file",
+      "bytes": 4507000000
+    }
+  ]
+}
+```
+
+`largest_items` performs one bounded iterative post-order walk of `path` (the renderer passes the
+root), honoring the same limits, heavy-skip, symlink-skip, error, and cancellation rules. Folder
+entries report their recursive subtree bytes; file entries report their own bytes; the requested
+root itself is excluded from `entries`. Results are ranked by `bytes` descending, then `path`
+ascending. `limit` defaults to **100** and clamps to **1–200**; only the top-k candidates are kept
+in memory during the walk. `totalBytes`/`files`/`folders` describe the requested folder and feed the
+sidebar footer total (`Total: 12.4 GB · 8,310 items` plus a `partial` indicator when applicable).
 
 ### `RootSettings`
 

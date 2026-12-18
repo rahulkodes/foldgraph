@@ -1404,6 +1404,27 @@ test("reconcileLayout preserves previous card positions across unrelated renders
   assertLayoutConsistent(reconciled);
 });
 
+test("computeLayout and reconcileLayout preserve group sizeInfo for card meta", () => {
+  const tree = fixtureTree();
+  const info = {
+    path: "/A",
+    bytes: 4096,
+    files: 4,
+    folders: 1,
+    errors: 0,
+    partial: false,
+    capped: false,
+    skippedHeavy: false,
+  };
+  findTreeGroup(tree, "/A").sizeInfo = info;
+  const computed = computeLayout(tree);
+  assert.deepEqual(groupsByPath(computed).get("/A").sizeInfo, info);
+  const reconciled = reconcileLayout(computed, computed, {
+    anchorPath: "/root",
+  });
+  assert.deepEqual(groupsByPath(reconciled).get("/A").sizeInfo, info);
+});
+
 test("reconcileLayout packs a new card in free space and compacts after a collapse", () => {
   const initial = computeLayout(pTree({ expanded: [] }));
   const midTree = pTree({ expanded: ["/A", "/B", "/C"] });
