@@ -648,11 +648,9 @@ export function reconcileLayout(previous, next, { anchorPath = null } = {}) {
       (previousAnchor.height ?? 0) / 2 -
       (nextAnchor.y + (nextAnchor.height ?? 0) / 2);
   }
-  const translated = next.groups.map((group) => ({
-    ...group,
-    x: group.x + dx,
-    y: group.y + dy,
-  }));
+  const translated = next.groups.map((group) =>
+    positionedGroup(group, group.x + dx, group.y + dy, group.height),
+  );
   const removedGroups = (previous?.groups ?? []).filter(
     (group) => !nextByPath.has(group.path),
   );
@@ -803,10 +801,14 @@ export function reconcileLayout(previous, next, { anchorPath = null } = {}) {
     }
   }
 
-  const groups = translated.map((group) => ({
-    ...group,
-    y: placedY.get(group.path) ?? group.y,
-  }));
+  const groups = translated.map((group) =>
+    positionedGroup(
+      group,
+      group.x,
+      placedY.get(group.path) ?? group.y,
+      group.height,
+    ),
+  );
   return normalizeReconciled(groups, next.edges);
 }
 
@@ -843,7 +845,16 @@ function normalizeReconciled(groups, sourceEdges = []) {
     if (rowIndex < 0) continue;
     const side = child.x < parent.x - 0.001 ? "left" : "right";
     edges.push(
-      buildEdge(parent, child, rowIndex, side),
+      buildEdge(
+        parent.path,
+        parent.x,
+        parent.y,
+        child.path,
+        child.x,
+        child.y,
+        rowIndex,
+        side,
+      ),
     );
   }
   let minX = Infinity;
@@ -878,21 +889,61 @@ function normalizeReconciled(groups, sourceEdges = []) {
   };
 }
 
-function buildEdge(parent, child, rowIndex, side) {
+/**
+ * Copy a group into a positioned layout card with a fixed shape.
+ *
+ * Object spread (`{ ...group }`) sends V8 through the generic
+ * CopyDataProperties path; profiling the 5,000-card layout showed it costing
+ * ~10 ms of a ~14 ms layout plus heavy GC. Explicitly copying the documented
+ * `GroupModel` fields keeps the hot loop monomorphic and allocation-light.
+ */
+function positionedGroup(group, x, y, height) {
+  return {
+    path: group.path,
+    node: group.node,
+    depth: group.depth,
+    rows: group.rows,
+    rowCount: group.rowCount,
+    moreCount: group.moreCount,
+    listing: group.listing,
+    loading: group.loading,
+    error: group.error,
+    folded: group.folded,
+    heavyGuard: group.heavyGuard,
+    total: group.total,
+    truncated: group.truncated,
+    children: group.children,
+    x,
+    y,
+    width: COLUMN_WIDTH,
+    height,
+  };
+}
+
+function buildEdge(
+  parentPath,
+  parentX,
+  parentY,
+  childPath,
+  childX,
+  childY,
+  rowIndex,
+  side,
+) {
   const left = side === "left";
   return {
-    from: parent.path,
-    childPath: child.path,
+    from: parentPath,
+    childPath,
     side,
-    x1: parent.x + (left ? ROW_INSET : COLUMN_WIDTH - ROW_INSET),
+    x1: parentX + (left ? ROW_INSET : COLUMN_WIDTH - ROW_INSET),
     y1:
-      parent.y +
+      parentY +
       HEADER_HEIGHT +
       GROUP_PADDING +
       rowIndex * ROW_HEIGHT +
       ROW_HEIGHT / 2,
-    x2: left ? child.x + COLUMN_WIDTH : child.x,
-    y2: child.y + HEADER_HEIGHT / 2,
+    x2: left ? childX + COLUMN_WIDTH : childX,
+    y2: childY + HEADER_HEIGHT / 2,
   };
 }
 
@@ -986,16 +1037,9 @@ function layoutTree(tree, editing, budget) {
   const groups = [];
   const rows = [];
   const edges = [];
-  const visit = (group) => {
-    const position = byPath.get(group.path);
+  const visit = (group, position) => {
     if (!position) return;
-    groups.push({
-      ...group,
-      x: position.x,
-      y: position.y,
-      width: COLUMN_WIDTH,
-      height: position.height,
-    });
+    groups.push(positionedGroup(group, position.x, position.y, position.height));
     if (!group.folded) {
       const rowIndexByPath = group.children.length > 0
         ? new Map()
@@ -1027,22 +1071,22 @@ function layoutTree(tree, editing, budget) {
             childPosition.x < position.x - 0.001 ? "left" : "right";
           edges.push(
             buildEdge(
-              { path: group.path, x: position.x, y: position.y, rows: group.rows },
-              {
-                path: child.path,
-                x: childPosition.x,
-                y: childPosition.y,
-              },
+              group.path,
+              position.x,
+              position.y,
+              child.path,
+              childPosition.x,
+              childPosition.y,
               rowIndex,
               side,
             ),
           );
         }
-        visit(child);
+        visit(child, childPosition);
       }
     }
   };
-  visit(tree);
+  visit(tree, byPath.get(tree.path));
 
   return {
     width: maxX - minX,

@@ -985,7 +985,17 @@ test("RKS-157 layout is deterministic and keeps clearance across shapes", () => 
   assert.deepEqual(layoutViolations(editing), []);
 });
 
-test("RKS-157 computeLayout stays under 16 ms for 5,000 cards", () => {
+// RKS-157 layout performance budget (docs/decisions/0003 §7). 16 ms is the
+// design target for 5,000 cards on a local Apple-silicon machine. Shared macOS
+// CI runners are 2–3× slower and can be busy with other jobs, so CI=true uses
+// a documented 3× tolerant ceiling that still catches real algorithmic
+// regressions; local runs keep the strict 16 ms budget.
+const LAYOUT_BUDGET_MS = 16;
+const CI_LAYOUT_BUDGET_MS = 50;
+const LAYOUT_WARMUP_RUNS = 3;
+const LAYOUT_SAMPLE_RUNS = 9;
+
+test("RKS-157 computeLayout meets the 5,000-card layout budget", () => {
   const rootChildren = [];
   const rootRows = [];
   for (let index = 0; index < 50; index += 1) {
@@ -1004,19 +1014,30 @@ test("RKS-157 computeLayout stays under 16 ms for 5,000 cards", () => {
     rootRows.push(row(childPath, "folder", true));
   }
   const perfTree = group("/perf", 0, rootRows, rootChildren);
-  // Warm up the JIT once before measuring the 5,000-card layout.
-  computeLayout(perfTree, null, { viewport: TEST_VIEWPORT });
-  // Shared CI/dev machines can be busy; take the best of 20 steady-state
-  // attempts so the assertion measures layout CPU rather than external load.
-  let best = Infinity;
+  for (let warmup = 0; warmup < LAYOUT_WARMUP_RUNS; warmup += 1) {
+    computeLayout(perfTree, null, { viewport: TEST_VIEWPORT });
+  }
+  // Take the median of several steady-state runs so one scheduler hiccup on a
+  // shared runner cannot fail the check, while a regression still moves the
+  // median.
+  const samples = [];
   let layout;
-  for (let attempt = 0; attempt < 20; attempt += 1) {
+  for (let attempt = 0; attempt < LAYOUT_SAMPLE_RUNS; attempt += 1) {
     const start = performance.now();
     layout = computeLayout(perfTree, null, { viewport: TEST_VIEWPORT });
-    best = Math.min(best, performance.now() - start);
+    samples.push(performance.now() - start);
   }
+  samples.sort((left, right) => left - right);
+  const median = samples[Math.floor(samples.length / 2)];
+  const ci = Boolean(process.env.CI);
+  const budget = ci ? CI_LAYOUT_BUDGET_MS : LAYOUT_BUDGET_MS;
   assert.equal(layout.groups.length, 5000);
-  assert.ok(best < 16, `layout of 5,000 cards took ${best.toFixed(2)} ms`);
+  assert.ok(
+    median < budget,
+    `median layout of 5,000 cards took ${median.toFixed(2)} ms ` +
+      `(budget ${budget} ms, ${ci ? "CI-tolerant" : "local"}); ` +
+      `samples: ${samples.map((sample) => sample.toFixed(2)).join(", ")}`,
+  );
 });
 
 test("RKS-150 safe frame returns no move when the target already fits", () => {
