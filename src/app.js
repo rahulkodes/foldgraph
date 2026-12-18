@@ -6,7 +6,11 @@
  * pan/zoom), so typing in the search field never loses focus.
  */
 
-import { createGraphView, STRUCTURE_CAMERA_DURATION } from "./graph.js";
+import {
+  FOCUS_CAMERA_DURATION,
+  createGraphView,
+  STRUCTURE_CAMERA_DURATION,
+} from "./graph.js";
 import { createDragController } from "./drag.js";
 import { createMinimapController } from "./minimap.js";
 import { createOperations } from "./ops.js";
@@ -53,6 +57,14 @@ let watchSignature = "";
 let focusTimer = 0;
 let lastFocusRescan = 0;
 let grantPending = false;
+
+/**
+ * Preview-owner signature of the structure currently rendered in the DOM.
+ * Pointer-down preselect changes the store before `click` runs, so selection
+ * disclosure must compare against what was last *rendered*, not against the
+ * store's current signature (RKS-157).
+ */
+let renderedPreviewSignature = "";
 
 /** Navigation layer: minimap, HUD, command palette. */
 let palette = null;
@@ -245,7 +257,12 @@ function createNavigation() {
         }
         const current = store.currentSearchMatch()?.path ?? null;
         return {
-          bounds: { x: 0, y: 0, width: layout.width, height: layout.height },
+          bounds: {
+            x: layout.minX ?? 0,
+            y: layout.minY ?? 0,
+            width: layout.width,
+            height: layout.height,
+          },
           groups: layout.groups,
           selection,
           primary: state.selected,
@@ -605,9 +622,32 @@ function handleFsChanged(payload) {
 
 /* ------------------------------------------------------------- rendering */
 
+/**
+ * The card Map v2 treats as the camera anchor/focus: the selected card when
+ * there is a selection (the selected folder's own expanded card, else the card
+ * owning the selected row), otherwise the open root card.
+ * @returns {string | null}
+ */
+function focusAnchorPath() {
+  if (!state.root) return null;
+  if (!state.selected || state.selected === state.root.path) {
+    return state.root.path;
+  }
+  const node = store.nodeFor(state.selected);
+  if (
+    node?.kind === "folder" &&
+    store.canExpand(node) &&
+    store.isExpanded(state.selected)
+  ) {
+    return state.selected;
+  }
+  return store.parentOf(state.selected) ?? state.root.path;
+}
+
 /** Rebuild the graph DOM (structure, filters, folded branches changed). */
 function renderStructure(options = {}) {
   if (!state.root || !graph) {
+    renderedPreviewSignature = store.previewSignature();
     graph?.clear();
     renderChrome();
     return;
@@ -627,8 +667,9 @@ function renderStructure(options = {}) {
     query: state.search,
     currentMatch: store.currentSearchMatch()?.path ?? null,
     animate: options.animate === true,
-    anchorPath: options.anchorPath ?? null,
+    anchorPath: options.anchorPath ?? focusAnchorPath(),
   });
+  renderedPreviewSignature = store.previewSignature();
   const revealTargets = [];
   const seenReveal = new Set();
   const addReveal = (target) => {
@@ -653,15 +694,26 @@ function renderStructure(options = {}) {
       duration: STRUCTURE_CAMERA_DURATION,
     });
   }
-  if (options.fit) {
+  if (options.centreFocus === true) {
+    graph.focusCamera({
+      animate: options.animate !== false,
+      duration: FOCUS_CAMERA_DURATION,
+    });
+  } else if (options.fit) {
     const focusDepth = settingNumber(
       state.settings.focusDepth,
       DEFAULT_FOCUS_DEPTH,
       1,
       MAX_LOAD_DEPTH,
     );
-    // Level 1 is the root (layout depth 0), so a focus of 4 fits depths 0–3.
-    graph.fit({ maxDepth: focusDepth - 1 });
+    // Map v2: opening a root centres the root card and frames the focus
+    // depth around it with one 350 ms ease-in-out camera move.
+    graph.focusCamera({
+      fit: true,
+      maxDepth: focusDepth - 1,
+      animate: options.animate !== false,
+      duration: FOCUS_CAMERA_DURATION,
+    });
   }
   renderChrome();
   syncWatches();
@@ -1331,18 +1383,19 @@ function ownerCardOf(path, { card = false } = {}) {
  * @param {{ anchorPath?: string | null, revealPaths?: any[] }} [options]
  */
 function applySelectionChange(mutate, options = {}) {
-  const before = store.previewSignature();
-  const anchorPath = options.anchorPath ?? ownerCardOf(state.selected);
+  const before = renderedPreviewSignature;
   mutate();
   if (store.previewSignature() === before) renderSelection();
   else {
     renderStructure({
       animate: true,
-      anchorPath,
-      revealPaths: options.revealPaths ?? [],
-      revealNewGroups: options.revealNewGroups !== false,
+      anchorPath: focusAnchorPath(),
     });
   }
+  graph?.focusCamera({
+    animate: options.animate !== false,
+    duration: FOCUS_CAMERA_DURATION,
+  });
 }
 
 /** Clear the whole multi-selection. */
@@ -1368,12 +1421,10 @@ function handleRowSelect(path, event = {}, { header = false } = {}) {
 
   const plain =
     !event.shiftKey && !event.metaKey && !event.ctrlKey && !event.altKey;
-  const anchorPath = header ? path : ownerCardOf(path);
-  const revealTarget = header
-    ? { path, preferGroup: true }
-    : { path, preferGroup: false };
 
-  const before = store.previewSignature();
+  // Compare the post-mutation owners against the last rendered DOM structure:
+  // pointerdown preselect may already have updated the store (RKS-157).
+  const before = renderedPreviewSignature;
   if (event.shiftKey) {
     const dir = node.parentId;
     if (
@@ -1391,16 +1442,23 @@ function handleRowSelect(path, event = {}, { header = false } = {}) {
     store.selectOnly(path);
   }
   const ownersChanged = store.previewSignature() !== before;
+  const centreFocus = () =>
+    graph?.focusCamera({
+      animate: true,
+      duration: FOCUS_CAMERA_DURATION,
+    });
 
   if (plain && header) {
     if (store.isFolded(path)) {
       finishUnfold(path);
+      centreFocus();
       loadDetails(path);
       return;
     }
   } else if (plain && node.kind === "folder" && store.canExpand(node)) {
     const wasExpanded = store.isExpanded(path);
     void toggleExpand(path, !wasExpanded, { animate: true });
+    centreFocus();
     loadDetails(path);
     return;
   }
@@ -1408,11 +1466,10 @@ function handleRowSelect(path, event = {}, { header = false } = {}) {
   if (ownersChanged) {
     renderStructure({
       animate: true,
-      anchorPath,
-      revealPaths: [revealTarget],
-      revealNewGroups: true,
+      anchorPath: focusAnchorPath(),
     });
   } else renderSelection();
+  centreFocus();
   if (state.selected) loadDetails(state.selected);
 }
 
@@ -2344,8 +2401,7 @@ function selectPath(path, options = {}) {
   const node = store.nodeFor(path);
   if (!node) return;
 
-  const anchorPath = ownerCardOf(path);
-  const before = store.previewSignature();
+  const before = renderedPreviewSignature;
   const unfolded = store.revealMatches([node]);
   store.selectOnly(path);
   const ownersChanged = store.previewSignature() !== before;
@@ -2353,14 +2409,16 @@ function selectPath(path, options = {}) {
   if (structureChanged) {
     renderStructure({
       animate: true,
-      anchorPath,
-      revealPaths: [{ path, preferGroup: false }],
-      revealNewGroups: true,
+      anchorPath: focusAnchorPath(),
     });
   } else {
     renderSelection();
   }
-  if (options.focus) graph?.focusItem(path, { moveCamera: !structureChanged });
+  graph?.focusCamera({
+    animate: true,
+    duration: FOCUS_CAMERA_DURATION,
+  });
+  if (options.focus) graph?.focusItem(path, { moveCamera: false });
   if (options.announce) ui.announceSelection(node);
   loadDetails(path);
 }
@@ -2392,23 +2450,21 @@ async function loadDetails(path) {
  * @param {string} path
  * @param {{ animate?: boolean, anchorPath?: string | null }} [options]
  */
-function renderExpandedCard(path, { animate = true, anchorPath = null } = {}) {
+function renderExpandedCard(path, { animate = true } = {}) {
   renderStructure({
     animate,
-    anchorPath,
-    revealPaths: [{ path, preferGroup: true }],
-    revealNewGroups: true,
+    anchorPath: focusAnchorPath(),
   });
 }
 
 /**
- * Unfold a group card in place: its own header stays anchored and newly
- * uncovered descendant cards only pan the camera when they do not fit.
+ * Unfold a group card in place: the focused card stays anchored while newly
+ * uncovered descendant cards reflow around it.
  * @param {string} path
  */
 function finishUnfold(path) {
   store.toggleFolded(path);
-  renderExpandedCard(path, { animate: true, anchorPath: path });
+  renderExpandedCard(path, { animate: true });
 }
 
 /**
@@ -2427,15 +2483,14 @@ function finishUnfold(path) {
 function finishCollapse(
   path,
   mutate,
-  { animate = true, anchorPath = path } = {},
+  { animate = true } = {},
 ) {
   const primaryBefore = state.selected;
   const selectionMoved = store.remapSelectionAfterCollapse(path);
   mutate();
   renderStructure({
     animate,
-    anchorPath,
-    revealPaths: [{ path, preferGroup: true }],
+    anchorPath: focusAnchorPath(),
   });
   // remapSelectionAfterCollapse already reset the details when the primary
   // moved, so this request owns the newest details token.
@@ -2457,13 +2512,11 @@ function finishCollapse(
 async function toggleExpand(path, expanded, { animate = true } = {}) {
   const node = store.nodeFor(path);
   if (!node || !store.canExpand(node)) return;
-  const anchorPath = ownerCardOf(path);
 
   if (!expanded) {
     if (!store.isExpanded(path)) return;
     finishCollapse(path, () => store.setExpanded(path, false), {
       animate,
-      anchorPath,
     });
     return;
   }
@@ -2472,7 +2525,7 @@ async function toggleExpand(path, expanded, { animate = true } = {}) {
   // A heavy folder never lists on select, expand, spring-load, or focus: it
   // paints its warning and waits for the explicit Load all (RKS-64).
   if (store.isHeavyGuarded(path)) {
-    renderExpandedCard(path, { animate, anchorPath });
+    renderExpandedCard(path, { animate });
     return;
   }
   const recordLoadedDepth = () => {
@@ -2481,17 +2534,22 @@ async function toggleExpand(path, expanded, { animate = true } = {}) {
   };
   if (state.listings.get(path)?.loaded) {
     recordLoadedDepth();
-    renderExpandedCard(path, { animate, anchorPath });
+    renderExpandedCard(path, { animate });
     return;
   }
 
   store.setLoading(path, true);
   state.status = "Scanning…";
-  renderExpandedCard(path, { animate, anchorPath });
+  renderExpandedCard(path, { animate });
   await loadListing(path);
   recordLoadedDepth();
   state.status = state.banner ? "Folder unavailable" : "Ready";
-  renderExpandedCard(path, { animate, anchorPath });
+  renderExpandedCard(path, { animate });
+  // The selected card grew from its loading placeholder to all of its rows:
+  // re-settle the focus camera so the full card fits the viewport.
+  if (state.selected === path) {
+    graph?.focusCamera({ animate, duration: FOCUS_CAMERA_DURATION });
+  }
 }
 
 /**
@@ -2504,12 +2562,9 @@ async function loadAllHeavy(path) {
   const id = rootId();
   const node = store.nodeFor(path);
   if (!id || !node) return;
-  const anchorPath = ownerCardOf(path);
   const revealOptions = {
     animate: true,
-    anchorPath,
-    revealPaths: [{ path, preferGroup: true }],
-    revealNewGroups: true,
+    anchorPath: focusAnchorPath(),
   };
   store.markDeepLoaded(path);
   store.setExpanded(path, true);

@@ -31,10 +31,16 @@ Screenshots use synthetic fixtures only (no personal paths or real user files):
 **M1 read-only graph — delivered (T3).** `cargo tauri dev` opens a real folder and renders the v2
 branch-group graph:
 
-- Deterministic post-order layout over the visible tree (204 px cards, 28 px header and rows,
-  64 px column gap / 268 px pitch, 16 px sibling gap, 8 px card inner padding, and a 16 px minimum
-  clearance between any two cards). Every parent card is centred on the span of its direct
-  children's cards and stays centred through expansion, collapse, fold, drag, and filter changes.
+- **Map v2 layout** ([decision 0003](docs/decisions/0003-viewport-first-layout.md)):
+  deterministic, viewport-first 2-D arrangement over the visible tree (204 px cards, 28 px header
+  and rows, 64 px column gap / 268 px pitch, 16 px sibling gap, 8 px card inner padding, 16 px
+  minimum clearance). The open root's children are balanced across right and left flanks by
+  subtree height, each flank stack is vertically centred on its parent's midpoint, and subtrees
+  grow outward without crossing the focus. Flank stacks wrap into extra columns when they exceed
+  `clamp(560, viewportHeight / fitScale, 1040)` world px, keeping the map landscape-shaped
+  (Documents and a 54-child folder fit 16:10 at ≥ 0.6× zoom). The focus card — the selected card,
+  otherwise the open root — is centred in the viewport with a 350 ms ease-in-out camera move and
+  stays anchored through expansion, collapse, and reflow.
 - Files are visible by default. Opening a root lists only its immediate children (depth 1),
   fits the viewport to the first 4 levels (focus depth configurable), and shows a load HUD with
   `Loaded 1 level`, `Load 10 more` (batch size configurable), and `Load all` under a 20-level /
@@ -60,13 +66,15 @@ branch-group graph:
   branch loads and unfolds its ancestor chain, every visible match gets an accent ring, the first
   is brought fully inside the 24 px safe frame by the minimum pan over a 350 ms camera move, and
   Enter/Shift+Enter cycle matches while Esc clears the query, rings, and count.
-- Camera contract: every programmatic reveal (selection, expand/collapse, search, keyboard
-  navigation) keeps the full target card/row inside a 24 px screen-space safe frame with no more
-  pan than the missing delta; a target larger than the safe area zooms out just enough, never
-  below 0.5×. Fit (`Cmd/Ctrl+0` / Fit) pads content by 32 px, centres it, and clamps zoom to
-  0.5×–1.5×; manual panning keeps at least `min(content, max(160 px, 20%))` of the graph visible;
-  zoom stays 0.25×–2×. Every programmatic move tweens 250–350 ms ease-in-out unless reduced
-  motion or Animations off applies it instantly.
+- Camera contract: the focus card (selected card, else open root) is the visual centre — opening
+  a root focuses and fits around it, selecting a card centres it with a 350 ms ease-in-out move
+  (zooming out to fit only when the card exceeds the 24 px safe frame, never below 0.5×).
+  Expansion/collapse reflow keeps the focused card anchored without a refit teleport. Search and
+  keyboard reveals still use the 24 px screen-space safe frame with the minimum pan. Fit
+  (`Cmd/Ctrl+0` / Fit) pads content by 32 px, centres it, and clamps zoom to 0.5×–1.5×; manual
+  panning keeps at least `min(content, max(160 px, 20%))` of the graph visible; zoom stays
+  0.25×–2×. Programmatic moves tween 180–350 ms ease-in-out unless reduced motion or Animations
+  off applies them instantly.
 - Inspector with name, kind, path, size, modified date, permissions, symlink target, Reveal,
   Open, and Copy Path. Folder size is intentionally a placeholder until T4/T6.
 - First-run experience (RKS-153): a centred Welcome surface with the product mark, promise, Open
@@ -227,8 +235,11 @@ filesystem API.
 FoldGraph is four layers, with a single command boundary between the UI and the filesystem:
 
 1. **Renderer (`src/`)** — static HTML/CSS/ES modules served as-is. It holds state in
-   `store.js`, computes the layout in `graph.js`, and calls only named Tauri commands through
-   `window.__TAURI__.core.invoke`. It receives no path or filesystem API and does no I/O.
+   `store.js`, computes the focus-centred, flanked Map v2 layout in `graph.js` (pure
+   `computeLayout` + anchored `reconcileLayout` + camera plans), tracks the last rendered preview
+   signature in `app.js` so selection disclosure matches the DOM, and calls only named Tauri
+   commands through `window.__TAURI__.core.invoke`. It receives no path or filesystem API and does
+   no I/O.
 2. **Command surface (`src-tauri/src/commands.rs`)** — one `#[tauri::command]` per operation,
    thin wrappers that validate arguments and delegate to the managed `AppState`
    (`src-tauri/src/state.rs`).
@@ -735,7 +746,30 @@ Create a fixture with a 54-item folder whose child folder sorts **after** the fi
    `settingsVersion: 1` and `showFiles: true`. Turn Show files off and relaunch: files stay hidden
    (the migration never runs twice), and turning it back on persists the same way.
 
+### Map v2 viewport-first layout QA (RKS-157)
+
+Open a folder with several expanded siblings (for example `Documents` with `Adobe`, `ChatGPT`,
+`Codex`, `Obsidian Vault`, and `TeamsFinalShots` expanded). The open root is centred in the
+viewport; its expanded children flank it on the right and left, each flank stack is centred on
+the parent's midpoint, and descendants continue outward on their own side. No child sits more
+than roughly half a viewport away from its parent, every card pair keeps ≥16 px clearance, and
+the map bounding box stays landscape (roughly 0.7–1.8× the viewport aspect) and fits 16:10 at
+≥0.6× zoom. A folder with 54 expanded children wraps a full flank into extra columns one step
+further out, preserving sibling order top-to-bottom then outward. Selecting any card — real
+click on its header, a row, or `+N more` — shows every child row immediately (the preview pill
+disappears) while open descendant cards stay visible; selecting elsewhere restores previews
+unless the previous card is an ancestor of the new selection. Selection and root open centre the
+focus card with a 350 ms ease-in-out camera move (oversized selected cards zoom out just enough,
+never below 0.5×); expansion/collapse reflows over ~180 ms while keeping the focused card
+anchored, and reduced motion / Animations off apply everything instantly. See
+[decision 0003](docs/decisions/0003-viewport-first-layout.md).
+
 ### Collapse focus, visual stability, and minimal-pan QA (RKS-121; collapse semantics from RKS-75)
+
+> Historical notes below describe the v1 band-stack camera contract. RKS-157 Map v2 keeps the
+> selection/inspector/collapse semantics and the safe-frame search/keyboard reveal, but replaces
+> "selection never moves the camera" and "expand pans minimally" with focus-centred selection
+> (350 ms) and anchor-on-reflow (see the Map v2 QA section above).
 
 Create a fixture with `Work/Deep/Level2/target.txt`, a sibling folder or two, and enough rows or
 folders near the viewport edges that unfolding a card can extend past the right/bottom edge.

@@ -304,7 +304,7 @@ const DOCS_ROOT = {
   lastOpenedAt: 1765000000,
 };
 const DOCS = DOCS_ROOT.path;
-const DOCS_SIBLINGS = ["Adobe", "Codex", "Obsidian Vault"];
+const DOCS_SIBLINGS = ["Adobe", "ChatGPT", "Codex", "Obsidian Vault"];
 function docsLibrary(dir) {
   return Array.from({ length: 6 }, (_, index) =>
     node({
@@ -1289,7 +1289,11 @@ async function runPass(deviceScaleFactor) {
   await page.waitForSelector(`.dir-group[data-path="${R}/Work"]`, { timeout: 5000 });
   await page.click(`.file-row[data-path="${R}/Photos"]`);
   await page.waitForSelector(`.dir-group[data-path="${R}/Photos"]`, { timeout: 5000 });
-  await page.waitForTimeout(300);
+  // Map v2 centres the selected card; frame the whole visible map so the
+  // drag-and-drop target search below sees every card on screen.
+  await page.waitForTimeout(450);
+  await page.evaluate(() => window.foldgraph?.graph?.fit?.());
+  await page.waitForTimeout(420);
 
   const prefix = `dpr${deviceScaleFactor}`;
 
@@ -1482,6 +1486,11 @@ async function runPass(deviceScaleFactor) {
           y: rect.top + rect.height / 2,
         };
         if (point.x < 420) continue;
+        if (point.x > window.innerWidth - 12 || point.y > window.innerHeight - 12) {
+          continue;
+        }
+        const hit = document.elementFromPoint(point.x, point.y);
+        if (!hit || !hit.closest("[data-drop-path]")) continue;
         const halved = document.elementFromPoint(point.x / 2, point.y);
         const halvedPath =
           halved?.closest("[data-drop-path]")?.dataset.dropPath ?? null;
@@ -1674,7 +1683,11 @@ async function runPass(deviceScaleFactor) {
   // Keep Both and verify the re-plan used a free name.
   async function openConflictPlanSheet() {
     await page.evaluate(() => window.foldgraph.store.clearSelection());
+    await page.waitForTimeout(420);
     await page.click(`[data-path="${R}/Conflict.txt"]`);
+    // Map v2 centres the selected card with a 350 ms camera move before the
+    // drag coordinates are measured.
+    await page.waitForTimeout(420);
     const workHeader = await page
       .locator(`[data-path="${R}/Work"] .dir-group__header`)
       .boundingBox();
@@ -2333,6 +2346,8 @@ async function runPass(deviceScaleFactor) {
       .querySelector(`.dir-group[data-path="${path}"] .dir-group__header`)
       ?.click();
   }, workDir);
+  // Map v2 selection centres the focused card over a 350 ms camera move.
+  await page.waitForTimeout(420);
   const transformBefore = await page.evaluate(
     () => document.getElementById("world")?.style.transform ?? null,
   );
@@ -4727,7 +4742,9 @@ async function runPass(deviceScaleFactor) {
       .querySelector(`.dir-group[data-path="${root}"]`)
       ?.getBoundingClientRect();
     return {
-      point: rect ? { x: rect.left + rect.width / 2, y: rect.top + 14 } : null,
+      // Map v2 anchors the focused card's midpoint, so folding a card keeps
+      // its centre on screen while the card shrinks around that point.
+      point: rect ? { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 } : null,
       transform: document.querySelector(".world").style.transform,
     };
   }, R);
@@ -4742,7 +4759,7 @@ async function runPass(deviceScaleFactor) {
       .querySelector(`.dir-group[data-path="${root}"]`)
       ?.getBoundingClientRect();
     return {
-      point: rect ? { x: rect.left + rect.width / 2, y: rect.top + 14 } : null,
+      point: rect ? { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 } : null,
       transform: document.querySelector(".world").style.transform,
       folded: document
         .querySelector(`.dir-group[data-path="${root}"]`)
@@ -4756,7 +4773,7 @@ async function runPass(deviceScaleFactor) {
         Math.abs(rootBeforeFold.point.y - rootFold.point.y) <= 1.5
       : false;
   check(
-    `${prefix}: RKS-121 folding the root keeps its own card and camera still`,
+    `${prefix}: RKS-121 folding the root keeps its centre anchored and the camera still`,
     rootStayed &&
       rootFold.transform === rootBeforeFold.transform &&
       rootFold.folded &&
@@ -4897,7 +4914,7 @@ async function runPass(deviceScaleFactor) {
     fitsFold,
   );
 
-  const fitsSelect = await stabilityPage.evaluate(async ({ file, work }) => {
+  const fitsSelect = await stabilityPage.evaluate(async ({ file, work, root }) => {
     const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
     const world = document.querySelector(".world");
     const view = window.foldgraph.graph;
@@ -4907,55 +4924,70 @@ async function runPass(deviceScaleFactor) {
       fitCalls += 1;
       return originalFit.apply(this, args);
     };
-    const rowRect = () =>
-      document.querySelector(`.file-row[data-path="${file}"]`)?.getBoundingClientRect();
-    const before = rowRect();
+    const cardCentre = () => {
+      const card = document
+        .querySelector(`.dir-group[data-path="${root}"]`)
+        ?.getBoundingClientRect();
+      const viewport = document
+        .getElementById("viewport")
+        ?.getBoundingClientRect();
+      if (!card || !viewport) return null;
+      return {
+        dx: card.left + card.width / 2 - (viewport.left + viewport.width / 2),
+        dy: card.top + card.height / 2 - (viewport.top + viewport.height / 2),
+        rows: document.querySelectorAll(
+          `.dir-group[data-path="${root}"] .dir-group__body > .file-row`,
+        ).length,
+        more: document.querySelector(
+          `.dir-group[data-path="${root}"] .group-more`,
+        )?.textContent ?? null,
+      };
+    };
     const beforeTransform = world.style.transform;
     document.querySelector(`.file-row[data-path="${file}"]`)?.click();
     await sleep(520);
-    const after = rowRect();
+    const selected = cardCentre();
     const afterTransform = world.style.transform;
     document
       .querySelector(`.file-row[data-path="${work}"] .file-row__chevron`)
       ?.click();
     await sleep(460);
     view.fit = originalFit;
-    const afterCollapse = rowRect();
+    const collapsed = cardCentre();
     const collapseTransform = world.style.transform;
     return {
       beforeTransform,
       afterTransform,
       collapseTransform,
       fitCalls,
-      before: before ? { left: before.left, top: before.top } : null,
-      after: after ? { left: after.left, top: after.top } : null,
-      afterCollapse: afterCollapse
-        ? { left: afterCollapse.left, top: afterCollapse.top }
-        : null,
-      selected: window.foldgraph.state.selected,
+      selected,
+      collapsed,
+      selectedPath: window.foldgraph.state.selected,
       workCard: Boolean(document.querySelector(`.dir-group[data-path="${work}"]`)),
     };
-  }, { file: `${R}/one.txt`, work: WORK_PATH });
+  }, { file: `${R}/one.txt`, work: WORK_PATH, root: R });
+  const focusCentred = (sample) =>
+    Boolean(sample) && Math.abs(sample.dx) <= 8 && Math.abs(sample.dy) <= 8;
   check(
-    `${prefix}: RKS-121 selection disclosure and a later visible collapse keep the clicked row and camera still`,
-    fitsSelect.beforeTransform === fitsSelect.afterTransform &&
-      fitsSelect.beforeTransform === fitsSelect.collapseTransform &&
-      fitsSelect.fitCalls === 0 &&
-      fitsSelect.selected === `${R}/one.txt` &&
+    `${prefix}: RKS-121 selection disclosure shows all rows, centres the focused card, and a later sibling collapse keeps it anchored`,
+    fitsSelect.fitCalls === 0 &&
+      fitsSelect.selectedPath === `${R}/one.txt` &&
       fitsSelect.workCard === false &&
-      fitsSelect.before &&
-      fitsSelect.after &&
-      fitsSelect.afterCollapse &&
-      Math.abs(fitsSelect.before.left - fitsSelect.after.left) <= 1.5 &&
-      Math.abs(fitsSelect.before.top - fitsSelect.after.top) <= 1.5 &&
-      Math.abs(fitsSelect.before.left - fitsSelect.afterCollapse.left) <= 1.5 &&
-      Math.abs(fitsSelect.before.top - fitsSelect.afterCollapse.top) <= 1.5,
+      fitsSelect.selected &&
+      fitsSelect.collapsed &&
+      fitsSelect.selected.rows === 13 &&
+      fitsSelect.selected.more === null &&
+      fitsSelect.collapsed.rows === 13 &&
+      focusCentred(fitsSelect.selected) &&
+      focusCentred(fitsSelect.collapsed) &&
+      fitsSelect.afterTransform === fitsSelect.collapseTransform,
     fitsSelect,
   );
   await stabilityPage.close();
 
-  // RKS-121: overflow at the right/bottom edges pans only by the missing delta
-  // with one 250–350 ms eased tween and never recentres or refits.
+  // RKS-157: unfolding a card near the viewport edge reflows in place while the
+  // focused card (the root when there is no selection) stays anchored on
+  // screen — no refit-on-every-change teleport and no camera tween.
   const overflowPage = await openFixturePage();
   await overflowPage.evaluate(() => {
     window.foldgraph.graph.fit();
@@ -4972,11 +5004,14 @@ async function runPass(deviceScaleFactor) {
       ?.click();
     await sleep(440);
   }, { work: WORK_PATH });
-  const overflowPanned = await overflowPage.evaluate((work) => {
+  const overflowUnfold = await overflowPage.evaluate(async ({ work, root }) => {
+    const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
     const viewport = document.getElementById("viewport");
     const rect = viewport.getBoundingClientRect();
-    const card = document.querySelector(`.dir-group[data-path="${work}"]`);
-    const cardRect = card.getBoundingClientRect();
+    const card = () => document.querySelector(`.dir-group[data-path="${work}"]`);
+    const rootCard = () =>
+      document.querySelector(`.dir-group[data-path="${root}"]`);
+    const cardRect = card().getBoundingClientRect();
     const dx = rect.right - 100 - cardRect.left;
     const dy = rect.bottom - 70 - cardRect.top;
     viewport.dispatchEvent(
@@ -4987,20 +5022,9 @@ async function runPass(deviceScaleFactor) {
         cancelable: true,
       }),
     );
-    const after = card.getBoundingClientRect();
-    return {
-      left: after.left,
-      top: after.top,
-      viewport: {
-        left: rect.left,
-        top: rect.top,
-        right: rect.right,
-        bottom: rect.bottom,
-      },
-    };
-  }, WORK_PATH);
-  const overflowUnfold = await overflowPage.evaluate(async ({ work }) => {
-    const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    // Let the stylesheet's 100 ms manual-pan transform transition settle
+    // before measuring the anchored card.
+    await sleep(170);
     const world = document.querySelector(".world");
     const view = window.foldgraph.graph;
     let fitCalls = 0;
@@ -5011,112 +5035,48 @@ async function runPass(deviceScaleFactor) {
     };
     const samples = [];
     let last = world.style.transform;
-    const start = performance.now();
     const timer = setInterval(() => {
       const value = world.style.transform;
       if (value !== last) {
-        samples.push({ t: performance.now() - start, value });
+        samples.push({ t: performance.now(), value });
         last = value;
       }
     }, 10);
+    const centreOf = (element) => {
+      const box = element?.getBoundingClientRect();
+      return box
+        ? { x: box.left + box.width / 2, y: box.top + box.height / 2 }
+        : null;
+    };
+    const rootBefore = centreOf(rootCard());
     const before = world.style.transform;
-    document
-      .querySelector(`.dir-group[data-path="${work}"] .dir-group__fold`)
-      ?.click();
-    const atClick = world.style.transform;
+    card().querySelector(".dir-group__fold")?.click();
     await sleep(650);
     clearInterval(timer);
     view.fit = originalFit;
-    const card = document.querySelector(`.dir-group[data-path="${work}"]`);
-    const cardRect = card?.getBoundingClientRect();
-    const viewport = document.getElementById("viewport").getBoundingClientRect();
     return {
       before,
-      atClick,
       final: world.style.transform,
       fitCalls,
       samples,
-      unfolded: card?.classList.contains("is-folded") === false,
-      card: cardRect
-        ? { left: cardRect.left, top: cardRect.top, right: cardRect.right, bottom: cardRect.bottom }
-        : null,
-      viewport: { left: viewport.left, top: viewport.top, right: viewport.right, bottom: viewport.bottom },
+      unfolded: card()?.classList.contains("is-folded") === false,
+      rootBefore,
+      rootAfter: centreOf(rootCard()),
     };
-  }, { work: WORK_PATH });
-  const overflowBeforePan = parseTransform(overflowUnfold.before);
-  const overflowFinalPan = parseTransform(overflowUnfold.final);
-  const overflowPanDelta =
-    overflowBeforePan && overflowFinalPan
-      ? {
-          x: overflowFinalPan.x - overflowBeforePan.x,
-          y: overflowFinalPan.y - overflowBeforePan.y,
-        }
-      : null;
-  const overflowInitialCard =
-    overflowUnfold.card && overflowPanDelta
-      ? {
-          left: overflowUnfold.card.left - overflowPanDelta.x,
-          top: overflowUnfold.card.top - overflowPanDelta.y,
-          right: overflowUnfold.card.right - overflowPanDelta.x,
-          bottom: overflowUnfold.card.bottom - overflowPanDelta.y,
-        }
-      : null;
-  const overflowExpected =
-    overflowInitialCard && overflowUnfold.viewport
-      ? minimalPanDeltaForTest(
-          {
-            x: overflowInitialCard.left - overflowUnfold.viewport.left,
-            y: overflowInitialCard.top - overflowUnfold.viewport.top,
-            width: overflowInitialCard.right - overflowInitialCard.left,
-            height: overflowInitialCard.bottom - overflowInitialCard.top,
-          },
-          {
-            width: overflowUnfold.viewport.right - overflowUnfold.viewport.left,
-            height: overflowUnfold.viewport.bottom - overflowUnfold.viewport.top,
-          },
-          24,
-        )
-      : null;
-  const overflowTweenDuration =
-    overflowUnfold.samples.length > 1
-      ? overflowUnfold.samples.at(-1).t - overflowUnfold.samples[0].t
-      : 0;
-  const overflowInside =
-    overflowUnfold.card && overflowUnfold.viewport
-      ? overflowUnfold.card.left >= overflowUnfold.viewport.left + 24 - 0.5 &&
-        overflowUnfold.card.top >= overflowUnfold.viewport.top + 24 - 0.5 &&
-        overflowUnfold.card.right <= overflowUnfold.viewport.right - 24 + 0.5 &&
-        overflowUnfold.card.bottom <= overflowUnfold.viewport.bottom - 24 + 0.5
+  }, { work: WORK_PATH, root: R });
+  const overflowRootStayed =
+    overflowUnfold.rootBefore && overflowUnfold.rootAfter
+      ? Math.abs(overflowUnfold.rootBefore.x - overflowUnfold.rootAfter.x) <= 1.5 &&
+        Math.abs(overflowUnfold.rootBefore.y - overflowUnfold.rootAfter.y) <= 1.5
       : false;
   check(
-    `${prefix}: RKS-121 overflow unfold pans only the missing delta with one 250–350 ms tween and no fit`,
+    `${prefix}: RKS-157 unfold near a viewport edge anchors the focused card and leaves the camera still`,
     overflowUnfold.unfolded &&
-      overflowUnfold.before !== overflowUnfold.final &&
-      overflowUnfold.samples.length > 5 &&
-      overflowTweenDuration >= 250 &&
-      overflowTweenDuration <= 350 &&
+      overflowUnfold.before === overflowUnfold.final &&
+      overflowUnfold.samples.length === 0 &&
       overflowUnfold.fitCalls === 0 &&
-      overflowInside &&
-      overflowPanDelta &&
-      overflowExpected &&
-      overflowPanDelta.x < 0 &&
-      overflowPanDelta.y < 0 &&
-      Math.abs(overflowPanDelta.x - overflowExpected.x) <= 1.5 &&
-      Math.abs(overflowPanDelta.y - overflowExpected.y) <= 1.5,
-    {
-      panned: overflowPanned,
-      atClick: overflowUnfold.atClick,
-      before: overflowUnfold.before,
-      final: overflowUnfold.final,
-      samples: overflowUnfold.samples.length,
-      tweenDuration: overflowTweenDuration,
-      fitCalls: overflowUnfold.fitCalls,
-      panDelta: overflowPanDelta,
-      expected: overflowExpected,
-      card: overflowUnfold.card,
-      viewport: overflowUnfold.viewport,
-      overflowInside,
-    },
+      overflowRootStayed,
+    { ...overflowUnfold, rootStayed: overflowRootStayed },
   );
   await overflowPage.close();
 
@@ -5183,7 +5143,7 @@ async function runPass(deviceScaleFactor) {
       const timing = animation.effect?.getTiming?.();
       return Number(timing?.duration) || 0;
     });
-    await sleep(320);
+    await sleep(460);
     Element.prototype.animate = original;
     const fewAfterEl = document.querySelector(`.dir-group[data-path="${few}"]`);
     const fewAfter = fewAfterEl?.getBoundingClientRect();
@@ -5247,31 +5207,28 @@ async function runPass(deviceScaleFactor) {
       selected: window.foldgraph.state.selected,
     };
   }, { few: `${R}/Few`, many: MANY_PATH });
-  const reflowMoved =
-    reflow.fewBeforeTop != null &&
-    reflow.fewAfterTop != null &&
-    reflow.fewAfterTop - reflow.fewBeforeTop > 100;
-  // RKS-150: assert the FLIP offset in world space, not viewport space, so
-  // the concurrent camera zoom-out does not mask a missing mid-flight tween.
+  // Map v2 may rebalance the newly expanded Many card to the opposite flank,
+  // so the FLIP move is asserted in world space on the axis that moved.
   const reflowWorldMoved =
     Boolean(
       reflow.fewBeforeWorld &&
         reflow.fewDuringWorld &&
         reflow.fewAfterWorld,
     ) &&
-    reflow.fewAfterWorld.y > reflow.fewBeforeWorld.y + 100 &&
-    reflow.fewDuringWorld.y > reflow.fewBeforeWorld.y + 1 &&
-    reflow.fewDuringWorld.y < reflow.fewAfterWorld.y - 1;
+    Math.abs(reflow.fewAfterWorld.x - reflow.fewBeforeWorld.x) > 100 &&
+    reflow.fewDuringWorld.x > Math.min(reflow.fewBeforeWorld.x, reflow.fewAfterWorld.x) + 1 &&
+    reflow.fewDuringWorld.x < Math.max(reflow.fewBeforeWorld.x, reflow.fewAfterWorld.x) - 1;
   const edgeMidway =
     Boolean(reflow.edgeDuring) &&
     reflow.edgeDuring !== reflow.edgeBefore &&
     reflow.edgeDuring !== reflow.edgeAfter;
   const edgeAttached =
     Boolean(reflow.endpoint && reflow.cardWorld) &&
-    Math.abs(reflow.endpoint.x - reflow.cardWorld.x) <= 0.5 &&
+    (Math.abs(reflow.endpoint.x - reflow.cardWorld.x) <= 0.5 ||
+      Math.abs(reflow.endpoint.x - (reflow.cardWorld.x + 204)) <= 0.5) &&
     Math.abs(reflow.endpoint.y - (reflow.cardWorld.y + 14)) <= 0.5;
-  // RKS-150: the 54-row Many card is larger than the 24 px safe frame at
-  // 1.5×, so the reveal zooms out to fit it instead of panning it off-screen.
+  // Selecting Many (54 rows) focuses and zooms out just enough to show its
+  // full card inside the 24 px safe frame while keeping its centre in view.
   const reflowSafe =
     Boolean(reflow.manyRect && reflow.viewport) &&
     reflow.manyRect.left >= reflow.viewport.left + 24 - 0.5 &&
@@ -5285,14 +5242,12 @@ async function runPass(deviceScaleFactor) {
       reflow.calls.some((duration) => duration === 180) &&
       (reflow.animationsDuring ?? []).some((duration) => duration === 180) &&
       reflow.transformBefore !== reflow.transformAfter &&
-      reflowMoved &&
       reflowWorldMoved &&
       edgeMidway &&
       edgeAttached &&
       reflowSafe,
     {
       ...reflow,
-      reflowMoved,
       reflowWorldMoved,
       edgeMidway,
       edgeAttached,
@@ -5362,18 +5317,37 @@ async function runPass(deviceScaleFactor) {
     const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
     const snapshot = () =>
       Object.fromEntries(
-        [...document.querySelectorAll(".dir-group")].map((element) => [
-          element.dataset.path,
-          parseFloat(element.style.top),
-        ]),
+        [...document.querySelectorAll(".dir-group")].map((element) => {
+          const top = parseFloat(element.style.top);
+          const height = element.getBoundingClientRect().height;
+          return [
+            element.dataset.path,
+            { top, height, styleHeight: element.offsetHeight },
+          ];
+        }),
       );
-    const before = snapshot();
+    // Use the world-space card height from its own layout geometry.
+    const snapshotWorld = () => {
+      const match = /scale\(([-0-9.]+)\)/.exec(
+        document.querySelector(".world").style.transform,
+      );
+      const scale = match ? Number(match[1]) : 1;
+      return Object.fromEntries(
+        [...document.querySelectorAll(".dir-group")].map((element) => {
+          const rect = element.getBoundingClientRect();
+          const top = parseFloat(element.style.top);
+          const height = rect.height / scale;
+          return [element.dataset.path, { top, height, centre: top + height / 2 }];
+        }),
+      );
+    };
+    const before = snapshotWorld();
     window.__emit("menu-action", { id: "view.showFiles" });
     await sleep(220);
-    const filtered = snapshot();
+    const filtered = snapshotWorld();
     window.__emit("menu-action", { id: "view.showFiles" });
     await sleep(220);
-    const restored = snapshot();
+    const restored = snapshotWorld();
     return {
       before,
       filtered,
@@ -5381,15 +5355,32 @@ async function runPass(deviceScaleFactor) {
       showFiles: window.foldgraph.state.filters.showFiles,
     };
   });
+  // Map v2 anchors the focused card's midpoint: a card whose height changes
+  // during filtering keeps its centre fixed (so its top moves by half the
+  // height delta), while every other card keeps its top-left position.
   const filterNoSnapOk =
     filterNoSnap.showFiles === true &&
-    Object.keys(filterNoSnap.before).every(
-      (path) =>
-        Object.prototype.hasOwnProperty.call(filterNoSnap.filtered, path) &&
-        Object.prototype.hasOwnProperty.call(filterNoSnap.restored, path) &&
-        Math.abs(filterNoSnap.filtered[path] - filterNoSnap.before[path]) <= 0.5 &&
-        Math.abs(filterNoSnap.restored[path] - filterNoSnap.before[path]) <= 0.5,
-    );
+    Object.keys(filterNoSnap.before).every((path) => {
+      if (!Object.prototype.hasOwnProperty.call(filterNoSnap.filtered, path)) {
+        return false;
+      }
+      if (!Object.prototype.hasOwnProperty.call(filterNoSnap.restored, path)) {
+        return false;
+      }
+      const before = filterNoSnap.before[path];
+      const filtered = filterNoSnap.filtered[path];
+      const restored = filterNoSnap.restored[path];
+      // The focused Many card keeps its midpoint fixed while its height
+      // changes; every other card keeps its settled top-left position.
+      const stableFiltered =
+        path === MANY_PATH
+          ? Math.abs(filtered.centre - before.centre) <= 0.5
+          : Math.abs(filtered.top - before.top) <= 0.5;
+      return (
+        stableFiltered &&
+        Math.abs(restored.top - before.top) <= 0.5
+      );
+    });
   check(
     `${prefix}: RKS-121 filter updates do not snap reconciled cards back`,
     filterNoSnapOk,
@@ -5397,52 +5388,12 @@ async function runPass(deviceScaleFactor) {
   );
   await reflowPage.close();
 
-  // RKS-121: reduced motion and Animations off apply the overflow pan and
-  // layout instantly, with no WAAPI calls, no intermediate frames, and no fit.
+  // RKS-157: reduced motion and Animations off apply selection focus,
+  // expansion disclosure, and layout instantly — no WAAPI calls, no camera
+  // tween frames, and no Fit teleport.
   const motionPage = await openFixturePage();
-  async function armOverflowUnfold(page) {
-    return page.evaluate(async (work) => {
-      const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-      let card = document.querySelector(`.dir-group[data-path="${work}"]`);
-      if (!card) {
-        document
-          .querySelector(`.file-row[data-path="${work}"] .file-row__chevron`)
-          ?.click();
-        await sleep(440);
-        card = document.querySelector(`.dir-group[data-path="${work}"]`);
-      }
-      if (card && !card.classList.contains("is-folded")) {
-        card.querySelector(".dir-group__fold")?.click();
-        await sleep(440);
-        card = document.querySelector(`.dir-group[data-path="${work}"]`);
-      }
-      const viewport = document.getElementById("viewport");
-      const rect = viewport.getBoundingClientRect();
-      const cardRect = card.getBoundingClientRect();
-      const dx = rect.right - 100 - cardRect.left;
-      const dy = rect.bottom - 70 - cardRect.top;
-      viewport.dispatchEvent(
-        new WheelEvent("wheel", {
-          deltaX: -dx,
-          deltaY: -dy,
-          bubbles: true,
-          cancelable: true,
-        }),
-      );
-      await sleep(50);
-      return {
-        folded: card.classList.contains("is-folded"),
-        viewport: {
-          left: rect.left,
-          top: rect.top,
-          right: rect.right,
-          bottom: rect.bottom,
-        },
-      };
-    }, WORK_PATH);
-  }
-  async function unfoldOverflowAction(page, action = "none") {
-    return page.evaluate(async ({ work, action }) => {
+  async function selectAndMeasure(page, path) {
+    return page.evaluate(async (target) => {
       const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
       const world = document.querySelector(".world");
       const view = window.foldgraph.graph;
@@ -5460,142 +5411,201 @@ async function runPass(deviceScaleFactor) {
       };
       const samples = [];
       let last = world.style.transform;
-      const start = performance.now();
       const timer = setInterval(() => {
         const value = world.style.transform;
         if (value !== last) {
-          samples.push({ t: performance.now() - start, value });
+          samples.push(value);
           last = value;
         }
       }, 10);
       const before = world.style.transform;
-      document
-        .querySelector(`.dir-group[data-path="${work}"] .dir-group__fold`)
-        ?.click();
+      document.querySelector(`.file-row[data-path="${target}"]`)?.click();
+      // Let the lazy listing promise resolve; reduced motion applies every
+      // state change synchronously without an intermediate camera frame.
+      await sleep(0);
       const atClick = world.style.transform;
-      let atAction = null;
-      if (action !== "none") {
-        await new Promise((resolve) =>
-          requestAnimationFrame(() => requestAnimationFrame(resolve)),
-        );
-        if (action === "fit") {
-          view.fit();
-          // Fit animates over 300 ms now; let it finish before sampling.
-          await sleep(380);
-        } else if (action === "zoom") {
-          view.zoomBy(1.1);
-        } else if (action === "wheel") {
-          document.getElementById("viewport").dispatchEvent(
-            new WheelEvent("wheel", {
-              deltaX: 37,
-              deltaY: 29,
-              bubbles: true,
-              cancelable: true,
-            }),
-          );
-        }
-        atAction = world.style.transform;
-      }
-      await sleep(460);
+      await sleep(500);
       clearInterval(timer);
       Element.prototype.animate = originalAnimate;
       view.fit = originalFit;
-      const card = document.querySelector(`.dir-group[data-path="${work}"]`);
+      const card = document.querySelector(`.dir-group[data-path="${target}"]`);
       const cardRect = card?.getBoundingClientRect();
-      const viewport = document.getElementById("viewport").getBoundingClientRect();
+      const viewport = document
+        .getElementById("viewport")
+        ?.getBoundingClientRect();
       return {
         before,
         atClick,
-        atAction,
         final: world.style.transform,
+        setTransform: document.querySelector(".world").style.transform,
         fitCalls,
         calls,
         samples,
-        unfolded: card?.classList.contains("is-folded") === false,
-        card: cardRect
-          ? { left: cardRect.left, top: cardRect.top, right: cardRect.right, bottom: cardRect.bottom }
-          : null,
-        viewport: { left: viewport.left, top: viewport.top, right: viewport.right, bottom: viewport.bottom },
+        cardCentre:
+          cardRect && viewport
+            ? {
+                dx:
+                  cardRect.left +
+                  cardRect.width / 2 -
+                  (viewport.left + viewport.width / 2),
+                dy:
+                  cardRect.top +
+                  cardRect.height / 2 -
+                  (viewport.top + viewport.height / 2),
+              }
+            : null,
         selected: window.foldgraph.state.selected,
+        rows: document.querySelectorAll(
+          `.dir-group[data-path="${target}"] .dir-group__body > .file-row`,
+        ).length,
+        more: document.querySelector(
+          `.dir-group[data-path="${target}"] .group-more`,
+        )?.textContent ?? null,
       };
-    }, { work: WORK_PATH, action });
+    }, path);
   }
 
   await motionPage.emulateMedia({ reducedMotion: "reduce" });
-  await armOverflowUnfold(motionPage);
-  const reducedUnfold = await unfoldOverflowAction(motionPage, "none");
+  const reducedSelect = await selectAndMeasure(motionPage, `${R}/Photos`);
   await motionPage.emulateMedia({ reducedMotion: "no-preference" });
-  const reducedInside =
-    reducedUnfold.card && reducedUnfold.viewport
-      ? reducedUnfold.card.left >= reducedUnfold.viewport.left + 8 - 0.5 &&
-        reducedUnfold.card.top >= reducedUnfold.viewport.top + 8 - 0.5 &&
-        reducedUnfold.card.right <= reducedUnfold.viewport.right - 8 + 0.5 &&
-        reducedUnfold.card.bottom <= reducedUnfold.viewport.bottom - 8 + 0.5
-      : false;
+  const reducedCentred =
+    reducedSelect.cardCentre &&
+    Math.abs(reducedSelect.cardCentre.dx) <= 8 &&
+    Math.abs(reducedSelect.cardCentre.dy) <= 8;
   check(
-    `${prefix}: RKS-121 reduced motion applies the overflow pan and layout instantly`,
-    reducedUnfold.unfolded &&
-      reducedUnfold.atClick !== reducedUnfold.before &&
-      reducedUnfold.atClick === reducedUnfold.final &&
-      reducedUnfold.calls.length === 0 &&
-      reducedUnfold.samples.every((sample) => sample.value === reducedUnfold.atClick) &&
-      reducedUnfold.fitCalls === 0 &&
-      reducedInside,
-    { ...reducedUnfold, reducedInside },
+    `${prefix}: RKS-157 reduced motion applies selection focus and layout instantly`,
+    reducedSelect.selected === `${R}/Photos` &&
+      reducedSelect.rows === 1 &&
+      reducedSelect.more === null &&
+      reducedSelect.atClick !== reducedSelect.before &&
+      reducedSelect.atClick === reducedSelect.final &&
+      reducedSelect.calls.length === 0 &&
+      reducedSelect.samples.every((value) => value === reducedSelect.atClick) &&
+      reducedSelect.fitCalls === 0 &&
+      reducedCentred,
+    { ...reducedSelect, reducedCentred },
   );
 
   await motionPage.evaluate(() => {
     document.documentElement.dataset.animations = "off";
   });
-  await armOverflowUnfold(motionPage);
-  const motionOffUnfold = await unfoldOverflowAction(motionPage, "none");
+  const motionOffSelect = await selectAndMeasure(motionPage, `${R}/Archive`);
   await motionPage.evaluate(() => {
     document.documentElement.dataset.animations = "on";
   });
-  const motionOffInside =
-    motionOffUnfold.card && motionOffUnfold.viewport
-      ? motionOffUnfold.card.left >= motionOffUnfold.viewport.left + 8 - 0.5 &&
-        motionOffUnfold.card.top >= motionOffUnfold.viewport.top + 8 - 0.5 &&
-        motionOffUnfold.card.right <= motionOffUnfold.viewport.right - 8 + 0.5 &&
-        motionOffUnfold.card.bottom <= motionOffUnfold.viewport.bottom - 8 + 0.5
-      : false;
+  const motionOffCentred =
+    motionOffSelect.cardCentre &&
+    Math.abs(motionOffSelect.cardCentre.dx) <= 8 &&
+    Math.abs(motionOffSelect.cardCentre.dy) <= 8;
   check(
-    `${prefix}: RKS-121 Animations off applies the overflow pan and layout instantly`,
-    motionOffUnfold.unfolded &&
-      motionOffUnfold.atClick !== motionOffUnfold.before &&
-      motionOffUnfold.atClick === motionOffUnfold.final &&
-      motionOffUnfold.calls.length === 0 &&
-      motionOffUnfold.samples.every(
-        (sample) => sample.value === motionOffUnfold.atClick,
+    `${prefix}: RKS-157 Animations off applies selection focus and layout instantly`,
+    motionOffSelect.selected === `${R}/Archive` &&
+      motionOffSelect.atClick === motionOffSelect.final &&
+      motionOffSelect.calls.length === 0 &&
+      motionOffSelect.samples.every(
+        (value) => value === motionOffSelect.atClick,
       ) &&
-      motionOffUnfold.fitCalls === 0 &&
-      motionOffInside,
-    { ...motionOffUnfold, motionOffInside },
+      motionOffSelect.fitCalls === 0 &&
+      motionOffCentred,
+    { ...motionOffSelect, motionOffCentred },
   );
 
-  // Any new gesture wins: Fit, zoom, or wheel during the overflow pan cancels
-  // the camera tween cleanly and leaves the transform where the new gesture put it.
-  for (const action of ["fit", "zoom", "wheel"]) {
+  // Any new gesture wins: Fit, zoom, or wheel during a selection focus tween
+  // cancels it cleanly and the new gesture's transform holds.
+  const interruptTargets = [`${R}/Photos`, `${R}/Archive`, `${R}/Photos`];
+  const interruptActions = ["fit", "zoom", "wheel"];
+  for (let index = 0; index < interruptActions.length; index += 1) {
+    const action = interruptActions[index];
+    const target = interruptTargets[index];
     await motionPage.evaluate(() => {
       window.foldgraph.graph.fit();
     });
-    await motionPage.waitForTimeout(400);
-    await armOverflowUnfold(motionPage);
-    const interrupted = await unfoldOverflowAction(motionPage, action);
-    check(
-      `${prefix}: RKS-121 ${action} cancels an in-flight overflow camera pan cleanly`,
-      interrupted.unfolded &&
+    await motionPage.waitForTimeout(380);
+    const interrupted = await motionPage.evaluate(async ({ target, action }) => {
+      const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+      const world = document.querySelector(".world");
+      const view = window.foldgraph.graph;
+      const samples = [];
+      let last = world.style.transform;
+      const timer = setInterval(() => {
+        const value = world.style.transform;
+        if (value !== last) {
+          samples.push(value);
+          last = value;
+        }
+      }, 10);
+      const before = world.style.transform;
+      document.querySelector(`.file-row[data-path="${target}"]`)?.click();
+      await new Promise((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(resolve)),
+      );
+      await sleep(40);
+      const mid = world.style.transform;
+      if (action === "fit") {
+        view.fit();
+      } else if (action === "zoom") {
+        view.zoomBy(1.1);
+      } else {
+        document.getElementById("viewport").dispatchEvent(
+          new WheelEvent("wheel", {
+            deltaX: 37,
+            deltaY: 29,
+            bubbles: true,
+            cancelable: true,
+          }),
+        );
+      }
+      const atAction = world.style.transform;
+      await sleep(520);
+      clearInterval(timer);
+      const camera = view.getCamera();
+      const viewport = document
+        .getElementById("viewport")
+        .getBoundingClientRect();
+      const bounds = view.getBounds();
+      let fitCentred = null;
+      if (action === "fit") {
+        const availableWidth = Math.max(1, viewport.width - 64);
+        const availableHeight = Math.max(1, viewport.height - 64);
+        const rawScale = Math.min(
+          availableWidth / Math.max(bounds.width, 1),
+          availableHeight / Math.max(bounds.height, 1),
+        );
+        const expectedScale = Math.min(1.5, Math.max(0.5, rawScale));
+        const centreX =
+          camera.pan.x + ((bounds.x ?? 0) + bounds.width / 2) * camera.scale;
+        const centreY =
+          camera.pan.y + ((bounds.y ?? 0) + bounds.height / 2) * camera.scale;
+        fitCentred =
+          Math.abs(camera.scale - expectedScale) <= 0.005 &&
+          Math.abs(centreX - viewport.width / 2) <= 1 &&
+          Math.abs(centreY - viewport.height / 2) <= 1;
+      }
+      return {
+        before,
+        mid,
+        atAction,
+        final: world.style.transform,
+        samples: samples.length,
+        fitCentred,
+      };
+    }, { target, action });
+    if (action === "fit") {
+      check(
+        `${prefix}: RKS-121 ${action} cancels an in-flight focus camera pan cleanly`,
         Boolean(interrupted.atAction) &&
-        interrupted.atAction !== interrupted.before &&
-        interrupted.atAction === interrupted.final,
-      {
-        action,
-        before: interrupted.before,
-        atAction: interrupted.atAction,
-        final: interrupted.final,
-        samples: interrupted.samples.length,
-      },
-    );
+          interrupted.mid !== interrupted.final &&
+          interrupted.fitCentred === true,
+        { action, ...interrupted },
+      );
+    } else {
+      check(
+        `${prefix}: RKS-121 ${action} cancels an in-flight focus camera pan cleanly`,
+        Boolean(interrupted.atAction) &&
+          interrupted.final === interrupted.atAction,
+        { action, ...interrupted },
+      );
+    }
   }
   await motionPage.close();
 
@@ -5603,7 +5613,12 @@ async function runPass(deviceScaleFactor) {
   // anchors the right card, and never moves the camera.
   const gesturePage = await openFixturePage();
 
-  async function recordCollapseGesture(label, anchorCard, perform) {
+  async function recordCollapseGesture(
+    label,
+    anchorCard,
+    perform,
+    { centresFocus = false } = {},
+  ) {
     await prepareDeepChain(gesturePage);
     const pre = await gesturePage.evaluate(
       async ({ work, anchorName }) => {
@@ -5619,7 +5634,10 @@ async function runPass(deviceScaleFactor) {
         const record = {
           before: world.style.transform,
           anchorPoint: start
-            ? { x: start.left + start.width / 2, y: start.top + 14 }
+            ? {
+                x: start.left + start.width / 2,
+                y: start.top + start.height / 2,
+              }
             : null,
           samples: [],
           last: world.style.transform,
@@ -5632,6 +5650,12 @@ async function runPass(deviceScaleFactor) {
             record.last = value;
           }
         }, 10);
+        record.fitCalls = 0;
+        record.originalFit = window.foldgraph.graph.fit;
+        window.foldgraph.graph.fit = function (...args) {
+          record.fitCalls += 1;
+          return record.originalFit.apply(this, args);
+        };
         window.__RKS121_GESTURE__ = record;
         await sleep(0);
         return {
@@ -5648,10 +5672,14 @@ async function runPass(deviceScaleFactor) {
       ({ work, target, anchorName }) => {
         const record = window.__RKS121_GESTURE__;
         clearInterval(record.timer);
+        window.foldgraph.graph.fit = record.originalFit;
         const rootPath = window.foldgraph.state.root?.path;
         const anchorPath = anchorName === "card" ? work : rootPath;
         const anchor = document
           .querySelector(`.dir-group[data-path="${anchorPath}"]`)
+          ?.getBoundingClientRect();
+        const viewport = document
+          .getElementById("viewport")
           ?.getBoundingClientRect();
         const primary = document.querySelector(
           ".file-row.is-primary, .dir-group.is-primary",
@@ -5659,13 +5687,23 @@ async function runPass(deviceScaleFactor) {
         return {
           final: document.querySelector(".world").style.transform,
           samples: record.samples.length,
+          fitCalls: record.fitCalls,
           selected: window.foldgraph.state.selected,
           selection: [...window.foldgraph.state.selection],
           inspector:
             document.querySelector(".inspector__name")?.textContent ?? null,
           primary: primary?.dataset.path ?? null,
           anchorPoint: anchor
-            ? { x: anchor.left + anchor.width / 2, y: anchor.top + 14 }
+            ? {
+                x: anchor.left + anchor.width / 2,
+                y: anchor.top + anchor.height / 2,
+              }
+            : null,
+          viewport: viewport
+            ? {
+                x: viewport.left + viewport.width / 2,
+                y: viewport.top + viewport.height / 2,
+              }
             : null,
           workCard: document.querySelector(`.dir-group[data-path="${work}"]`)
             ?.classList.contains("is-folded") === true
@@ -5685,9 +5723,22 @@ async function runPass(deviceScaleFactor) {
         ? Math.abs(pre.anchorPoint.x - post.anchorPoint.x) <= 1.5 &&
           Math.abs(pre.anchorPoint.y - post.anchorPoint.y) <= 1.5
         : false;
+    const anchorCentred =
+      post.anchorPoint && post.viewport
+        ? Math.abs(post.anchorPoint.x - post.viewport.x) <= 8 &&
+          Math.abs(post.anchorPoint.y - post.viewport.y) <= 8
+        : false;
+    const motionOk = centresFocus
+      ? post.fitCalls === 0 &&
+        anchorCentred &&
+        post.final !== pre.before &&
+        post.samples > 5
+      : post.final === pre.before && post.samples === 0 && anchorStayed;
     const expectedWorkState = anchorCard === "card" ? "folded" : "gone";
     check(
-      `${prefix}: RKS-121 ${label} collapse keeps selection remap, anchors its card, and leaves the camera still`,
+      `${prefix}: RKS-121 ${label} collapse keeps selection remap and ${
+        centresFocus ? "centres the new focus card" : "anchors its card without moving the camera"
+      }`,
       post.selected === WORK_PATH &&
         post.selection.length === 1 &&
         post.selection[0] === WORK_PATH &&
@@ -5695,18 +5746,27 @@ async function runPass(deviceScaleFactor) {
         post.primary === WORK_PATH &&
         post.targetRow === false &&
         post.workCard === expectedWorkState &&
-        post.final === pre.before &&
-        post.samples === 0 &&
+        motionOk,
+      {
+        ...post,
+        before: pre.before,
         anchorStayed,
-      { ...post, before: pre.before, anchorStayed },
+        anchorCentred,
+        centresFocus,
+      },
     );
   }
 
-  await recordCollapseGesture("row-click", "parent", async () => {
-    await gesturePage.evaluate((path) => {
-      document.querySelector(`.file-row[data-path="${path}"]`)?.click();
-    }, WORK_PATH);
-  });
+  await recordCollapseGesture(
+    "row-click",
+    "parent",
+    async () => {
+      await gesturePage.evaluate((path) => {
+        document.querySelector(`.file-row[data-path="${path}"]`)?.click();
+      }, WORK_PATH);
+    },
+    { centresFocus: true },
+  );
 
   await recordCollapseGesture("fold-button", "card", async () => {
     await gesturePage.evaluate((path) => {
@@ -6060,11 +6120,17 @@ async function runPass(deviceScaleFactor) {
     await expandDocsFolder(dir, `${dir}/Library`);
     await expandDocsFolder(`${dir}/Library`, `${dir}/Library/asset-05.png`);
   }
+  await expandDocsFolder(
+    `${DOCS}/TeamsFinalShots`,
+    `${DOCS}/TeamsFinalShots/final.png`,
+  );
 
   const DOCS_RK = `${DOCS}/RK-photos`;
   const DOCS_ADOBE = `${DOCS}/Adobe`;
+  const DOCS_CHATGPT = `${DOCS}/ChatGPT`;
   const DOCS_CODEX = `${DOCS}/Codex`;
   const DOCS_OBSIDIAN = `${DOCS}/Obsidian Vault`;
+  const DOCS_TEAMS = `${DOCS}/TeamsFinalShots`;
   const snapDocs = () =>
     docsPage.evaluate(() => {
       const world = document.querySelector(".world");
@@ -6108,11 +6174,23 @@ async function runPass(deviceScaleFactor) {
       const viewportRect = document
         .getElementById("viewport")
         ?.getBoundingClientRect();
+      const view = window.foldgraph.graph;
+      const layout = view.getLayout();
+      const bounds = view.getBounds();
       return {
         transform: world.style.transform,
         cards,
         rows,
         edges,
+        bounds,
+        layoutGroups: layout.groups.map((group) => ({
+          path: group.path,
+          x: group.x,
+          y: group.y,
+          width: group.width,
+          height: group.height,
+          depth: group.depth,
+        })),
         viewport: { width: window.innerWidth, height: window.innerHeight },
         safeViewport: viewportRect
           ? {
@@ -6163,9 +6241,15 @@ async function runPass(deviceScaleFactor) {
       .filter(([cardPath]) => cardPath !== DOCS)
       .every(([cardPath, card]) => {
         const edge = snapshot.edges[cardPath];
+        const parentPath =
+          cardPath === DOCS
+            ? null
+            : cardPath.slice(0, cardPath.lastIndexOf("/"));
+        const parent = snapshot.cards[parentPath];
+        const onLeft = parent ? card.x < parent.x : false;
         return (
           Boolean(edge) &&
-          Math.abs(edge.x - card.x) <= 0.5 &&
+          Math.abs(edge.x - (onLeft ? card.x + card.width : card.x)) <= 0.5 &&
           Math.abs(edge.y - (card.y + 14)) <= 0.5
         );
       });
@@ -6180,35 +6264,99 @@ async function runPass(deviceScaleFactor) {
       ),
     });
   }
-  const adobeCard = beforeRk.cards[DOCS_ADOBE];
-  const codexCard = beforeRk.cards[DOCS_CODEX];
-  const obsidianCard = beforeRk.cards[DOCS_OBSIDIAN];
-  const adobeLibrary = beforeRk.cards[`${DOCS_ADOBE}/Library`];
-  const codexLibrary = beforeRk.cards[`${DOCS_CODEX}/Library`];
-  const obsidianLibrary = beforeRk.cards[`${DOCS_OBSIDIAN}/Library`];
-  check(
-    `${prefix}: RKS-144 chevron expansion aligns free cards and packs blocked ones below without overlap`,
-    Boolean(adobeCard && codexCard && obsidianCard) &&
-      Boolean(adobeLibrary && codexLibrary && obsidianLibrary) &&
-      Math.abs(adobeCard.screenTop - beforeRk.rows[DOCS_ADOBE].top) <= 1.5 &&
+  const docRootCard = beforeRk.cards[DOCS];
+  const docViewport = beforeRk.safeViewport;
+  const viewCentre = docViewport
+    ? {
+        x: docViewport.left + (docViewport.right - docViewport.left) / 2,
+        y: docViewport.top + (docViewport.bottom - docViewport.top) / 2,
+      }
+    : null;
+  const cardCentre = (card) =>
+    card
+      ? {
+          x: card.screenLeft + card.width / 2,
+          y: card.screenTop + card.height / 2,
+        }
+      : null;
+  const rootCentre = cardCentre(docRootCard);
+  const rootCentred =
+    Boolean(rootCentre && viewCentre) &&
+    Math.abs(rootCentre.x - viewCentre.x) <= 8 &&
+    Math.abs(rootCentre.y - viewCentre.y) <= 8;
+  const directDocsChildren = [
+    ...DOCS_SIBLINGS.map((name) => `${DOCS}/${name}`),
+    DOCS_TEAMS,
+  ]
+    .map((path) => beforeRk.cards[path])
+    .filter(Boolean);
+  const docsRootGroup = beforeRk.layoutGroups.find((group) => group.path === DOCS);
+  const leftDocsChildren = directDocsChildren.filter(
+    (card) => card.x < docsRootGroup.x,
+  );
+  const rightDocsChildren = directDocsChildren.filter(
+    (card) => card.x > docsRootGroup.x,
+  );
+  const flankCentreOk = (flank) => {
+    if (flank.length === 0) return false;
+    const top = Math.min(...flank.map((card) => card.y));
+    const bottom = Math.max(...flank.map((card) => card.y + card.height));
+    return (
       Math.abs(
-        adobeLibrary.screenTop - beforeRk.rows[`${DOCS_ADOBE}/Library`].top,
-      ) <= 1.5 &&
-      codexCard.y >= adobeCard.y + adobeCard.height - 0.5 &&
-      obsidianCard.y >= codexCard.y + codexCard.height - 0.5 &&
-      codexLibrary.y >= adobeLibrary.y + adobeLibrary.height - 0.5 &&
-      obsidianLibrary.y >= codexLibrary.y + codexLibrary.height - 0.5 &&
-      findCardOverlap(beforeRk.cards) === null,
+        (top + bottom) / 2 - (docsRootGroup.y + docsRootGroup.height / 2),
+      ) <= 8
+    );
+  };
+  const maxChildDistance = Math.max(
+    ...directDocsChildren.map((card) =>
+      Math.abs(
+        card.y +
+          card.height / 2 -
+          (docsRootGroup.y + docsRootGroup.height / 2),
+      ),
+    ),
+  );
+  const docsAspect = beforeRk.bounds.width / beforeRk.bounds.height;
+  const docsViewportAspect =
+    (docViewport.right - docViewport.left) /
+    (docViewport.bottom - docViewport.top);
+  const docsAspectOk =
+    docsAspect >= 0.7 * docsViewportAspect &&
+    docsAspect <= 1.8 * docsViewportAspect;
+  const docsFitScale = Math.min(
+    1.5,
+    Math.max(
+      0.5,
+      Math.min(
+        (docViewport.right - docViewport.left - 64) / beforeRk.bounds.width,
+        (docViewport.bottom - docViewport.top - 64) / beforeRk.bounds.height,
+      ),
+    ),
+  );
+  check(
+    `${prefix}: RKS-157 Documents is centred, children flank both sides, and the map stays landscape`,
+    rootCentred &&
+      leftDocsChildren.length > 0 &&
+      rightDocsChildren.length > 0 &&
+      maxChildDistance <= 500 &&
+      docsAspectOk &&
+      docsFitScale >= 0.6 &&
+      findCardOverlap(beforeRk.cards) === null &&
+      edgesAttached(beforeRk),
     {
-      adobeCard,
-      codexCard,
-      obsidianCard,
-      adobeLibrary,
-      codexLibrary,
-      obsidianLibrary,
-      adobeRow: beforeRk.rows[DOCS_ADOBE],
-      adobeLibraryRow: beforeRk.rows[`${DOCS_ADOBE}/Library`],
+      rootCentre,
+      viewCentre,
+      rootCentred,
+      leftCount: leftDocsChildren.length,
+      rightCount: rightDocsChildren.length,
+      maxChildDistance,
+      bounds: beforeRk.bounds,
+      docsAspect,
+      docsViewportAspect,
+      docsAspectOk,
+      docsFitScale,
       overlap: findCardOverlap(beforeRk.cards),
+      edgesAttached: edgesAttached(beforeRk),
     },
   );
 
@@ -6221,7 +6369,7 @@ async function runPass(deviceScaleFactor) {
   await docsPage.waitForSelector(`.file-row[data-path="${DOCS_RK}/beach.png"]`, {
     timeout: 5000,
   });
-  await docsPage.waitForTimeout(440);
+  await docsPage.waitForTimeout(520);
   const afterRk = await snapDocs();
   if (SCREENSHOT_DIR) {
     await docsPage.screenshot({
@@ -6232,77 +6380,47 @@ async function runPass(deviceScaleFactor) {
     });
   }
   const rkCard = afterRk.cards[DOCS_RK];
-  const existingCardsHeld = Object.entries(beforeRk.cards).every(
-    ([cardPath, card]) => {
-      const after = afterRk.cards[cardPath];
-      return (
-        Boolean(after) &&
-        Math.abs(after.x - card.x) <= 0.5 &&
-        Math.abs(after.y - card.y) <= 0.5
-      );
-    },
+  const rkViewport = afterRk.safeViewport;
+  const rkViewCentre = rkViewport
+    ? {
+        x: rkViewport.left + (rkViewport.right - rkViewport.left) / 2,
+        y: rkViewport.top + (rkViewport.bottom - rkViewport.top) / 2,
+      }
+    : null;
+  const rkCentre = cardCentre(rkCard);
+  const rkCentred =
+    Boolean(rkCentre && rkViewCentre) &&
+    Math.abs(rkCentre.x - rkViewCentre.x) <= 8 &&
+    Math.abs(rkCentre.y - rkViewCentre.y) <= 8;
+  const rkSafe =
+    Boolean(rkCard && rkViewport) &&
+    rkCard.screenLeft >= rkViewport.left + 24 - 0.5 &&
+    rkCard.screenTop >= rkViewport.top + 24 - 0.5 &&
+    rkCard.screenRight <= rkViewport.right - 24 + 0.5 &&
+    rkCard.screenBottom <= rkViewport.bottom - 24 + 0.5;
+  const existingPathsPresent = Object.keys(beforeRk.cards).every(
+    (cardPath) => Boolean(afterRk.cards[cardPath]),
   );
-  const rkPackedClear =
-    Boolean(rkCard && obsidianCard) &&
-    rkCard.y >= obsidianCard.y + obsidianCard.height + 16 - 0.5;
   check(
-    `${prefix}: RKS-144 selecting RK-photos opens its card level packed beside busy siblings without moving cards or camera`,
+    `${prefix}: RKS-157 selecting RK-photos opens its card and centres it as the focus`,
     Boolean(rkCard) &&
       afterRk.rows[DOCS_RK] &&
-      rkPackedClear &&
-      rkCard.screenTop >= 0 &&
-      rkCard.screenBottom <= afterRk.viewport.height &&
-      afterRk.transform === beforeRk.transform &&
-      existingCardsHeld &&
-      findCardOverlap(afterRk.cards) === null &&
-      edgesAttached(afterRk),
-    {
-      transformBefore: beforeRk.transform,
-      transformAfter: afterRk.transform,
-      rkCard,
-      rkRow: afterRk.rows[DOCS_RK],
-      rkPackedClear,
-      existingCardsHeld,
-      overlap: findCardOverlap(afterRk.cards),
-      edgesAttached: edgesAttached(afterRk),
-      rkEdge: afterRk.edges[DOCS_RK],
-    },
-  );
-
-  // RKS-150: the Documents → many siblings → select lower sibling flow lands
-  // the focused RK-photos card fully inside the 24 px safe frame with clean
-  // 16 px clearance and no more camera motion than needed (none was needed).
-  const rkSafe =
-    Boolean(rkCard && afterRk.safeViewport) &&
-    rkCard.screenLeft >= afterRk.safeViewport.left + 24 - 0.5 &&
-    rkCard.screenTop >= afterRk.safeViewport.top + 24 - 0.5 &&
-    rkCard.screenRight <= afterRk.safeViewport.right - 24 + 0.5 &&
-    rkCard.screenBottom <= afterRk.safeViewport.bottom - 24 + 0.5;
-  const rkRow = afterRk.rows[DOCS_RK];
-  const rkRowSafe =
-    Boolean(rkRow && afterRk.safeViewport) &&
-    rkRow.left >= afterRk.safeViewport.left + 24 - 0.5 &&
-    rkRow.top >= afterRk.safeViewport.top + 24 - 0.5 &&
-    rkRow.right <= afterRk.safeViewport.right - 24 + 0.5 &&
-    rkRow.bottom <= afterRk.safeViewport.bottom - 24 + 0.5;
-  check(
-    `${prefix}: RKS-150 RK-photos lands fully inside the 24 px safe frame with 16 px clearance`,
-    Boolean(rkCard) &&
+      afterRk.rows[`${DOCS_RK}/beach.png`] &&
+      rkCentred &&
       rkSafe &&
-      rkRowSafe &&
-      afterRk.transform === beforeRk.transform &&
-      existingCardsHeld &&
+      afterRk.transform !== beforeRk.transform &&
+      existingPathsPresent &&
       findCardOverlap(afterRk.cards) === null &&
       edgesAttached(afterRk),
     {
-      rkCard,
-      rkRow,
-      safeViewport: afterRk.safeViewport,
-      rkSafe,
-      rkRowSafe,
       transformBefore: beforeRk.transform,
       transformAfter: afterRk.transform,
-      existingCardsHeld,
+      rkCard,
+      rkCentre,
+      rkViewCentre,
+      rkCentred,
+      rkSafe,
+      existingPathsPresent,
       overlap: findCardOverlap(afterRk.cards),
       edgesAttached: edgesAttached(afterRk),
     },
@@ -6319,55 +6437,53 @@ async function runPass(deviceScaleFactor) {
     document
       .querySelector(`.file-row[data-path="${target}"] .file-row__chevron`)
       ?.click();
-    await new Promise((resolve) => setTimeout(resolve, 440));
+    await new Promise((resolve) => setTimeout(resolve, 460));
     Element.prototype.animate = original;
     return calls;
   }, DOCS_CODEX);
   const afterCollapse = await snapDocs();
-  const obsidianCardAfter = afterCollapse.cards[DOCS_OBSIDIAN];
-  const obsidianLibraryAfter = afterCollapse.cards[`${DOCS_OBSIDIAN}/Library`];
-  const collapseKeptSettled = [
-    DOCS,
-    DOCS_ADOBE,
-    `${DOCS_ADOBE}/Library`,
-  ].every((cardPath) => {
-    const before = beforeCollapse.cards[cardPath];
-    const after = afterCollapse.cards[cardPath];
-    return (
-      Boolean(before && after) &&
-      Math.abs(after.x - before.x) <= 0.5 &&
-      Math.abs(after.y - before.y) <= 0.5
-    );
-  });
-  // With the widened rhythm, freeing Codex also lets RK-photos compact from
-  // its packed 300 px slot up onto its 232 px parent row, keeping 16 px above.
-  const rkCompactedAfterCollapse =
-    Boolean(afterCollapse.cards[DOCS_RK]) &&
-    afterCollapse.cards[DOCS_RK].y < beforeCollapse.cards[DOCS_RK].y - 1;
+  const rkBeforeCollapse = beforeCollapse.cards[DOCS_RK];
+  const rkAfterCollapse = afterCollapse.cards[DOCS_RK];
+  const rkAnchored =
+    Boolean(rkBeforeCollapse && rkAfterCollapse) &&
+    Math.abs(rkBeforeCollapse.screenLeft - rkAfterCollapse.screenLeft) <= 1.5 &&
+    Math.abs(rkBeforeCollapse.screenTop - rkAfterCollapse.screenTop) <= 1.5;
+  const collapseViewport = afterCollapse.safeViewport;
+  const collapseViewCentre = collapseViewport
+    ? {
+        x:
+          collapseViewport.left +
+          (collapseViewport.right - collapseViewport.left) / 2,
+        y:
+          collapseViewport.top +
+          (collapseViewport.bottom - collapseViewport.top) / 2,
+      }
+    : null;
+  const rkCentreAfterCollapse = cardCentre(rkAfterCollapse);
+  const rkStillCentred =
+    Boolean(rkCentreAfterCollapse && collapseViewCentre) &&
+    Math.abs(rkCentreAfterCollapse.x - collapseViewCentre.x) <= 8 &&
+    Math.abs(rkCentreAfterCollapse.y - collapseViewCentre.y) <= 8;
   check(
-    `${prefix}: RKS-144 collapsing an expanded sibling compacts lower cards upward smoothly with no overlap`,
+    `${prefix}: RKS-157 collapsing a sibling keeps the focused card anchored and compacts smoothly`,
     !afterCollapse.cards[DOCS_CODEX] &&
       !afterCollapse.cards[`${DOCS_CODEX}/Library`] &&
-      Boolean(obsidianCardAfter && obsidianLibraryAfter) &&
-      obsidianCardAfter.y < beforeCollapse.cards[DOCS_OBSIDIAN].y &&
-      obsidianLibraryAfter.y <
-        beforeCollapse.cards[`${DOCS_OBSIDIAN}/Library`].y &&
-      rkCompactedAfterCollapse &&
+      Boolean(rkAfterCollapse) &&
+      rkAnchored &&
+      rkStillCentred &&
       afterCollapse.transform === beforeCollapse.transform &&
-      collapseKeptSettled &&
+      collapseCalls.some((duration) => duration === 180) &&
       findCardOverlap(afterCollapse.cards) === null &&
-      edgesAttached(afterCollapse) &&
-      collapseCalls.some((duration) => duration === 180),
+      edgesAttached(afterCollapse),
     {
       transformBefore: beforeCollapse.transform,
       transformAfter: afterCollapse.transform,
-      obsidianBefore: beforeCollapse.cards[DOCS_OBSIDIAN],
-      obsidianAfter: obsidianCardAfter,
-      obsidianLibraryBefore:
-        beforeCollapse.cards[`${DOCS_OBSIDIAN}/Library`],
-      obsidianLibraryAfter,
-      rkCompactedAfterCollapse,
-      collapseKeptSettled,
+      rkBefore: rkBeforeCollapse,
+      rkAfter: rkAfterCollapse,
+      rkAnchored,
+      rkStillCentred,
+      boundsBefore: beforeCollapse.bounds,
+      boundsAfter: afterCollapse.bounds,
       overlap: findCardOverlap(afterCollapse.cards),
       edgesAttached: edgesAttached(afterCollapse),
       collapseCalls,
@@ -6390,8 +6506,8 @@ async function runPass(deviceScaleFactor) {
       );
     };
     const overlaps = (camera) => {
-      const contentX = camera.pan.x;
-      const contentY = camera.pan.y;
+      const contentX = camera.pan.x + (bounds.x ?? 0) * camera.scale;
+      const contentY = camera.pan.y + (bounds.y ?? 0) * camera.scale;
       const width = bounds.width * camera.scale;
       const height = bounds.height * camera.scale;
       return {
@@ -6481,8 +6597,10 @@ async function runPass(deviceScaleFactor) {
       availableHeight / Math.max(bounds.height, 1),
     );
     const expectedScale = Math.min(1.5, Math.max(0.5, rawScale));
-    const centreX = camera.pan.x + (bounds.width * camera.scale) / 2;
-    const centreY = camera.pan.y + (bounds.height * camera.scale) / 2;
+    const centreX =
+      camera.pan.x + ((bounds.x ?? 0) + bounds.width / 2) * camera.scale;
+    const centreY =
+      camera.pan.y + ((bounds.y ?? 0) + bounds.height / 2) * camera.scale;
     return {
       camera,
       bounds,
@@ -6541,18 +6659,39 @@ async function runPass(deviceScaleFactor) {
           x: parseFloat(element.style.left),
           y: parseFloat(element.style.top),
           height: rect.height / scale,
+          screenLeft: rect.left,
+          screenRight: rect.right,
           screenTop: rect.top,
           screenBottom: rect.bottom,
+          screenCentre: {
+            x: rect.left + rect.width / 2,
+            y: rect.top + rect.height / 2,
+          },
         };
       };
       const row = document.querySelector(`.file-row[data-path="${heavy}"]`);
       const rowRect = row?.getBoundingClientRect();
+      const viewportRect = document
+        .getElementById("viewport")
+        ?.getBoundingClientRect();
       return {
         transform: world.style.transform,
         root: cardOf(root),
         heavy: cardOf(heavy),
         heavyRowTop: rowRect?.top ?? null,
         viewport: { width: window.innerWidth, height: window.innerHeight },
+        viewportRect: viewportRect
+          ? {
+              left: viewportRect.left,
+              top: viewportRect.top,
+              right: viewportRect.right,
+              bottom: viewportRect.bottom,
+              centre: {
+                x: viewportRect.left + viewportRect.width / 2,
+                y: viewportRect.top + viewportRect.height / 2,
+              },
+            }
+          : null,
         rows: document.querySelectorAll(
           `.dir-group[data-path="${heavy}"] .dir-group__body > .file-row`,
         ).length,
@@ -6566,7 +6705,7 @@ async function runPass(deviceScaleFactor) {
   await heavyAlignPage.waitForSelector(`.dir-group[data-path="${HEAVY_PATH}"]`, {
     timeout: 5000,
   });
-  await heavyAlignPage.waitForTimeout(380);
+  await heavyAlignPage.waitForTimeout(420);
   const heavyWarning = await snapHeavy();
   await heavyAlignPage.evaluate((path) => {
     document
@@ -6585,29 +6724,337 @@ async function runPass(deviceScaleFactor) {
   );
   await heavyAlignPage.waitForTimeout(460);
   const heavyLoadedAlign = await snapHeavy();
-  check(
-    `${prefix}: RKS-144 Load all keeps the heavy card aligned with its row and reveals it without moving the owner card or camera`,
+  const heavyCentred = (snapshot) =>
+    Boolean(snapshot.heavy && snapshot.viewportRect) &&
+    Math.abs(
+      snapshot.heavy.screenCentre.x - snapshot.viewportRect.centre.x,
+    ) <= 8 &&
+    Math.abs(
+      snapshot.heavy.screenCentre.y - snapshot.viewportRect.centre.y,
+    ) <= 8;
+  const heavyAnchored =
     Boolean(heavyWarning.heavy && heavyLoadedAlign.heavy) &&
+    Math.abs(
+      heavyWarning.heavy.screenCentre.x -
+        heavyLoadedAlign.heavy.screenCentre.x,
+    ) <= 1.5 &&
+    Math.abs(
+      heavyWarning.heavy.screenCentre.y -
+        heavyLoadedAlign.heavy.screenCentre.y,
+    ) <= 1.5;
+  const heavyLoadedInView =
+    Boolean(heavyLoadedAlign.heavy && heavyLoadedAlign.viewportRect) &&
+    heavyLoadedAlign.heavy.screenLeft >=
+      heavyLoadedAlign.viewportRect.left + 24 - 0.5 &&
+    heavyLoadedAlign.heavy.screenTop >=
+      heavyLoadedAlign.viewportRect.top + 24 - 0.5 &&
+    heavyLoadedAlign.heavy.screenRight <=
+      heavyLoadedAlign.viewportRect.right - 24 + 0.5 &&
+    heavyLoadedAlign.heavy.screenBottom <=
+      heavyLoadedAlign.viewportRect.bottom - 24 + 0.5;
+  check(
+    `${prefix}: RKS-157 focusing and Load all on a heavy card keeps its centre anchored and its rows in view`,
+    Boolean(heavyWarning.heavy && heavyLoadedAlign.heavy) &&
+      heavyBefore.heavy === null &&
       heavyWarning.rows === 0 &&
       heavyLoadedAlign.rows === 12 &&
-      Math.abs(heavyWarning.heavy.screenTop - heavyWarning.heavyRowTop) <= 1.5 &&
-      Math.abs(
-        heavyLoadedAlign.heavy.y -
-          heavyWarning.heavy.y,
-      ) <= 0.5 &&
-      heavyLoadedAlign.root.y === heavyBefore.root.y &&
-      heavyLoadedAlign.root.x === heavyBefore.root.x &&
-      heavyLoadedAlign.transform === heavyBefore.transform &&
-      heavyLoadedAlign.heavy.screenTop >= 0 &&
-      heavyLoadedAlign.heavy.screenBottom <=
-        heavyLoadedAlign.viewport.height - 24 + 0.5,
+      heavyCentred(heavyWarning) &&
+      heavyCentred(heavyLoadedAlign) &&
+      heavyAnchored &&
+      heavyLoadedAlign.transform === heavyWarning.transform &&
+      heavyLoadedInView,
     {
       before: heavyBefore,
       warning: heavyWarning,
       loaded: heavyLoadedAlign,
+      heavyWarningCentred: heavyCentred(heavyWarning),
+      heavyLoadedCentred: heavyCentred(heavyLoadedAlign),
+      heavyAnchored,
+      heavyLoadedInView,
     },
   );
   await heavyAlignPage.close();
+
+  // RKS-157: real-pointer selection disclosure, header-click coverage, and
+  // focus-centred camera behaviour.
+  const focusPage = await browser.newPage({
+    viewport: { width: 1600, height: 1000 },
+    deviceScaleFactor,
+  });
+  focusPage.on("console", (message) => {
+    if (message.type() === "error") {
+      consoleErrors.push(`focus: ${message.text()}`);
+    }
+  });
+  focusPage.on("pageerror", (error) =>
+    consoleErrors.push(`focus pageerror: ${error.message}`),
+  );
+  await focusPage.addInitScript(installStub, { fixture: FIXTURE, ROOT });
+  await focusPage.goto(`http://127.0.0.1:${port}/index.html?defaults=1`);
+  await focusPage.waitForSelector(`.dir-group[data-path="${R}"]`, {
+    timeout: 15000,
+  });
+  await focusPage.waitForTimeout(520);
+
+  const realClick = async (page, selector) => {
+    const box = await page.locator(selector).first().boundingBox();
+    if (!box) throw new Error(`RKS-157: no bounding box for ${selector}`);
+    await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+  };
+  const focusSnapshot = () =>
+    focusPage.evaluate(
+      ({ root, many, sub }) => {
+        const viewport = document
+          .getElementById("viewport")
+          ?.getBoundingClientRect();
+        const cardOf = (path) => {
+          const element = document.querySelector(
+            `.dir-group[data-path="${path}"]`,
+          );
+          if (!element) return null;
+          const rect = element.getBoundingClientRect();
+          return {
+            centre: {
+              x: rect.left + rect.width / 2,
+              y: rect.top + rect.height / 2,
+            },
+            rows: element.querySelectorAll(".dir-group__body > .file-row")
+              .length,
+            more:
+              element.querySelector(".group-more")?.textContent ?? null,
+          };
+        };
+        return {
+          selected: window.foldgraph.state.selected,
+          viewCentre: viewport
+            ? {
+                x: viewport.left + viewport.width / 2,
+                y: viewport.top + viewport.height / 2,
+              }
+            : null,
+          root: cardOf(root),
+          many: cardOf(many),
+          subCard: Boolean(
+            document.querySelector(`.dir-group[data-path="${sub}"]`),
+          ),
+          transform: document.querySelector(".world").style.transform,
+        };
+      },
+      { root: R, many: MANY_PATH, sub: `${MANY_PATH}/sub` },
+    );
+  const isCentred = (snapshot, card) =>
+    Boolean(snapshot && card && snapshot.viewCentre) &&
+    Math.abs(card.centre.x - snapshot.viewCentre.x) <= 8 &&
+    Math.abs(card.centre.y - snapshot.viewCentre.y) <= 8;
+
+  const openedFocus = await focusSnapshot();
+  check(
+    `${prefix}: RKS-157 opening a root centres the root card in the viewport`,
+    isCentred(openedFocus, openedFocus.root),
+    openedFocus,
+  );
+
+  // Selecting a card animates the camera to centre it over ~350 ms.
+  await focusPage.evaluate(() => {
+    const world = document.querySelector(".world");
+    const view = window.foldgraph.graph;
+    const record = {
+      changes: [],
+      start: performance.now(),
+      last: world.style.transform,
+      before: world.style.transform,
+      fitCalls: 0,
+      originalFit: view.fit,
+      timer: 0,
+    };
+    view.fit = function (...args) {
+      record.fitCalls += 1;
+      return record.originalFit.apply(this, args);
+    };
+    record.timer = setInterval(() => {
+      const value = world.style.transform;
+      if (value !== record.last) {
+        record.changes.push({ t: performance.now() - record.start, value });
+        record.last = value;
+      }
+    }, 8);
+    window.__RKS157_ANIM__ = record;
+  });
+  await realClick(focusPage, `.file-row[data-path="${R}/Archive"]`);
+  await focusPage.waitForTimeout(620);
+  const focusAnimation = await focusPage.evaluate((archive) => {
+    const record = window.__RKS157_ANIM__;
+    clearInterval(record.timer);
+    window.foldgraph.graph.fit = record.originalFit;
+    const world = document.querySelector(".world");
+    const viewport = document
+      .getElementById("viewport")
+      ?.getBoundingClientRect();
+    const card = document
+      .querySelector(`.dir-group[data-path="${archive}"]`)
+      ?.getBoundingClientRect();
+    return {
+      before: record.before,
+      final: world.style.transform,
+      changes: record.changes,
+      fitCalls: record.fitCalls,
+      selected: window.foldgraph.state.selected,
+      centred:
+        card && viewport
+          ? Math.abs(
+              card.left + card.width / 2 - (viewport.left + viewport.width / 2),
+            ) <= 8 &&
+            Math.abs(
+              card.top + card.height / 2 - (viewport.top + viewport.height / 2),
+            ) <= 8
+          : false,
+    };
+  }, `${R}/Archive`);
+  const animationDuration =
+    focusAnimation.changes.length > 1
+      ? focusAnimation.changes.at(-1).t - focusAnimation.changes[0].t
+      : 0;
+  check(
+    `${prefix}: RKS-157 selecting a card centres it with a ~350 ms ease-in-out camera move`,
+    focusAnimation.selected === `${R}/Archive` &&
+      focusAnimation.centred &&
+      focusAnimation.fitCalls === 0 &&
+      focusAnimation.final !== focusAnimation.before &&
+      focusAnimation.changes.length >= 4 &&
+      animationDuration >= 200 &&
+      animationDuration <= 500 &&
+      focusAnimation.changes.at(-1).value === focusAnimation.final,
+    { ...focusAnimation, animationDuration },
+  );
+  // Real mouse click on a folder row expands it, selects it, and shows all rows.
+  await realClick(focusPage, `.file-row[data-path="${MANY_PATH}"]`);
+  await focusPage.waitForSelector(`.dir-group[data-path="${MANY_PATH}"]`, {
+    timeout: 5000,
+  });
+  await focusPage.waitForFunction(
+    (path) =>
+      document.querySelectorAll(
+        `.dir-group[data-path="${path}"] .dir-group__body > .file-row`,
+      ).length === 54,
+    MANY_PATH,
+    { timeout: 5000 },
+  );
+  await focusPage.waitForTimeout(520);
+  const manySelected = await focusSnapshot();
+  check(
+    `${prefix}: RKS-157 real click on a folder row selects it, shows all 54 rows, and centres its card`,
+    manySelected.selected === MANY_PATH &&
+      manySelected.many?.rows === 54 &&
+      manySelected.many?.more === null &&
+      isCentred(manySelected, manySelected.many),
+    manySelected,
+  );
+
+  // Keep an open descendant card alive for the header-click regression.
+  await realClick(
+    focusPage,
+    `.file-row[data-path="${MANY_PATH}/sub"] .file-row__chevron`,
+  );
+  await focusPage.waitForSelector(`.dir-group[data-path="${MANY_PATH}/sub"]`, {
+    timeout: 5000,
+  });
+  await focusPage.waitForTimeout(220);
+
+  // Clicking an outside row restores the Many card preview while keeping the
+  // open sub card (and its anchor row) visible.
+  await realClick(focusPage, `.file-row[data-path="${R}/one.txt"]`);
+  await focusPage.waitForTimeout(480);
+  const previewAfterOutside = await focusSnapshot();
+  check(
+    `${prefix}: RKS-157 selecting elsewhere restores the preview and keeps the open descendant card`,
+    previewAfterOutside.selected === `${R}/one.txt` &&
+      previewAfterOutside.many?.rows === 5 &&
+      previewAfterOutside.many?.more === "+49 more" &&
+      previewAfterOutside.subCard === true,
+    previewAfterOutside,
+  );
+
+  // Header click is the owner's reported failure: pointerdown preselects the
+  // card, then the click must still rebuild the card with every child row.
+  await focusPage.evaluate((path) => {
+    window.foldgraph.graph.revealPathsMinimally(
+      [{ path, preferGroup: true }],
+      { animate: false },
+    );
+  }, MANY_PATH);
+  await focusPage.waitForTimeout(80);
+  await realClick(
+    focusPage,
+    `.dir-group[data-path="${MANY_PATH}"] .dir-group__header`,
+  );
+  await focusPage.waitForFunction(
+    (path) =>
+      document.querySelectorAll(
+        `.dir-group[data-path="${path}"] .dir-group__body > .file-row`,
+      ).length === 54,
+    MANY_PATH,
+    { timeout: 5000 },
+  );
+  await focusPage.waitForTimeout(520);
+  const headerClicked = await focusSnapshot();
+  check(
+    `${prefix}: RKS-157 real header click selects the card, shows all rows, keeps descendants, and centres it`,
+    headerClicked.selected === MANY_PATH &&
+      headerClicked.many?.rows === 54 &&
+      headerClicked.many?.more === null &&
+      headerClicked.subCard === true &&
+      isCentred(headerClicked, headerClicked.many),
+    headerClicked,
+  );
+
+  // Clicking a file row inside the full card keeps every row of its owner.
+  await realClick(focusPage, `.file-row[data-path="${MANY_PATH}/item-10.dat"]`);
+  await focusPage.waitForTimeout(520);
+  const rowClicked = await focusSnapshot();
+  check(
+    `${prefix}: RKS-157 real row click selects the row and keeps its owner card full`,
+    rowClicked.selected === `${MANY_PATH}/item-10.dat` &&
+      rowClicked.many?.rows === 54 &&
+      rowClicked.many?.more === null &&
+      isCentred(rowClicked, rowClicked.many),
+    rowClicked,
+  );
+
+  // Back to preview, then click the `+N more` pill with a real pointer.
+  await realClick(focusPage, `.file-row[data-path="${R}/one.txt"]`);
+  await focusPage.waitForTimeout(480);
+  await focusPage.evaluate((path) => {
+    window.foldgraph.graph.revealPathsMinimally(
+      [{ path, preferGroup: true }],
+      { animate: false },
+    );
+  }, MANY_PATH);
+  await focusPage.waitForTimeout(80);
+  await realClick(
+    focusPage,
+    `.dir-group[data-path="${MANY_PATH}"] .group-more`,
+  );
+  await focusPage.waitForFunction(
+    (path) =>
+      document.querySelectorAll(
+        `.dir-group[data-path="${path}"] .dir-group__body > .file-row`,
+      ).length === 54,
+    MANY_PATH,
+    { timeout: 5000 },
+  );
+  await focusPage.waitForTimeout(520);
+  const pillClicked = await focusSnapshot();
+  check(
+    `${prefix}: RKS-157 real +N more click shows all rows, keeps descendants, and centres the card`,
+    pillClicked.selected === MANY_PATH &&
+      pillClicked.many?.rows === 54 &&
+      pillClicked.many?.more === null &&
+      pillClicked.subCard === true &&
+      isCentred(pillClicked, pillClicked.many),
+    pillClicked,
+  );
+
+  await focusPage.close();
 
   // RKS-152 navigation layer: command palette, minimap, zoom/fit HUD, and
   // the shared-registry shortcut sheet.
