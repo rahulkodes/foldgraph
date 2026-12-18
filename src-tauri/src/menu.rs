@@ -35,6 +35,11 @@ pub const VIEW_FIT_SELECTION: &str = "view.fitSelection";
 pub const VIEW_SHOW_FILES: &str = "view.showFiles";
 pub const VIEW_SHOW_HIDDEN: &str = "view.showHidden";
 pub const VIEW_TOGGLE_MINIMAP: &str = "view.toggleMinimap";
+pub const VIEW_SORT_NAME: &str = "view.sortName";
+pub const VIEW_SORT_SIZE: &str = "view.sortSize";
+pub const VIEW_SORT_MODIFIED: &str = "view.sortModified";
+pub const VIEW_SORT_KIND: &str = "view.sortKind";
+pub const VIEW_SORT_DESCENDING: &str = "view.sortDescending";
 pub const VIEW_INSPECTOR: &str = "view.inspector";
 pub const VIEW_COMMAND_PALETTE: &str = "view.commandPalette";
 pub const GO_UP: &str = "go.up";
@@ -64,6 +69,11 @@ pub const MENU_IDS: &[&str] = &[
     VIEW_SHOW_FILES,
     VIEW_SHOW_HIDDEN,
     VIEW_TOGGLE_MINIMAP,
+    VIEW_SORT_NAME,
+    VIEW_SORT_SIZE,
+    VIEW_SORT_MODIFIED,
+    VIEW_SORT_KIND,
+    VIEW_SORT_DESCENDING,
     VIEW_INSPECTOR,
     VIEW_COMMAND_PALETTE,
     GO_UP,
@@ -142,9 +152,17 @@ fn action_accel(id: &str) -> Option<&'static str> {
     shortcut_action(id).accelerator()
 }
 
+fn default_sort_by() -> String {
+    "name".to_owned()
+}
+
+fn default_sort_dir() -> String {
+    "asc".to_owned()
+}
+
 /// Enabled and checked state pushed by the renderer after every selection,
 /// history, filter, inspector, or root change.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct MenuState {
     pub has_root: bool,
@@ -159,6 +177,31 @@ pub struct MenuState {
     pub inspector_open: bool,
     pub can_go_up: bool,
     pub can_go_root: bool,
+    #[serde(default = "default_sort_by")]
+    pub sort_by: String,
+    #[serde(default = "default_sort_dir")]
+    pub sort_dir: String,
+}
+
+impl Default for MenuState {
+    fn default() -> Self {
+        Self {
+            has_root: false,
+            can_rename: false,
+            can_trash: false,
+            can_undo: false,
+            can_redo: false,
+            can_fit_selection: false,
+            show_files: false,
+            show_hidden: false,
+            minimap_visible: false,
+            inspector_open: false,
+            can_go_up: false,
+            can_go_root: false,
+            sort_by: default_sort_by(),
+            sort_dir: default_sort_dir(),
+        }
+    }
 }
 
 /// The menu plus the handles needed to keep its dynamic state in sync.
@@ -364,6 +407,60 @@ impl MenuHandles {
             false,
             action_accel(VIEW_TOGGLE_MINIMAP),
         )?;
+        let view_sort_name = CheckMenuItem::with_id(
+            app,
+            VIEW_SORT_NAME,
+            action_label(VIEW_SORT_NAME),
+            false,
+            false,
+            action_accel(VIEW_SORT_NAME),
+        )?;
+        let view_sort_size = CheckMenuItem::with_id(
+            app,
+            VIEW_SORT_SIZE,
+            action_label(VIEW_SORT_SIZE),
+            false,
+            false,
+            action_accel(VIEW_SORT_SIZE),
+        )?;
+        let view_sort_modified = CheckMenuItem::with_id(
+            app,
+            VIEW_SORT_MODIFIED,
+            action_label(VIEW_SORT_MODIFIED),
+            false,
+            false,
+            action_accel(VIEW_SORT_MODIFIED),
+        )?;
+        let view_sort_kind = CheckMenuItem::with_id(
+            app,
+            VIEW_SORT_KIND,
+            action_label(VIEW_SORT_KIND),
+            false,
+            false,
+            action_accel(VIEW_SORT_KIND),
+        )?;
+        let view_sort_separator = PredefinedMenuItem::separator(app)?;
+        let view_sort_descending = CheckMenuItem::with_id(
+            app,
+            VIEW_SORT_DESCENDING,
+            action_label(VIEW_SORT_DESCENDING),
+            false,
+            false,
+            action_accel(VIEW_SORT_DESCENDING),
+        )?;
+        let view_sort_menu = Submenu::with_items(
+            app,
+            "Sort By",
+            true,
+            &[
+                &view_sort_name,
+                &view_sort_size,
+                &view_sort_modified,
+                &view_sort_kind,
+                &view_sort_separator,
+                &view_sort_descending,
+            ],
+        )?;
         let view_separator_two = PredefinedMenuItem::separator(app)?;
         let view_inspector = CheckMenuItem::with_id(
             app,
@@ -394,6 +491,7 @@ impl MenuHandles {
                 &view_show_hidden,
                 &view_toggle_minimap,
                 &view_separator_two,
+                &view_sort_menu,
                 &view_inspector,
                 &view_command_palette,
             ],
@@ -462,12 +560,26 @@ impl MenuHandles {
         self.set_enabled(VIEW_SHOW_FILES, state.has_root)?;
         self.set_enabled(VIEW_SHOW_HIDDEN, state.has_root)?;
         self.set_enabled(VIEW_TOGGLE_MINIMAP, state.has_root)?;
+        for id in [
+            VIEW_SORT_NAME,
+            VIEW_SORT_SIZE,
+            VIEW_SORT_MODIFIED,
+            VIEW_SORT_KIND,
+            VIEW_SORT_DESCENDING,
+        ] {
+            self.set_enabled(id, state.has_root)?;
+        }
         self.set_enabled(VIEW_INSPECTOR, state.has_root)?;
         self.set_enabled(GO_UP, state.can_go_up)?;
         self.set_enabled(GO_ROOT, state.can_go_root)?;
         self.set_checked(VIEW_SHOW_FILES, state.show_files)?;
         self.set_checked(VIEW_SHOW_HIDDEN, state.show_hidden)?;
         self.set_checked(VIEW_TOGGLE_MINIMAP, state.minimap_visible)?;
+        self.set_checked(VIEW_SORT_NAME, state.sort_by == "name")?;
+        self.set_checked(VIEW_SORT_SIZE, state.sort_by == "size")?;
+        self.set_checked(VIEW_SORT_MODIFIED, state.sort_by == "modified")?;
+        self.set_checked(VIEW_SORT_KIND, state.sort_by == "kind")?;
+        self.set_checked(VIEW_SORT_DESCENDING, state.sort_dir == "desc")?;
         self.set_checked(VIEW_INSPECTOR, state.inspector_open)?;
         Ok(())
     }
@@ -655,5 +767,20 @@ mod tests {
         assert!(parsed.has_root);
         assert!(!parsed.can_fit_selection);
         assert!(!parsed.minimap_visible);
+        assert_eq!(parsed.sort_by, "name");
+        assert_eq!(parsed.sort_dir, "asc");
+        assert_eq!(MenuState::default().sort_by, "name");
+        assert_eq!(MenuState::default().sort_dir, "asc");
+    }
+
+    #[test]
+    fn sort_menu_items_use_the_shared_registry_labels() {
+        assert_eq!(action_label(VIEW_SORT_NAME), "Sort by Name");
+        assert_eq!(action_label(VIEW_SORT_SIZE), "Sort by Size");
+        assert_eq!(action_label(VIEW_SORT_MODIFIED), "Sort by Modified");
+        assert_eq!(action_label(VIEW_SORT_KIND), "Sort by Kind");
+        assert_eq!(action_label(VIEW_SORT_DESCENDING), "Sort Descending");
+        assert!(action_accel(VIEW_SORT_NAME).is_none());
+        assert!(action_accel(VIEW_SORT_DESCENDING).is_none());
     }
 }

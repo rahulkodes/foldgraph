@@ -33,6 +33,24 @@ pub const MIN_LOAD_BATCH_SIZE: u8 = 1;
 pub const MAX_LOAD_BATCH_SIZE: u8 = 20;
 pub const DEFAULT_LOAD_BATCH_SIZE: u8 = 10;
 
+/// Persisted child-order preferences for the graph cards.
+pub const SORT_NAME: &str = "name";
+pub const SORT_SIZE: &str = "size";
+pub const SORT_MODIFIED: &str = "modified";
+pub const SORT_KIND: &str = "kind";
+pub const SORT_ASC: &str = "asc";
+pub const SORT_DESC: &str = "desc";
+pub const SORT_FIELDS: &[&str] = &[SORT_NAME, SORT_SIZE, SORT_MODIFIED, SORT_KIND];
+pub const SORT_DIRS: &[&str] = &[SORT_ASC, SORT_DESC];
+
+fn default_sort_by() -> String {
+    SORT_NAME.to_owned()
+}
+
+fn default_sort_dir() -> String {
+    SORT_ASC.to_owned()
+}
+
 fn default_depth() -> u8 {
     DEFAULT_DEPTH
 }
@@ -94,6 +112,12 @@ pub struct SettingsData {
     /// more than 20 cards, off for tiny trees), `Some(true/false)` = explicit.
     #[serde(default)]
     pub minimap_visible: Option<bool>,
+    /// Child sort key: `name` (default), `size`, `modified`, or `kind`.
+    #[serde(default = "default_sort_by")]
+    pub sort_by: String,
+    /// Child sort direction: `asc` (default) or `desc`.
+    #[serde(default = "default_sort_dir")]
+    pub sort_dir: String,
 }
 
 impl Default for SettingsData {
@@ -112,6 +136,8 @@ impl Default for SettingsData {
             tips_complete: false,
             reopen_last_root: false,
             minimap_visible: None,
+            sort_by: default_sort_by(),
+            sort_dir: default_sort_dir(),
         }
     }
 }
@@ -130,6 +156,8 @@ impl From<&SettingsData> for AppSettings {
             tips_complete: data.tips_complete,
             reopen_last_root: data.reopen_last_root,
             minimap_visible: data.minimap_visible,
+            sort_by: data.sort_by.clone(),
+            sort_dir: data.sort_dir.clone(),
         }
     }
 }
@@ -152,6 +180,10 @@ pub struct AppSettings {
     pub reopen_last_root: bool,
     #[serde(default)]
     pub minimap_visible: Option<bool>,
+    #[serde(default = "default_sort_by")]
+    pub sort_by: String,
+    #[serde(default = "default_sort_dir")]
+    pub sort_dir: String,
 }
 
 /// A partial update from the Settings sheet. Omitted fields keep their value.
@@ -180,6 +212,10 @@ pub struct SettingsPatch {
     pub reopen_last_root: Option<bool>,
     #[serde(default)]
     pub minimap_visible: Option<bool>,
+    #[serde(default)]
+    pub sort_by: Option<String>,
+    #[serde(default)]
+    pub sort_dir: Option<String>,
 }
 
 /// One root's settings as the renderer sees them.
@@ -252,6 +288,12 @@ impl SettingsStore {
         data.load_batch_size = data
             .load_batch_size
             .clamp(MIN_LOAD_BATCH_SIZE, MAX_LOAD_BATCH_SIZE);
+        if !SORT_FIELDS.contains(&data.sort_by.as_str()) {
+            data.sort_by = default_sort_by();
+        }
+        if !SORT_DIRS.contains(&data.sort_dir.as_str()) {
+            data.sort_dir = default_sort_dir();
+        }
 
         let migrated = data.settings_version < CURRENT_SETTINGS_VERSION;
         if migrated {
@@ -323,6 +365,16 @@ impl SettingsStore {
                 ));
             }
         }
+        if let Some(sort_by) = &patch.sort_by {
+            if !SORT_FIELDS.contains(&sort_by.as_str()) {
+                return Err(format!("sortBy must be one of: {}", SORT_FIELDS.join(", ")));
+            }
+        }
+        if let Some(sort_dir) = &patch.sort_dir {
+            if !SORT_DIRS.contains(&sort_dir.as_str()) {
+                return Err(format!("sortDir must be one of: {}", SORT_DIRS.join(", ")));
+            }
+        }
 
         let mut next = self.data.clone();
         if let Some(depth) = patch.default_depth {
@@ -357,6 +409,12 @@ impl SettingsStore {
         }
         if let Some(minimap_visible) = patch.minimap_visible {
             next.minimap_visible = Some(minimap_visible);
+        }
+        if let Some(sort_by) = &patch.sort_by {
+            next.sort_by = sort_by.clone();
+        }
+        if let Some(sort_dir) = &patch.sort_dir {
+            next.sort_dir = sort_dir.clone();
         }
         self.data = next;
         Ok(())

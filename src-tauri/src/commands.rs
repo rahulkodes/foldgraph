@@ -15,6 +15,7 @@ use foldgraph::core::roots::RootInfo;
 use foldgraph::core::scan::{DirListing, GraphSnapshot};
 use foldgraph::core::search::SearchResults;
 use foldgraph::core::settings::{AppSettings, RootSettings, SettingsPatch};
+use foldgraph::core::sizes::{LargestItemsResult, SizeLimits, TreeSizesResult};
 use foldgraph::core::watch::{FsChanged, FsSink};
 use foldgraph::core::window_state::WindowGeometry;
 use foldgraph::state::AppState;
@@ -154,6 +155,66 @@ pub fn search_tree(
     state: State<'_, AppState>,
 ) -> Result<SearchResults, String> {
     state.search_tree(&root_id, &query, show_files, show_hidden)
+}
+
+/// Recursive sizes for one or more folders in the open root. Runs on a worker
+/// thread and emits throttled `size-progress` events `{jobId, done, totalBytes}`.
+#[tauri::command]
+pub async fn tree_sizes(
+    app: tauri::AppHandle,
+    root_id: String,
+    paths: Vec<String>,
+    max_nodes: Option<usize>,
+    max_depth: Option<u8>,
+    include_heavy: Option<bool>,
+    job_id: Option<String>,
+) -> Result<TreeSizesResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let emitter = app.clone();
+        let limits = SizeLimits::resolve(max_nodes, max_depth, include_heavy);
+        state.tree_sizes(&root_id, paths, limits, job_id, move |progress| {
+            if let Err(error) = emitter.emit("size-progress", &progress) {
+                eprintln!("foldgraph size-progress: could not emit: {error}");
+            }
+        })
+    })
+    .await
+    .map_err(|error| format!("tree_sizes: worker failed: {error}"))?
+}
+
+/// Ranked largest items under one folder in the open root. Shares the single
+/// active size job with `tree_sizes` and emits `size-progress`.
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+pub async fn largest_items(
+    app: tauri::AppHandle,
+    root_id: String,
+    path: String,
+    limit: Option<usize>,
+    max_nodes: Option<usize>,
+    max_depth: Option<u8>,
+    include_heavy: Option<bool>,
+    job_id: Option<String>,
+) -> Result<LargestItemsResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let emitter = app.clone();
+        let limits = SizeLimits::resolve(max_nodes, max_depth, include_heavy);
+        state.largest_items(&root_id, &path, limit, limits, job_id, move |progress| {
+            if let Err(error) = emitter.emit("size-progress", &progress) {
+                eprintln!("foldgraph size-progress: could not emit: {error}");
+            }
+        })
+    })
+    .await
+    .map_err(|error| format!("largest_items: worker failed: {error}"))?
+}
+
+/// Cancel the active size job when `job_id` matches; a stale id is ignored.
+#[tauri::command]
+pub fn cancel_size_job(job_id: String, state: State<'_, AppState>) -> bool {
+    state.cancel_size_job(&job_id)
 }
 
 /// Replace the watched directories for one root. Emits `fs-changed` after a

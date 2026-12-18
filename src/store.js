@@ -2,6 +2,16 @@
  * The single module-level store: plain state plus selectors.
  * No DOM, no subscriptions, no state library. `app.js` decides when to render.
  *
+ * @typedef {object} SizeInfo
+ * @property {string} path
+ * @property {number} bytes
+ * @property {number} files
+ * @property {number} folders
+ * @property {number} errors
+ * @property {boolean} partial
+ * @property {boolean} capped
+ * @property {boolean} skippedHeavy
+ *
  * @typedef {object} NodeDto
  * @property {string} id
  * @property {string | null} parentId
@@ -18,6 +28,8 @@
  * @property {number | null} modifiedAt
  * @property {string | null} error
  */
+
+import { compareNodes, normalizeSort, pathsOverlap } from "./insight.js";
 
 /**
  * @typedef {object} Listing
@@ -60,11 +72,13 @@ export const state = {
   details: null,
   detailsError: null,
   detailsLoading: false,
+  /** Session cache of on-demand recursive folder sizes, keyed by path. @type {Map<string, SizeInfo>} */
+  sizes: new Map(),
   filters: { showFiles: true, showHidden: false },
   /**
    * Persisted app preferences. `app.js` loads these from Rust before the first
    * scan; the sheet writes them straight back through `update_settings`.
-   * @type {{ defaultDepth: number, focusDepth: number, loadBatchSize: number, showFiles: boolean, showHidden: boolean, confirmTrash: boolean, animations: boolean, firstRunComplete: boolean, tipsComplete: boolean, reopenLastRoot: boolean, minimapVisible: boolean | null }}
+   * @type {{ defaultDepth: number, focusDepth: number, loadBatchSize: number, showFiles: boolean, showHidden: boolean, confirmTrash: boolean, animations: boolean, firstRunComplete: boolean, tipsComplete: boolean, reopenLastRoot: boolean, minimapVisible: boolean | null, sortBy: "name" | "size" | "modified" | "kind", sortDir: "asc" | "desc" }}
    */
   settings: {
     defaultDepth: 10,
@@ -78,6 +92,8 @@ export const state = {
     tipsComplete: false,
     reopenLastRoot: false,
     minimapVisible: null,
+    sortBy: "name",
+    sortDir: "asc",
   },
   search: "",
   /** Authoritative backend matches, or the local fallback after a failure. @type {NodeDto[]} */
@@ -143,6 +159,7 @@ export function setRoot(root) {
   state.details = null;
   state.detailsError = null;
   state.detailsLoading = false;
+  state.sizes = new Map();
   state.search = "";
   state.banner = null;
   state.recentError = null;
@@ -168,6 +185,7 @@ export function clearRoot() {
   state.details = null;
   state.detailsError = null;
   state.detailsLoading = false;
+  state.sizes = new Map();
   state.search = "";
   state.banner = null;
   state.recentError = null;
@@ -363,6 +381,9 @@ export function forgetSubtree(path) {
   ) {
     state.editing = null;
   }
+  for (const key of [...state.sizes.keys()]) {
+    if (key === path || isDescendant(key, path)) state.sizes.delete(key);
+  }
   for (const key of [...state.searchExtras.keys()]) {
     if (key === path || isDescendant(key, path)) state.searchExtras.delete(key);
   }
@@ -443,27 +464,29 @@ export function childrenOf(dir) {
     if (passesFilters(node)) result.push(node);
   }
 
-  const extras = [];
+  let mergedExtras = false;
   for (const node of state.searchExtras.values()) {
     if (node.parentId !== dir || seen.has(node.path)) continue;
-    if (passesFilters(node)) extras.push(node);
+    if (passesFilters(node)) {
+      result.push(node);
+      mergedExtras = true;
+    }
   }
-  if (extras.length > 0) {
-    result.push(...extras);
-    result.sort(compareNodeNames);
+  const sort = normalizeSort(state.settings);
+  // Rust listings are already deterministic name order (lowercase then raw);
+  // the default Name ascending pass can keep that order untouched. Extras
+  // merged from search beyond the listing page need the explicit comparator.
+  if (sort.sortBy === "name" && sort.sortDir === "asc" && !mergedExtras) {
+    return result;
   }
+  result.sort((left, right) =>
+    compareNodes(left, right, {
+      sortBy: sort.sortBy,
+      sortDir: sort.sortDir,
+      sizeFor: (path) => state.sizes.get(path)?.bytes ?? null,
+    }),
+  );
   return result;
-}
-
-/** Same ordering the Rust scan uses: lowercase name, then raw name. */
-function compareNodeNames(left, right) {
-  const leftLower = left.name.toLowerCase();
-  const rightLower = right.name.toLowerCase();
-  if (leftLower < rightLower) return -1;
-  if (leftLower > rightLower) return 1;
-  if (left.name < right.name) return -1;
-  if (left.name > right.name) return 1;
-  return 0;
 }
 
 /** @param {NodeDto} node */
@@ -633,6 +656,36 @@ export function forgetPaths(paths) {
   }
 }
 
+/** @param {string} path @returns {SizeInfo | null} */
+export function sizeInfoFor(path) {
+  return path ? state.sizes.get(path) ?? null : null;
+}
+
+/** Store one calculated folder size in the session cache. */
+export function setSizeInfo(path, info) {
+  if (!path || !info) return;
+  state.sizes.set(path, info);
+}
+
+/**
+ * Drop cached sizes affected by a change at one or more paths: equal keys,
+ * ancestors (whose totals include the change), and descendants.
+ * @param {string | string[]} paths
+ * @returns {string[]} the dropped cache keys
+ */
+export function invalidateSizes(paths) {
+  const affected = (Array.isArray(paths) ? paths : [paths]).filter(Boolean);
+  if (affected.length === 0) return [];
+  const removed = [];
+  for (const key of [...state.sizes.keys()]) {
+    if (affected.some((path) => pathsOverlap(key, path))) {
+      state.sizes.delete(key);
+      removed.push(key);
+    }
+  }
+  return removed;
+}
+
 /** @param {any | null} details */
 export function setDetails(details) {
   state.details = details;
@@ -663,7 +716,11 @@ export function setShowHidden(showHidden) {
  * @param {Partial<typeof state.settings>} settings
  */
 export function setSettings(settings) {
-  state.settings = { ...state.settings, ...(settings ?? {}) };
+  const merged = { ...state.settings, ...(settings ?? {}) };
+  const sort = normalizeSort(merged);
+  merged.sortBy = sort.sortBy;
+  merged.sortDir = sort.sortDir;
+  state.settings = merged;
   state.filters.showFiles = Boolean(state.settings.showFiles);
   state.filters.showHidden = Boolean(state.settings.showHidden);
 }
@@ -985,6 +1042,7 @@ function buildGroup(dir, depth, seen, context) {
     error: listing?.error ?? null,
     folded: state.folded.has(dir),
     heavyGuard,
+    sizeInfo: state.sizes.get(dir) ?? null,
     total: listing?.total ?? node.childCount ?? allRows.length,
     truncated: listing?.truncated ?? false,
     children: [],

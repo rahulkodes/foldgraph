@@ -9,6 +9,7 @@
 
 import { fallbackIconUrl, iconSvg } from "./icons.js";
 import { formatBytes, friendlyError, isPermissionError } from "./format.js";
+import { formatCardSize, formatCardSizeLabel } from "./insight.js";
 
 /* ---------------------------------------------------------- layout tokens */
 
@@ -905,6 +906,7 @@ export function noteFor(group) {
  * @param {(dir: string) => void} options.onRetry
  * @param {(path: string) => void} [options.onNewFolder]
  * @param {(path: string) => void} [options.onLoadAll]
+ * @param {(path: string) => void} [options.onCalculateSize]
  * @param {() => void} options.onBackgroundClick
  * @param {(path: string) => void} [options.onRenameRequested]
  * @param {(path: string, value: string) => void} [options.onRenameCommit]
@@ -930,6 +932,7 @@ export function createGraphView(options) {
     onRetry,
     onNewFolder,
     onLoadAll,
+    onCalculateSize,
     onBackgroundClick,
     onRenameRequested,
     onRenameCommit,
@@ -966,6 +969,7 @@ export function createGraphView(options) {
   let matchPaths = new Set();
   let searchQuery = "";
   let currentMatchPath = null;
+  let sortBy = "name";
   let planSources = new Set();
   let planDestinations = new Set();
 
@@ -1558,6 +1562,7 @@ export function createGraphView(options) {
     editing = renderOptions.editing ?? null;
     matchPaths = renderOptions.matches ?? matchPaths;
     searchQuery = renderOptions.query ?? searchQuery;
+    sortBy = renderOptions.sortBy ?? sortBy;
     if (renderOptions.currentMatch !== undefined) {
       currentMatchPath = renderOptions.currentMatch;
     }
@@ -1817,6 +1822,22 @@ export function createGraphView(options) {
     count.title = `${group.total} items`;
     if (group.truncated) count.classList.add("is-truncated");
 
+    let sizeMeta = null;
+    if (group.sizeInfo) {
+      sizeMeta = document.createElement("span");
+      sizeMeta.className = "dir-group__size";
+      sizeMeta.textContent = `· ${formatCardSize(group.sizeInfo)}`;
+      sizeMeta.title = formatCardSizeLabel(group.sizeInfo);
+      sizeMeta.setAttribute("aria-label", formatCardSizeLabel(group.sizeInfo));
+    } else if (sortBy === "size" && group.node.kind === "folder" && !group.node.isSymlink) {
+      sizeMeta = document.createElement("span");
+      sizeMeta.className = "dir-group__size-unknown";
+      sizeMeta.textContent = "?";
+      sizeMeta.title = "Size not calculated";
+      sizeMeta.setAttribute("role", "img");
+      sizeMeta.setAttribute("aria-label", "size not calculated");
+    }
+
     const fold = document.createElement("button");
     fold.type = "button";
     fold.className = "icon-button icon-button--tiny dir-group__fold";
@@ -1827,7 +1848,9 @@ export function createGraphView(options) {
       event.stopPropagation();
       onToggleFold(group.path);
     });
-    meta.append(count, fold);
+    meta.append(count);
+    if (sizeMeta) meta.append(sizeMeta);
+    meta.append(fold);
     header.append(title, meta);
 
     header.addEventListener("click", (event) => {
@@ -2081,7 +2104,20 @@ export function createGraphView(options) {
         event.stopPropagation();
         onLoadAll?.(group.path);
       });
-      foot.append(count, loadAll);
+      const calculate = document.createElement("button");
+      calculate.type = "button";
+      calculate.className = "group-note__action group-note__calc";
+      calculate.textContent = "Calculate size";
+      calculate.title = `Calculate size of ${group.node.name}`;
+      calculate.setAttribute(
+        "aria-label",
+        `Calculate size of ${group.node.name}`,
+      );
+      calculate.addEventListener("click", (event) => {
+        event.stopPropagation();
+        onCalculateSize?.(group.path);
+      });
+      foot.append(count, loadAll, calculate);
       element.append(head, foot);
       return element;
     }
@@ -2162,6 +2198,10 @@ export function createGraphView(options) {
     if (group.folded) parts.push("minimized");
     else if (group.rows.length > 0) parts.push("expanded");
     if (group.total > 0) parts.push(`${group.total} items`);
+    if (group.sizeInfo) parts.push(formatCardSizeLabel(group.sizeInfo));
+    else if (sortBy === "size" && group.node.kind === "folder" && !group.node.isSymlink) {
+      parts.push("size not calculated");
+    }
     if (group.truncated) parts.push("list truncated");
     return parts.join(", ");
   }

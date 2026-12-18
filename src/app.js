@@ -12,6 +12,7 @@ import { createMinimapController } from "./minimap.js";
 import { createOperations } from "./ops.js";
 import { createPalette } from "./palette.js";
 import * as format from "./format.js";
+import * as insight from "./insight.js";
 import * as shortcuts from "./shortcuts.js";
 import * as store from "./store.js";
 import * as ui from "./ui.js";
@@ -81,6 +82,25 @@ const shortcutEvents = new Map();
 const listingInflight = new Map();
 const listingDirty = new Set();
 
+/** One active renderer size job (folder calculation or largest-items scan). */
+let sizeJob = null;
+let sizeJobSeq = 0;
+let sizeProgress = null;
+let sizeError = null;
+let largest = createLargestState();
+
+function createLargestState() {
+  return {
+    open: false,
+    status: "idle",
+    jobId: null,
+    progress: null,
+    result: null,
+    error: "",
+    showAll: false,
+  };
+}
+
 /** TCC hint shown for this root, cached to keep focus rescans quiet. */
 let permissionHintCache = null;
 const permissionNotices = new Set();
@@ -133,6 +153,7 @@ async function boot() {
   syncNavigationChrome(true);
   void listenExternalDrag();
   void listenFsChanges();
+  void listenSizeProgress();
   void listenMenuActions();
 
   try {
@@ -189,6 +210,7 @@ function createGraph() {
     },
     onRetry: (path) => retryDirectory(path),
     onLoadAll: (path) => loadAllHeavy(path),
+    onCalculateSize: (path) => void calculateSize(path),
     onNewFolder: (path) => void startNewFolderIn(path),
     onBackgroundClick: () => {
       if (state.selection.size > 0 || state.selected) clearSelection();
@@ -592,15 +614,318 @@ function handleFsChanged(payload) {
   if (dir !== state.root.path && !store.isExpanded(dir)) return;
   if (state.blocked.has(dir)) return;
   if (store.isHeavyGuarded(dir)) return;
+  const removedSizes = invalidateSizesFor(dir);
   void refreshDirectory(dir, { force: true }).then(({ changed }) => {
-    if (changed && state.root && state.root.rootId === payload.rootId) {
+    if (!state.root || state.root.rootId !== payload.rootId) return;
+    if (changed) {
       loadedDepth = deepestLoadedDepth();
       refreshLoadComplete();
       renderStructure();
       refreshSearchStatus();
       if (state.selected) void loadDetails(state.selected);
+    } else if (removedSizes.length > 0) {
+      renderStructure();
+      if (state.selected) void loadDetails(state.selected);
     }
   });
+}
+
+/* -------------------------------------------------------------- sizes/insight */
+
+async function listenSizeProgress() {
+  const listen = window.__TAURI__?.event?.listen;
+  if (typeof listen !== "function") return;
+  try {
+    await listen("size-progress", (event) => {
+      handleSizeProgress(event?.payload);
+    });
+  } catch {
+    // Progress is best-effort; the final result still lands when the job ends.
+  }
+}
+
+function handleSizeProgress(payload) {
+  if (!payload || !sizeJob) return;
+  if (payload.jobId !== sizeJob.jobId) return;
+  if (!state.root || state.root.rootId !== sizeJob.rootId) return;
+  sizeProgress = {
+    done: Number(payload.done) || 0,
+    totalBytes: Number(payload.totalBytes) || 0,
+  };
+  if (sizeJob.kind === "largest") {
+    largest.progress = sizeProgress;
+  }
+  renderChrome();
+}
+
+function nextSizeJobId() {
+  sizeJobSeq += 1;
+  return `size-${sizeJobSeq}-${Date.now()}`;
+}
+
+function cancelBackendSizeJob(jobId) {
+  if (!jobId || !runtimeAvailable) return;
+  invoke("cancel_size_job", { jobId }).catch(() => {});
+}
+
+/** Cancel whatever size job is active, clearing local progress and errors. */
+function supersedeSizeJob() {
+  const active = sizeJob;
+  if (!active) return;
+  sizeJob = null;
+  sizeProgress = null;
+  sizeError = null;
+  cancelBackendSizeJob(active.jobId);
+  if (active.kind === "largest" && largest.open) {
+    largest.status = "cancelled";
+    largest.jobId = null;
+    largest.progress = null;
+  }
+}
+
+/** Drop cached sizes affected by a change, cancelling jobs that would stale. */
+function invalidateSizesFor(paths) {
+  const list = (Array.isArray(paths) ? paths : [paths]).filter(Boolean);
+  if (list.length === 0) return [];
+  const removed = store.invalidateSizes(list);
+  if (sizeJob) {
+    const activePath = sizeJob.kind === "largest" ? state.root?.path : sizeJob.path;
+    if (activePath && list.some((path) => insight.pathsOverlap(activePath, path))) {
+      const active = sizeJob;
+      sizeJob = null;
+      sizeProgress = null;
+      cancelBackendSizeJob(active.jobId);
+      if (active.kind === "largest" && largest.open) {
+        largest.status = "cancelled";
+        largest.jobId = null;
+        largest.progress = null;
+      }
+    }
+  }
+  if (sizeError && list.some((path) => insight.pathsOverlap(sizeError.path, path))) {
+    sizeError = null;
+  }
+  if (
+    largest.open &&
+    state.root &&
+    list.some((path) => insight.pathsOverlap(state.root.path, path))
+  ) {
+    Object.assign(largest, createLargestState(), { open: true, status: "idle" });
+  }
+  return removed;
+}
+
+/** Cancel the active job from an explicit Cancel button (inspector or panel). */
+function cancelActiveSizeJob() {
+  if (!sizeJob) return;
+  const active = sizeJob;
+  sizeJob = null;
+  sizeProgress = null;
+  cancelBackendSizeJob(active.jobId);
+  if (active.kind === "largest" && largest.open) {
+    largest.status = "cancelled";
+    largest.jobId = null;
+    largest.progress = null;
+  }
+  renderChrome();
+  ui.announce("Size calculation cancelled");
+}
+
+function resetInsightState() {
+  if (sizeJob) {
+    cancelBackendSizeJob(sizeJob.jobId);
+    sizeJob = null;
+  }
+  sizeProgress = null;
+  sizeError = null;
+  largest = createLargestState();
+}
+
+async function calculateSize(path) {
+  const root = state.root;
+  const node = path ? store.nodeFor(path) : null;
+  if (!root || !node || node.kind !== "folder") return;
+  const rootId = root.rootId;
+  const includeHeavy = Boolean(node.heavy);
+  supersedeSizeJob();
+  const jobId = nextSizeJobId();
+  sizeJob = { jobId, kind: "folder", path, rootId, includeHeavy };
+  sizeProgress = { done: 0, totalBytes: 0 };
+  sizeError = null;
+  renderChrome();
+
+  try {
+    const result = await invoke("tree_sizes", {
+      rootId,
+      paths: [path],
+      maxNodes: insight.SIZE_MAX_NODES,
+      maxDepth: insight.SIZE_MAX_DEPTH,
+      includeHeavy,
+      jobId,
+    });
+    if (!sizeJob || sizeJob.jobId !== jobId || state.root?.rootId !== rootId) return;
+    const sizes = Array.isArray(result?.sizes) ? result.sizes : [];
+    const info = sizes.find((entry) => entry.path === path) ?? sizes[0] ?? null;
+    if (info) {
+      store.setSizeInfo(path, { ...info, path });
+    }
+    sizeJob = null;
+    sizeProgress = null;
+    renderStructure();
+  } catch (error) {
+    if (!sizeJob || sizeJob.jobId !== jobId) return;
+    const message = String(error?.message ?? error ?? "");
+    sizeJob = null;
+    sizeProgress = null;
+    if (/cancelled/i.test(message)) {
+      ui.announce("Size calculation cancelled");
+      renderChrome();
+      return;
+    }
+    sizeError = { path, message: format.friendlyError(error).message };
+    renderChrome();
+  }
+}
+
+function toggleLargestPanel() {
+  if (!state.root) return;
+  if (largest.open) closeLargestPanel();
+  else openLargestPanel();
+}
+
+function openLargestPanel() {
+  if (!state.root) return;
+  largest.open = true;
+  void startLargestScan();
+}
+
+function closeLargestPanel() {
+  if (sizeJob?.kind === "largest") {
+    const active = sizeJob;
+    sizeJob = null;
+    sizeProgress = null;
+    cancelBackendSizeJob(active.jobId);
+  }
+  largest = createLargestState();
+  renderChrome();
+}
+
+async function startLargestScan() {
+  const root = state.root;
+  if (!root) return;
+  const rootId = root.rootId;
+  const path = root.path;
+  supersedeSizeJob();
+  const jobId = nextSizeJobId();
+  sizeJob = { jobId, kind: "largest", path, rootId };
+  sizeProgress = { done: 0, totalBytes: 0 };
+  sizeError = null;
+  largest = {
+    ...createLargestState(),
+    open: true,
+    status: "running",
+    jobId,
+    progress: { done: 0, totalBytes: 0 },
+  };
+  renderChrome();
+
+  try {
+    const result = await invoke("largest_items", {
+      rootId,
+      path,
+      limit: insight.LARGEST_LIMIT,
+      maxNodes: insight.SIZE_MAX_NODES,
+      maxDepth: insight.SIZE_MAX_DEPTH,
+      includeHeavy: false,
+      jobId,
+    });
+    if (!sizeJob || sizeJob.jobId !== jobId || state.root?.rootId !== rootId) return;
+    store.setSizeInfo(path, {
+      path,
+      bytes: Number(result?.totalBytes) || 0,
+      files: Number(result?.files) || 0,
+      folders: Number(result?.folders) || 0,
+      errors: Number(result?.errors) || 0,
+      partial: Boolean(result?.partial),
+      capped: Boolean(result?.capped),
+      skippedHeavy: Boolean(result?.skippedHeavy),
+    });
+    sizeJob = null;
+    sizeProgress = null;
+    largest.status = "done";
+    largest.jobId = null;
+    largest.progress = null;
+    largest.result = result ?? {
+      path,
+      totalBytes: 0,
+      files: 0,
+      folders: 0,
+      errors: 0,
+      partial: false,
+      capped: false,
+      skippedHeavy: false,
+      entries: [],
+    };
+    renderStructure();
+  } catch (error) {
+    if (!sizeJob || sizeJob.jobId !== jobId) return;
+    const message = String(error?.message ?? error ?? "");
+    sizeJob = null;
+    sizeProgress = null;
+    if (/cancelled/i.test(message)) {
+      if (largest.open) {
+        largest.status = "cancelled";
+        largest.jobId = null;
+        largest.progress = null;
+      }
+      renderChrome();
+      return;
+    }
+    if (largest.open) {
+      largest.status = "error";
+      largest.error = format.friendlyError(error).message;
+      largest.jobId = null;
+      largest.progress = null;
+    }
+    renderChrome();
+  }
+}
+
+/**
+ * Reveal one largest-items entry by loading its ancestor chain, expanding and
+ * unfolding as needed, then selecting it. A leaf hidden past the 500-entry
+ * listing page falls back to the deepest loaded ancestor with a toast.
+ */
+async function revealInsightItem(path) {
+  const root = state.root;
+  if (!root || !path) return;
+  const id = root.rootId;
+  const segments = format.pathSegments(path, root.path);
+  if (!segments.some((segment) => segment.path === path)) return;
+  const chain = segments.slice(0, -1).map((segment) => segment.path);
+  for (const dir of chain) {
+    if (!state.root || state.root.rootId !== id) return;
+    if (store.isFolded(dir)) store.toggleFolded(dir);
+    if (dir !== root.path) store.setExpanded(dir, true);
+    if (state.listings.get(dir)?.loaded) continue;
+    const outcome = await loadListing(dir);
+    if (!outcome.ok) break;
+  }
+  if (!state.root || state.root.rootId !== id) return;
+  let target = path;
+  if (!store.nodeFor(target)) {
+    target =
+      [...chain].reverse().find((dir) => store.nodeFor(dir)) ?? root.path;
+    if (target !== path) {
+      ui.showToast(
+        `Selected ${format.baseName(target)} — ${format.baseName(path)} is beyond the first 500 items.`,
+      );
+    }
+  }
+  loadedDepth = Math.max(loadedDepth, deepestLoadedDepth());
+  refreshLoadComplete();
+  renderStructure();
+  selectPath(target, { focus: true, announce: true });
 }
 
 /* ------------------------------------------------------------- rendering */
@@ -625,6 +950,7 @@ function renderStructure(options = {}) {
     editing: state.editing,
     matches,
     query: state.search,
+    sortBy: state.settings.sortBy,
     currentMatch: store.currentSearchMatch()?.path ?? null,
     animate: options.animate === true,
     anchorPath: options.anchorPath ?? null,
@@ -687,6 +1013,9 @@ function renderChrome() {
     inspectorOpen: ui.isInspectorOpen(),
     busy,
     runtimeAvailable,
+    sortBy: state.settings.sortBy,
+    sortDir: state.settings.sortDir,
+    largestOpen: largest.open,
   });
 
   const segments = root
@@ -698,6 +1027,7 @@ function renderChrome() {
     root,
     recents: state.recents,
     stats: store.loadedStats(),
+    rootSize: root ? store.sizeInfoFor(root.path) : null,
     version: appVersion,
     status: state.status,
     onRoot: (path) => selectPath(path, { focus: true }),
@@ -707,12 +1037,37 @@ function renderChrome() {
     onRemoveRecent: (path) => void removeRecent(path),
   });
 
+  const folderSizeJob =
+    sizeJob && sizeJob.kind === "folder" && sizeJob.path === state.selected
+      ? sizeJob
+      : null;
   ui.renderInspector({
     node,
     details: state.details,
     error: state.detailsError,
     loading: state.detailsLoading,
     iconFor: (path, image, isFolder) => graph?.requestIcon(path, image, isFolder),
+    sizeInfo: node?.kind === "folder" ? store.sizeInfoFor(node.path) : null,
+    sizeJob: folderSizeJob,
+    sizeProgress,
+    sizeError:
+      sizeError && node && sizeError.path === node.path ? sizeError.message : null,
+    onCalculateSize: (path) => void calculateSize(path),
+    onCancelSize: () => cancelActiveSizeJob(),
+  });
+
+  ui.renderLargestPanel({
+    open: largest.open && Boolean(root),
+    root,
+    state: largest,
+    onClose: () => closeLargestPanel(),
+    onCancel: () => cancelActiveSizeJob(),
+    onScanAgain: () => void startLargestScan(),
+    onReveal: (path) => void revealInsightItem(path),
+    onToggleAll: () => {
+      largest.showAll = !largest.showAll;
+      renderChrome();
+    },
   });
 
   ui.renderLoadControl({
@@ -1023,6 +1378,23 @@ function runMenuAction(id) {
     case "view.toggleMinimap":
       toggleMinimap();
       break;
+    case "view.sortName":
+      void setSort({ sortBy: "name" });
+      break;
+    case "view.sortSize":
+      void setSort({ sortBy: "size" });
+      break;
+    case "view.sortModified":
+      void setSort({ sortBy: "modified" });
+      break;
+    case "view.sortKind":
+      void setSort({ sortBy: "kind" });
+      break;
+    case "view.sortDescending":
+      void setSort({
+        sortDir: state.settings.sortDir === "desc" ? "asc" : "desc",
+      });
+      break;
     case "view.commandPalette":
       openCommandPalette();
       break;
@@ -1112,7 +1484,22 @@ function currentMenuState({ ignoreTyping = false } = {}) {
     inspectorOpen: ui.isInspectorOpen(),
     canGoUp: Boolean(node && root && !atRoot),
     canGoRoot: Boolean(root && !atRoot),
+    sortBy: insight.normalizeSortBy(state.settings.sortBy),
+    sortDir: insight.normalizeSortDir(state.settings.sortDir),
   };
+}
+
+/** One sort entry point for the toolbar, select, and View menu. */
+function setSort(patch) {
+  const current = insight.normalizeSort(state.settings);
+  const next = {
+    sortBy: insight.normalizeSortBy(patch.sortBy ?? current.sortBy),
+    sortDir: insight.normalizeSortDir(patch.sortDir ?? current.sortDir),
+  };
+  if (next.sortBy === current.sortBy && next.sortDir === current.sortDir) {
+    return Promise.resolve(true);
+  }
+  return updateAppSettings(next, { rerender: true });
 }
 
 function modalOpen() {
@@ -1634,6 +2021,16 @@ async function moveSelectionToDialog() {
 async function refreshAfter({ moves = [], remove = [] } = {}) {
   if (!state.root) return;
   const id = state.root.rootId;
+  const affected = [...remove];
+  for (const move of moves) {
+    if (move?.from) affected.push(move.from);
+    if (move?.to) {
+      affected.push(move.to);
+      const parent = format.parentPath(move.to);
+      if (parent) affected.push(parent);
+    }
+  }
+  invalidateSizesFor(affected);
   store.reloadAfter(moves);
   store.forgetPaths(remove);
 
@@ -2097,6 +2494,7 @@ async function loadAllLevels() {
  */
 async function activateRoot(root) {
   const previous = state.root;
+  resetInsightState();
   // Opening a folder starts a fresh graph: drop any query so the input and
   // match count never describe the previous root.
   if (state.search || document.getElementById("search-input")?.value) {
@@ -2163,6 +2561,7 @@ async function activateRoot(root) {
 async function reloadCurrentRoot() {
   if (!state.root || busy) return;
   const id = state.root.rootId;
+  invalidateSizesFor([state.root.path]);
   busy = true;
   ui.setBusy(true);
   state.status = "Reloading…";
@@ -2293,6 +2692,7 @@ async function removeRecent(path) {
 async function closeCurrentRoot() {
   const root = state.root;
   if (!root) return;
+  resetInsightState();
   searchGeneration += 1;
   clearTimeout(searchTimer);
   searchTimer = 0;
@@ -3093,6 +3493,25 @@ function wireEvents() {
       { rerender: true },
     );
   });
+
+  document.getElementById("sort-field")?.addEventListener("change", (event) => {
+    void setSort({ sortBy: event.target.value });
+  });
+  document.getElementById("btn-sort-dir")?.addEventListener("click", () => {
+    void setSort({
+      sortDir: state.settings.sortDir === "desc" ? "asc" : "desc",
+    });
+  });
+  document
+    .getElementById("btn-largest")
+    ?.addEventListener("click", () => toggleLargestPanel());
+
+  const largestPanel = document.getElementById("largest-panel");
+  if (largestPanel) {
+    for (const type of ["pointerdown", "click", "wheel", "keydown"]) {
+      largestPanel.addEventListener(type, (event) => event.stopPropagation());
+    }
+  }
 
   document
     .getElementById("btn-settings")

@@ -128,6 +128,8 @@ fn app_preferences_have_safe_defaults() {
             tips_complete: false,
             reopen_last_root: false,
             minimap_visible: None,
+            sort_by: "name".to_owned(),
+            sort_dir: "asc".to_owned(),
         }
     );
     assert_eq!(DEFAULT_DEPTH, 10);
@@ -250,6 +252,8 @@ fn preferences_round_trip_through_the_file() {
             tips_complete: Some(true),
             reopen_last_root: Some(true),
             minimap_visible: Some(true),
+            sort_by: Some("size".to_owned()),
+            sort_dir: Some("desc".to_owned()),
         })
         .expect("update settings");
     save(&mut store);
@@ -269,6 +273,8 @@ fn preferences_round_trip_through_the_file() {
             tips_complete: true,
             reopen_last_root: true,
             minimap_visible: Some(true),
+            sort_by: "size".to_owned(),
+            sort_dir: "desc".to_owned(),
         }
     );
     assert_eq!(loaded.app_settings().minimap_visible, Some(true));
@@ -454,4 +460,77 @@ fn minimap_visibility_is_tri_state_and_persists() {
         serde_json::from_slice(&fs::read(data.path().join(SETTINGS_FILE)).expect("read settings"))
             .expect("settings JSON");
     assert_eq!(raw.minimap_visible, Some(true));
+}
+
+#[test]
+fn sort_preferences_default_validate_and_round_trip() {
+    let data = TestDir::new("settings-sort");
+    let store = SettingsStore::load(data.path());
+    assert_eq!(store.app_settings().sort_by, "name");
+    assert_eq!(store.app_settings().sort_dir, "asc");
+
+    // Older profiles without the fields take the defaults.
+    fs::write(
+        data.path().join(SETTINGS_FILE),
+        br#"{"settingsVersion":1,"showFiles":true}"#,
+    )
+    .expect("older settings");
+    let legacy = SettingsStore::load(data.path());
+    assert_eq!(legacy.app_settings().sort_by, "name");
+    assert_eq!(legacy.app_settings().sort_dir, "asc");
+
+    let mut store = legacy;
+    for (sort_by, sort_dir) in [
+        ("name", "desc"),
+        ("size", "asc"),
+        ("modified", "desc"),
+        ("kind", "asc"),
+    ] {
+        store
+            .update(&SettingsPatch {
+                sort_by: Some(sort_by.to_owned()),
+                sort_dir: Some(sort_dir.to_owned()),
+                ..SettingsPatch::default()
+            })
+            .expect("valid sort preferences");
+        save(&mut store);
+        let loaded = SettingsStore::load(data.path());
+        assert_eq!(loaded.app_settings().sort_by, sort_by);
+        assert_eq!(loaded.app_settings().sort_dir, sort_dir);
+    }
+
+    for invalid in ["", "date", "Size", "largest"] {
+        let error = store
+            .update(&SettingsPatch {
+                sort_by: Some(invalid.to_owned()),
+                animations: Some(false),
+                ..SettingsPatch::default()
+            })
+            .expect_err("unknown sort field must be rejected");
+        assert!(error.contains("sortBy"), "unexpected error: {error}");
+    }
+    for invalid in ["", "ascending", "DESC", "up"] {
+        let error = store
+            .update(&SettingsPatch {
+                sort_dir: Some(invalid.to_owned()),
+                animations: Some(false),
+                ..SettingsPatch::default()
+            })
+            .expect_err("unknown sort direction must be rejected");
+        assert!(error.contains("sortDir"), "unexpected error: {error}");
+    }
+    // Rejected patches left every preference untouched.
+    assert_eq!(store.app_settings().sort_by, "kind");
+    assert_eq!(store.app_settings().sort_dir, "asc");
+    assert!(store.app_settings().animations);
+
+    // An unknown value in a hand-edited file is normalized to the defaults.
+    fs::write(
+        data.path().join(SETTINGS_FILE),
+        br#"{"settingsVersion":1,"sortBy":"bogus","sortDir":"sideways"}"#,
+    )
+    .expect("invalid sort settings");
+    let normalized = SettingsStore::load(data.path());
+    assert_eq!(normalized.app_settings().sort_by, "name");
+    assert_eq!(normalized.app_settings().sort_dir, "asc");
 }
