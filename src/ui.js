@@ -578,6 +578,7 @@ function buildFolderSizeBlock({
     running.className = "inspector__size-progress";
     running.setAttribute("role", "status");
     running.setAttribute("aria-live", "polite");
+    running.dataset.jobId = sizeJob.jobId ?? "";
     running.textContent = `Calculating… ${formatSizeProgress(sizeProgress)}`;
     block.appendChild(running);
 
@@ -706,6 +707,7 @@ export function renderLargestPanel(options) {
     progress.className = "largest-panel__progress";
     progress.setAttribute("role", "status");
     progress.setAttribute("aria-live", "polite");
+    progress.dataset.jobId = snapshot.jobId ?? "";
     progress.textContent = `Scanning… ${formatSizeProgress(snapshot.progress)}`;
     body.appendChild(progress);
 
@@ -853,6 +855,26 @@ export function renderLargestPanel(options) {
     more.addEventListener("click", () => onToggleAll?.());
     body.appendChild(more);
   }
+}
+
+/**
+ * Update the progress line of a running size job in place. Only the text node
+ * changes: rebuilding the inspector or largest panel body on every
+ * `size-progress` event would replace the Cancel button, drop keyboard focus,
+ * and swallow pointer clicks.
+ * @param {{ kind?: string, jobId?: string | null, progress?: object }} options
+ */
+export function renderSizeProgress({ kind, jobId, progress } = {}) {
+  const isLargest = kind === "largest";
+  const bodyId = isLargest ? "largest-panel-body" : "inspector-body";
+  const selector = isLargest
+    ? ".largest-panel__progress"
+    : ".inspector__size-progress";
+  const line = document.getElementById(bodyId)?.querySelector(selector);
+  if (!line) return;
+  if (jobId != null && line.dataset.jobId !== jobId) return;
+  const prefix = isLargest ? "Scanning…" : "Calculating…";
+  line.textContent = `${prefix} ${formatSizeProgress(progress)}`;
 }
 
 /** Update the zoom HUD label. */

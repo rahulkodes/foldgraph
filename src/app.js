@@ -655,7 +655,13 @@ function handleSizeProgress(payload) {
   if (sizeJob.kind === "largest") {
     largest.progress = sizeProgress;
   }
-  renderChrome();
+  // Update only the progress line so the Cancel control keeps its DOM
+  // identity, keyboard focus, and pointer target while events stream in.
+  ui.renderSizeProgress({
+    kind: sizeJob.kind,
+    jobId: sizeJob.jobId,
+    progress: sizeProgress,
+  });
 }
 
 function nextSizeJobId() {

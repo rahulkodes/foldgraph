@@ -53,9 +53,9 @@ when the user clicks **Calculate size**/**Recalculate** or opens **Largest in th
 adapter should treat it the same way (no automatic background scan). Both commands run the
 iterative walk on a `spawn_blocking` worker, never the UI thread, and share **one** active job:
 starting either command cancels and supersedes the previous job, `cancel_size_job` flags the job
-only when `jobId` matches, and `close_root` cancels the active job. A cancelled walk stops checking
-per directory and every ~512 entries and fails the command with `tree_sizes: cancelled` or
-`largest_items: cancelled` instead of returning a partial result.
+only when `jobId` matches, and `close_root` cancels the active job. Walks check for cancellation
+per directory and every ~512 entries; a cancelled walk fails the command with `tree_sizes: cancelled`
+or `largest_items: cancelled` instead of returning a partial result.
 
 Limits resolve with defaults and hard clamps: `maxNodes` defaults and clamps to **250,000**
 (minimum 1), `maxDepth` defaults and clamps to **64** levels below the requested folder, and

@@ -195,7 +195,9 @@ export function formatFlagNotes(info, locale) {
     }
   }
   if (info.capped) {
-    notes.push(`stopped at ${formatCount(SIZE_MAX_NODES, locale)} items`);
+    notes.push(
+      `stopped at the ${formatCount(SIZE_MAX_NODES, locale)}-item / ${SIZE_MAX_DEPTH}-level limit`,
+    );
   }
   if (info.skippedHeavy) notes.push("heavy folders skipped");
   return notes;

@@ -8721,6 +8721,89 @@ async function runPass(deviceScaleFactor) {
     smallAfterTrash,
   );
 
+  // Progress updates stay in place: the focused Cancel button keeps its DOM
+  // identity and a real pointer click cancels the active tree_sizes job.
+  await insightPage.evaluate(() => window.__FAKE__.deferNextSizeJob());
+  await insightPage.click(
+    ".inspector__size-action[data-action='calculate-size']",
+  );
+  await insightPage.waitForFunction(
+    () =>
+      document
+        .querySelector(".inspector__size-progress")
+        ?.textContent?.startsWith("Calculating…"),
+    undefined,
+    { timeout: 3000 },
+  );
+  const inspectorCancelJobId = await insightPage.evaluate(() => {
+    const button = document.querySelector(
+      ".inspector__size-action[data-action='cancel-size']",
+    );
+    button?.focus();
+    window.__INSPECTOR_CANCEL_NODE__ = button;
+    return (
+      window.__TAURI_CALLS__.sizeCalls
+        .filter((call) => call.command === "tree_sizes")
+        .at(-1)?.args?.jobId ?? null
+    );
+  });
+  await insightPage.evaluate(() => window.__FAKE__.emitSizeProgress(3, 1024));
+  await insightPage.waitForFunction(
+    () =>
+      document
+        .querySelector(".inspector__size-progress")
+        ?.textContent?.includes("3 items"),
+    undefined,
+    { timeout: 3000 },
+  );
+  const inspectorCancelFocus = await insightPage.evaluate(() => {
+    const line = document.querySelector(".inspector__size-progress");
+    const button = document.querySelector(
+      ".inspector__size-action[data-action='cancel-size']",
+    );
+    return {
+      focused: document.activeElement === button,
+      sameNode: button !== null && button === window.__INSPECTOR_CANCEL_NODE__,
+      action: document.activeElement?.dataset?.action ?? null,
+      role: line?.getAttribute("role") ?? null,
+      live: line?.getAttribute("aria-live") ?? null,
+      progress: line?.textContent ?? "",
+    };
+  });
+  await insightPage.click(".inspector__size-action[data-action='cancel-size']");
+  await insightPage.waitForFunction(
+    () =>
+      !document.querySelector(".inspector__size-progress") &&
+      document.querySelector(
+        ".inspector__size-action[data-action='calculate-size']",
+      )?.textContent === "Recalculate size",
+    undefined,
+    { timeout: 3000 },
+  );
+  const inspectorCancelled = await insightPage.evaluate(() => ({
+    cancelCall:
+      window.__TAURI_CALLS__.sizeCalls
+        .filter((call) => call.command === "cancel_size_job")
+        .at(-1)?.args?.jobId ?? null,
+    summary:
+      document.querySelector(".inspector__size-summary")?.textContent ?? null,
+    progressGone: !document.querySelector(".inspector__size-progress"),
+  }));
+  check(
+    `${prefix}: RKS-154 size-progress keeps inspector Cancel focused and pointer click cancels the job`,
+    inspectorCancelJobId !== null &&
+      inspectorCancelFocus.focused === true &&
+      inspectorCancelFocus.sameNode === true &&
+      inspectorCancelFocus.action === "cancel-size" &&
+      inspectorCancelFocus.role === "status" &&
+      inspectorCancelFocus.live === "polite" &&
+      inspectorCancelFocus.progress === "Calculating… 1 KB · 3 items" &&
+      inspectorCancelled.cancelCall === inspectorCancelJobId &&
+      inspectorCancelled.progressGone === true &&
+      inspectorCancelled.summary === "3 KB · 3 files",
+    { inspectorCancelJobId, inspectorCancelFocus, inspectorCancelled },
+  );
+
   // Heavy folder warning keeps Load all and adds Calculate size (includeHeavy).
   const heavyListsBefore = await insightPage.evaluate(
     (path) =>
@@ -9314,7 +9397,7 @@ async function runPass(deviceScaleFactor) {
     undefined,
     { timeout: 3000 },
   );
-  await insightPage.evaluate(() => window.__FAKE__.setSizeDelay(3000));
+  await insightPage.evaluate(() => window.__FAKE__.deferNextSizeJob());
   await insightPage.click("#btn-largest");
   await insightPage.waitForFunction(
     () =>
@@ -9325,12 +9408,43 @@ async function runPass(deviceScaleFactor) {
     undefined,
     { timeout: 3000 },
   );
-  const cancelJobId = await insightPage.evaluate(
-    () =>
+  const cancelJobId = await insightPage.evaluate(() => {
+    const button = document.querySelector(
+      ".largest-panel__action[data-action='cancel-largest']",
+    );
+    button?.focus();
+    window.__LARGEST_CANCEL_NODE__ = button;
+    return (
       window.__TAURI_CALLS__.sizeCalls
         .filter((call) => call.command === "largest_items")
-        .at(-1)?.args?.jobId ?? null,
+        .at(-1)?.args?.jobId ?? null
+    );
+  });
+  await insightPage.evaluate(() =>
+    window.__FAKE__.emitSizeProgress(420, 1_073_741_824),
   );
+  await insightPage.waitForFunction(
+    () =>
+      document
+        .querySelector(".largest-panel__progress")
+        ?.textContent?.includes("420 items"),
+    undefined,
+    { timeout: 3000 },
+  );
+  const largestCancelFocus = await insightPage.evaluate(() => {
+    const line = document.querySelector(".largest-panel__progress");
+    const button = document.querySelector(
+      ".largest-panel__action[data-action='cancel-largest']",
+    );
+    return {
+      focused: document.activeElement === button,
+      sameNode: button !== null && button === window.__LARGEST_CANCEL_NODE__,
+      action: document.activeElement?.dataset?.action ?? null,
+      role: line?.getAttribute("role") ?? null,
+      live: line?.getAttribute("aria-live") ?? null,
+      progress: line?.textContent ?? "",
+    };
+  });
   await insightPage.click(
     ".largest-panel__action[data-action='cancel-largest']",
   );
@@ -9350,11 +9464,17 @@ async function runPass(deviceScaleFactor) {
     status: document.querySelector(".largest-panel__cancelled")?.textContent,
   }));
   check(
-    `${prefix}: RKS-154 Cancel records cancel_size_job and stops the largest scan`,
-    cancelledScan.cancelCall === cancelJobId &&
-      cancelJobId !== null &&
+    `${prefix}: RKS-154 largest Cancel keeps focus across progress and pointer click cancels the job`,
+    cancelJobId !== null &&
+      largestCancelFocus.focused === true &&
+      largestCancelFocus.sameNode === true &&
+      largestCancelFocus.action === "cancel-largest" &&
+      largestCancelFocus.role === "status" &&
+      largestCancelFocus.live === "polite" &&
+      largestCancelFocus.progress === "Scanning… 1 GB · 420 items" &&
+      cancelledScan.cancelCall === cancelJobId &&
       cancelledScan.status === "Cancelled",
-    { cancelJobId, cancelledScan },
+    { cancelJobId, largestCancelFocus, cancelledScan },
   );
   await insightPage.evaluate(() => window.__FAKE__.setSizeDelay(80));
   await insightPage.evaluate(() =>
@@ -9367,7 +9487,7 @@ async function runPass(deviceScaleFactor) {
     () =>
       document.querySelectorAll(".largest-panel__entry").length === 10 &&
       [...document.querySelectorAll(".largest-panel__flag")].some((flag) =>
-        flag.textContent.includes("stopped at 250,000 items"),
+        flag.textContent.includes("stopped at the 250,000-item / 64-level limit"),
       ),
     undefined,
     { timeout: 8000 },
@@ -9377,7 +9497,7 @@ async function runPass(deviceScaleFactor) {
   ].map((flag) => flag.textContent));
   check(
     `${prefix}: RKS-154 largest scan labels capped scans explicitly`,
-    cappedFlags.includes("stopped at 250,000 items") &&
+    cappedFlags.includes("stopped at the 250,000-item / 64-level limit") &&
       cappedFlags.includes("1 item unreadable") &&
       cappedFlags.includes("heavy folders skipped"),
     cappedFlags,

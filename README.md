@@ -71,7 +71,8 @@ branch-group graph:
   Open, and Copy Path. Folder sizes are calculated on request (RKS-154), never automatically.
 - On-demand size insight (RKS-154): selecting a folder offers **Calculate size**, which runs the
   iterative Rust `tree_sizes` walk on a worker thread with throttled `size-progress` events and an
-  inline **Cancel** control, then shows `4.2 GB · 1,204 files` plus explicit `partial` (count of
+  inline **Cancel** control (progress updates in place so Cancel keeps focus and stays clickable),
+  then shows `4.2 GB · 1,204 files` plus explicit `partial` (count of
   unreadable items), `capped` (250,000-entry / 64-level limits), and `skippedHeavy` notes. Results
   are cached per session by root + path and invalidated by watcher changes, mutations, and reloads;
   files keep their own size without a button. A heavy folder's warning keeps **Load all** and adds
@@ -940,7 +941,9 @@ or camera.
 The RKS-154 checks cover on-demand size and sorting with a fake size-job bus: the footer shows
 loaded counts only before any calculation; selecting a folder shows `—` with **Calculate size**;
 the job sends `maxNodes: 250000`, `maxDepth: 64`, `includeHeavy: false`, and a fresh `jobId`;
-`size-progress` updates `Calculating… … · N items`; completion renders the summary, caches the
+`size-progress` updates `Calculating… … · N items` in place so the focused Cancel control keeps its
+DOM identity and a real pointer click records `cancel_size_job` for both the inspector and the
+largest panel; completion renders the summary, caches the
 result, updates the card meta and accessible name, and a repeat selection reuses the cache without
 another `tree_sizes` call; `fs-changed` and a trashed file invalidate the cached size and force a
 fresh calculation; the heavy warning keeps **Load all** and adds **Calculate size** with

@@ -11,6 +11,7 @@ import test from "node:test";
 
 import {
   DEFAULT_SORT,
+  SIZE_MAX_DEPTH,
   SIZE_MAX_NODES,
   compareNames,
   compareNodes,
@@ -267,7 +268,7 @@ test("formats size summaries, flags, totals, and percentages", () => {
   );
   assert.deepEqual(formatFlagNotes(info, "en-US"), [
     "2 items unreadable",
-    `stopped at ${formatCount(SIZE_MAX_NODES, "en-US")} items`,
+    `stopped at the ${formatCount(SIZE_MAX_NODES, "en-US")}-item / ${SIZE_MAX_DEPTH}-level limit`,
     "heavy folders skipped",
   ]);
   assert.equal(
