@@ -201,6 +201,9 @@ export function createMinimapController({ panel, canvas, getSnapshot, onJump }) 
       "rgba(142, 142, 147, 0.38)";
     const selectedColor =
       styles.getPropertyValue("--minimap-selected").trim() || accent;
+    const viewportFill =
+      styles.getPropertyValue("--minimap-viewport-fill").trim() ||
+      "rgba(0, 122, 255, 0.12)";
 
     transform = minimapTransform(snapshot.bounds, { width, height });
     lastTransform = { ...transform };
@@ -250,7 +253,7 @@ export function createMinimapController({ panel, canvas, getSnapshot, onJump }) 
       transform,
     );
     lastViewportRect = { ...viewport };
-    context.fillStyle = "rgba(0, 122, 255, 0.1)";
+    context.fillStyle = viewportFill;
     context.strokeStyle = accent;
     context.lineWidth = 1.5;
     const vx = Math.max(0.75, Math.min(width - 0.75, viewport.x));
@@ -348,6 +351,37 @@ export function createMinimapController({ panel, canvas, getSnapshot, onJump }) 
     event.stopPropagation();
   }
 
+  function onKeyDown(event) {
+    if (!snapshot) {
+      snapshot = getSnapshot();
+      if (!snapshot) return;
+    }
+    const stepKeys = {
+      ArrowLeft: [-1, 0],
+      ArrowRight: [1, 0],
+      ArrowUp: [0, -1],
+      ArrowDown: [0, 1],
+    };
+    const direction = stepKeys[event.key];
+    if (!direction) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const scale = snapshot.camera?.scale || 1;
+    const viewport = snapshot.viewport ?? { width: 1, height: 1 };
+    const worldWidth = viewport.width / scale;
+    const worldHeight = viewport.height / scale;
+    const centre = {
+      x: -snapshot.camera.pan.x / scale + worldWidth / 2,
+      y: -snapshot.camera.pan.y / scale + worldHeight / 2,
+    };
+    const target = {
+      x: centre.x + direction[0] * worldWidth * 0.25,
+      y: centre.y + direction[1] * worldHeight * 0.25,
+    };
+    onJump?.(target, { animate: true });
+  }
+
+  canvas?.addEventListener("keydown", onKeyDown);
   panel.addEventListener("pointerdown", onPointerDown);
   panel.addEventListener("pointermove", onPointerMove);
   panel.addEventListener("pointerup", onPointerUp);
@@ -376,6 +410,7 @@ export function createMinimapController({ panel, canvas, getSnapshot, onJump }) 
       panel.removeEventListener("pointerup", onPointerUp);
       panel.removeEventListener("pointercancel", onPointerUp);
       panel.removeEventListener("wheel", onWheel);
+      canvas?.removeEventListener("keydown", onKeyDown);
     },
   };
 }

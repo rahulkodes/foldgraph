@@ -14,6 +14,8 @@ import {
   formatRelativeTime,
   kindLabel,
   plural,
+  truncateMiddle,
+  truncatePath,
 } from "./format.js";
 import {
   formatFooterTotal,
@@ -47,7 +49,6 @@ const CONFLICT_LABELS = {
   invalidName: "Invalid name",
 };
 
-let toastTimer = null;
 
 /** Platform key used for CSS hooks such as the macOS overlay title bar. */
 export function platformKey() {
@@ -246,10 +247,12 @@ export function renderWelcome(options) {
     icon.innerHTML = iconSvg("folder", 16);
     const label = document.createElement("span");
     label.className = "welcome-recent__label";
-    label.textContent = root.name;
+    label.textContent = truncateMiddle(root.name, 28);
+    label.title = root.name;
     const path = document.createElement("span");
     path.className = "welcome-recent__path";
-    path.textContent = root.path;
+    path.textContent = truncatePath(root.path, 42);
+    path.title = root.path;
     const time = document.createElement("span");
     time.className = "welcome-recent__time";
     time.textContent = formatRelativeTime(root.lastOpenedAt);
@@ -395,8 +398,9 @@ export function renderSidebar(options) {
 
       const path = document.createElement("span");
       path.className = "sidebar-footer__path";
-      path.textContent = root.path;
+      path.textContent = truncatePath(root.path, 34);
       path.title = root.path;
+      path.setAttribute("aria-label", root.path);
       footer.appendChild(path);
     }
 
@@ -499,7 +503,7 @@ export function renderInspector(options) {
   iconFor(node.path, image, node.kind === "folder");
   const name = document.createElement("h3");
   name.className = "inspector__name";
-  name.textContent = node.name;
+  name.textContent = truncateMiddle(node.name, 36);
   name.title = node.name;
   const kind = document.createElement("p");
   kind.className = "inspector__kind";
@@ -975,8 +979,84 @@ export function setSearchStatus(text, title = "") {
   status.hidden = !text;
 }
 
+const TOAST_DURATION_MS = 4200;
+const TOAST_MAX_VISIBLE = 3;
+/** @type {{ element: HTMLElement, timer: number }[]} */
+let olderToasts = [];
+/** Current primary toast record; `#toast` always shows the newest message. */
+let currentToast = null;
+
+function buildOlderToast(record, remaining) {
+  const element = makeToastNode(record.message, record.kind);
+  element.classList.add("toast--older");
+  element.dataset.toast = "older";
+  if (record.action) {
+    const actionButton = document.createElement("button");
+    actionButton.type = "button";
+    actionButton.className = "toast__action";
+    actionButton.textContent = record.action.label;
+    actionButton.addEventListener("click", () => {
+      dismissOlderToast(entry);
+      record.action.onClick();
+    });
+    element.append(actionButton);
+  }
+  const entry = { element, timer: 0 };
+  entry.timer = setTimeout(() => dismissOlderToast(entry), remaining);
+  return entry;
+}
+
+function makeToastNode(message, kind) {
+  const node = document.createElement("div");
+  node.className = "toast";
+  if (kind === "error") node.classList.add("toast--error");
+  const text = document.createElement("span");
+  text.className = "toast__text";
+  text.textContent = message;
+  node.append(text);
+  return node;
+}
+
+function dismissOlderToast(entry) {
+  if (!entry) return;
+  clearTimeout(entry.timer);
+  entry.element.remove();
+  olderToasts = olderToasts.filter((candidate) => candidate !== entry);
+}
+
+function trimExtraToasts() {
+  const visibleExtras = olderToasts.filter(
+    (entry) => entry.element.isConnected,
+  );
+  while (visibleExtras.length > TOAST_MAX_VISIBLE - 1) {
+    const oldest = visibleExtras.shift();
+    dismissOlderToast(oldest);
+  }
+  olderToasts = visibleExtras;
+}
+
+function demoteCurrentToast() {
+  if (!currentToast) return;
+  clearTimeout(currentToast.timer);
+  const remaining = Math.max(600, currentToast.expiresAt - Date.now());
+  const record = { ...currentToast };
+  currentToast = null;
+  const stack = document.getElementById("toast-stack");
+  if (!stack) return;
+  const entry = buildOlderToast(record, remaining);
+  // Older notices stack above the newest `#toast` in chronological order
+  // (oldest on top, current at the bottom).
+  const current = document.getElementById("toast");
+  stack.insertBefore(entry.element, current?.parentElement === stack ? current : null);
+  olderToasts.push(entry);
+  trimExtraToasts();
+}
+
 /**
- * Show the bottom toast. A second call replaces the message and timer.
+ * Show a bottom toast. The stack keeps at most three visible notices, each
+ * with its own 4.2 s auto-dismiss timer, an optional action (Undo/Reveal),
+ * and a polite announcement through the shared live region. `#toast` stays the
+ * newest toast so existing callers and tests keep their hooks.
  * @param {string} message
  * @param {{ label: string, onClick: () => void } | null} [action]
  * @param {"info" | "error"} [kind]
@@ -987,9 +1067,13 @@ export function showToast(message, action = null, kind = "info") {
   const actionButton = document.getElementById("toast-action");
   if (!toast || !text || !actionButton) return;
 
+  if (currentToast && !toast.hidden) demoteCurrentToast();
+  clearTimeout(currentToast?.timer);
+
   text.textContent = message;
   toast.classList.toggle("toast--error", kind === "error");
   actionButton.hidden = !action;
+  actionButton.onclick = null;
   if (action) {
     actionButton.textContent = action.label;
     actionButton.onclick = () => {
@@ -998,15 +1082,25 @@ export function showToast(message, action = null, kind = "info") {
     };
   }
   toast.hidden = false;
-  clearTimeout(toastTimer);
-  toastTimer = setTimeout(hideToast, 4200);
+  const timer = setTimeout(() => hideToast(), TOAST_DURATION_MS);
+  currentToast = {
+    message,
+    kind,
+    action,
+    timer,
+    expiresAt: Date.now() + TOAST_DURATION_MS,
+  };
+  announce(String(message ?? ""));
 }
 
-/** Hide the toast. */
+/** Hide the current toast (all older notices keep running their own timers). */
 export function hideToast() {
   const toast = document.getElementById("toast");
   if (toast) toast.hidden = true;
-  clearTimeout(toastTimer);
+  if (currentToast) {
+    clearTimeout(currentToast.timer);
+    currentToast = null;
+  }
 }
 
 /* -------------------------------------------------------------- announcer */
@@ -1281,6 +1375,20 @@ function trapFocus(layer) {
   };
 }
 
+/**
+ * Keep the canvas edge dimming class in sync with whichever modal layer is on
+ * top (palette, sheet, or progress). Purely visual; keyboard handling stays in
+ * each layer's own Escape handler.
+ */
+export function syncOverlayClass() {
+  const app = document.getElementById("app");
+  if (!app) return;
+  const open = ["palette-layer", "sheet-layer", "progress-layer"].some(
+    (id) => document.getElementById(id)?.hidden === false,
+  );
+  app.classList.toggle("has-overlay", open);
+}
+
 function ensureSheetWiring() {
   if (sheetWired) return;
   sheetWired = true;
@@ -1323,6 +1431,7 @@ function openSheet({ title, body, footer = [], dismissible = true, onDismiss }) 
   if (body) bodyElement.appendChild(body);
   footerElement.replaceChildren(...footer);
   layer.hidden = false;
+  syncOverlayClass();
 
   const onKey = (event) => {
     if (event.key === "Escape" && dismissible) {
@@ -1345,6 +1454,7 @@ function openSheet({ title, body, footer = [], dismissible = true, onDismiss }) 
 export function closeSheet() {
   const layer = document.getElementById("sheet-layer");
   if (layer) layer.hidden = true;
+  syncOverlayClass();
   if (!sheetState) return;
   const { onDismiss, onKey, releaseFocus } = sheetState;
   sheetState = null;
@@ -1517,14 +1627,14 @@ export function showPlanSheet({ plan, onHighlight }) {
       paths.className = "plan-row__paths";
       const from = document.createElement("span");
       from.className = "plan-row__path";
-      from.textContent = step.source || "New";
+      from.textContent = step.source ? truncatePath(step.source, 36) : "New";
       from.title = step.source;
       const arrow = document.createElement("span");
       arrow.className = "plan-row__arrow";
       arrow.textContent = "→";
       const to = document.createElement("span");
       to.className = "plan-row__path";
-      to.textContent = step.destination || "Trash";
+      to.textContent = step.destination ? truncatePath(step.destination, 36) : "Trash";
       to.title = step.destination;
       paths.append(from, arrow, to);
       main.appendChild(paths);
@@ -1702,8 +1812,8 @@ export function showJournalSheet({ load }) {
 
       const paths = document.createElement("div");
       paths.className = "journal-row__paths";
-      paths.textContent = `${entry.source || "—"} → ${entry.destination || "Trash"}`;
-      paths.title = paths.textContent;
+      paths.textContent = `${entry.source ? truncatePath(entry.source, 34) : "—"} → ${entry.destination ? truncatePath(entry.destination, 34) : "Trash"}`;
+      paths.title = `${entry.source || "—"} → ${entry.destination || "Trash"}`;
 
       const meta = document.createElement("div");
       meta.className = "journal-row__meta";
@@ -1797,7 +1907,8 @@ export function showMoveToSheet({ folders, exclude, currentDir = null }) {
       name.textContent = folder.name;
       const path = document.createElement("span");
       path.className = "move-to__path";
-      path.textContent = folder.path;
+      path.textContent = truncatePath(folder.path, 38);
+      path.title = folder.path;
       button.append(icon, name, path);
       if (folder.path === currentDir) {
         button.classList.add("is-current");
@@ -1942,6 +2053,72 @@ export function showSettingsSheet({
     10,
     (value) => onChange({ loadBatchSize: value }),
   );
+
+  const densityRow = document.createElement("div");
+  densityRow.className = "settings-row";
+  densityRow.dataset.setting = "density";
+  const densityText = document.createElement("span");
+  densityText.className = "settings-row__text";
+  const densityLabel = document.createElement("span");
+  densityLabel.className = "settings-row__label";
+  densityLabel.id = "settings-density-label";
+  densityLabel.textContent = "Density";
+  const densityNote = document.createElement("span");
+  densityNote.className = "settings-row__note";
+  densityNote.textContent =
+    "Comfortable uses 28 px header and rows; Compact tightens both to 24 px.";
+  densityText.append(densityLabel, densityNote);
+  const densityGroup = document.createElement("div");
+  densityGroup.className = "settings-segmented";
+  densityGroup.setAttribute("role", "radiogroup");
+  densityGroup.setAttribute("aria-labelledby", "settings-density-label");
+  let currentDensity = settings.density === "compact" ? "compact" : "comfortable";
+  const densityButtons = new Map();
+  for (const option of [
+    { value: "comfortable", label: "Comfortable" },
+    { value: "compact", label: "Compact" },
+  ]) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "settings-segment";
+    button.textContent = option.label;
+    button.setAttribute("role", "radio");
+    button.setAttribute("aria-checked", String(option.value === currentDensity));
+    button.tabIndex = option.value === currentDensity ? 0 : -1;
+    if (option.value === currentDensity) button.classList.add("is-active");
+    button.addEventListener("click", async () => {
+      if (option.value === currentDensity) return;
+      const previous = currentDensity;
+      currentDensity = option.value;
+      for (const [value, candidate] of densityButtons) {
+        const active = value === currentDensity;
+        candidate.setAttribute("aria-checked", String(active));
+        candidate.classList.toggle("is-active", active);
+        candidate.tabIndex = active ? 0 : -1;
+      }
+      densityButtons.get(currentDensity)?.focus();
+      const saved = await onChange({ density: option.value });
+      if (saved === false) {
+        currentDensity = previous;
+        for (const [value, candidate] of densityButtons) {
+          const active = value === currentDensity;
+          candidate.setAttribute("aria-checked", String(active));
+          candidate.classList.toggle("is-active", active);
+          candidate.tabIndex = active ? 0 : -1;
+        }
+      }
+    });
+    button.addEventListener("keydown", (event) => {
+      if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+      event.preventDefault();
+      const next = currentDensity === "compact" ? "comfortable" : "compact";
+      densityButtons.get(next)?.click();
+    });
+    densityButtons.set(option.value, button);
+    densityGroup.appendChild(button);
+  }
+  densityRow.append(densityText, densityGroup);
+  view.appendChild(densityRow);
 
   toggle(
     view,
@@ -2215,6 +2392,7 @@ export function openProgress({ plan, onStop }) {
   footer.replaceChildren(stopButton);
 
   layer.hidden = false;
+  syncOverlayClass();
   timer = 0;
   const releaseFocus = trapFocus(layer);
 
@@ -2305,6 +2483,7 @@ export function openProgress({ plan, onStop }) {
     document.removeEventListener("keydown", onKey, true);
     releaseFocus();
     layer.hidden = true;
+    syncOverlayClass();
     list.replaceChildren();
     footer.replaceChildren();
     if (activeProgressClose === close) activeProgressClose = null;

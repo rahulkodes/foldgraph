@@ -101,22 +101,32 @@ export function createDragController({
    * Resolve the folder under a viewport point. A file row wins over the group
    * beneath it: dropping on a file is invalid, never a group drop.
    */
-  function targetAt(clientX, clientY) {
+  function dropSurfaceAt(clientX, clientY) {
     const element = document.elementFromPoint(clientX, clientY);
     if (!element) return null;
 
     const row = element.closest(".file-row");
     if (row) {
       const path = row.dataset.dropPath;
-      if (!path || !isFolder(path)) return null;
-      return { path, element: row };
+      if (!path || !isFolder(path)) {
+        return { path: row.dataset.path ?? null, element: row, invalid: true };
+      }
+      return { path, element: row, invalid: false };
     }
 
     const holder = element.closest("[data-drop-path]");
     if (!holder) return null;
     const path = holder.dataset.dropPath;
-    if (!path || !isFolder(path)) return null;
-    return { path, element: holder };
+    if (!path || !isFolder(path)) {
+      return { path: path ?? null, element: holder, invalid: true };
+    }
+    return { path, element: holder, invalid: false };
+  }
+
+  function targetAt(clientX, clientY) {
+    const surface = dropSurfaceAt(clientX, clientY);
+    if (!surface || surface.invalid) return null;
+    return { path: surface.path, element: surface.element };
   }
 
   function paintTarget(target) {
@@ -131,6 +141,17 @@ export function createDragController({
     if (target?.element?.isConnected) {
       target.element.classList.add("is-drop-target");
     }
+  }
+
+  function paintInvalid(element) {
+    for (const candidate of document.querySelectorAll(".is-drop-invalid")) {
+      candidate.classList.remove("is-drop-invalid");
+    }
+    document.body.classList.toggle(
+      "is-drop-invalid",
+      Boolean(element?.isConnected),
+    );
+    if (element?.isConnected) element.classList.add("is-drop-invalid");
   }
 
   function clearSpringTimer() {
@@ -196,22 +217,33 @@ export function createDragController({
 
   function updateTarget(clientX, clientY) {
     if (!session) return;
-    let target = targetAt(clientX, clientY);
+    const surface = dropSurfaceAt(clientX, clientY);
+    let target =
+      surface && !surface.invalid
+        ? { path: surface.path, element: surface.element }
+        : null;
     let rejected = null;
+    let invalidElement = null;
     if (session.kind === "internal") {
-      if (target && !validateInternal(target.path, session.sources, session.copy)) {
-        if (
+      if (surface && (surface.invalid || (target && !validateInternal(target.path, session.sources, session.copy)))) {
+        const selfOrDescendant =
+          surface.path &&
           session.sources.some(
             (source) =>
-              target.path === source || store.isDescendant(target.path, source),
-          )
-        ) {
-          rejected = target.path;
+              surface.path === source || store.isDescendant(surface.path, source),
+          );
+        if (surface.invalid || selfOrDescendant) {
+          invalidElement = surface.element ?? null;
+          rejected = surface.path ?? "invalid";
         }
         target = null;
       }
+    } else if (surface?.invalid) {
+      invalidElement = surface.element ?? null;
+      rejected = surface.path ?? "invalid";
     }
     session.rejected = rejected;
+    paintInvalid(invalidElement);
     if (
       session.target?.path !== target?.path ||
       session.target?.element !== target?.element
@@ -501,6 +533,7 @@ export function createDragController({
       )) {
         element.classList.remove("is-drop-target");
       }
+      paintInvalid(null);
       markSources([], false);
       document.body.classList.remove("is-dragging");
       viewport.classList.remove("is-dragging");

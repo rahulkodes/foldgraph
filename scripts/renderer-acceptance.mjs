@@ -768,6 +768,7 @@ function installStub({
     minimapVisible: null,
     sortBy: "name",
     sortDir: "asc",
+    density: "comfortable",
     // The main passes simulate a returning user; `?firstRun=1` exercises a
     // fresh profile (coach tips), and `?tipsComplete=1` marks the tips done.
     firstRunComplete: !params.has("firstRun"),
@@ -1802,6 +1803,240 @@ function check(name, ok, detail) {
       detail !== undefined ? ` — ${JSON.stringify(detail)}` : ""
     }`,
   );
+}
+
+/**
+ * RKS-155 design matrix: capture the ten listed surfaces in both light and
+ * dark themes (plus Comfortable and Compact density views) when
+ * DESIGN_MATRIX_DIR is set. Runs once (on the DPR-1 pass) and only writes the
+ * requested directory; nothing is fabricated when the harness is not run.
+ */
+async function captureDesignMatrix(browser, consoleErrors) {
+  const dir = path.resolve(process.env.DESIGN_MATRIX_DIR);
+  fs.mkdirSync(dir, { recursive: true });
+  for (const theme of ["light", "dark"]) {
+    const matrixPage = await browser.newPage({
+      viewport: { width: 1440, height: 900 },
+      deviceScaleFactor: 1,
+    });
+    matrixPage.on("pageerror", (error) =>
+      consoleErrors.push(`matrix[${theme}] pageerror: ${error.message}`),
+    );
+    matrixPage.on("console", (message) => {
+      if (message.type() === "error") {
+        consoleErrors.push(`matrix[${theme}]: ${message.text()}`);
+      }
+    });
+    await matrixPage.addInitScript((themeName) => {
+      try {
+        window.localStorage.setItem("foldgraph.theme", themeName);
+      } catch {
+        // Ignore storage restrictions; the theme still resolves to light.
+      }
+    }, theme);
+    await matrixPage.addInitScript(installStub, { fixture: FIXTURE, ROOT });
+    const shot = async (name) => {
+      await matrixPage.screenshot({
+        path: path.join(dir, `${name}-${theme}.png`),
+      });
+    };
+
+    await matrixPage.goto(
+      `http://127.0.0.1:${port}/index.html?defaults=1`,
+    );
+    await matrixPage.waitForSelector(`.dir-group[data-path="${R}"]`, {
+      timeout: 15000,
+    });
+    await matrixPage.waitForTimeout(500);
+    await shot("density-comfortable");
+
+    // Graph with selection + search.
+    await matrixPage.evaluate((target) => {
+      document.querySelector(`.file-row[data-path="${target}"]`)?.click();
+    }, `${R}/one.txt`);
+    await matrixPage.waitForFunction(
+      (target) => window.foldgraph.state.selected === target,
+      `${R}/one.txt`,
+      { timeout: 4000 },
+    );
+    await matrixPage.fill("#search-input", "txt");
+    await matrixPage.waitForTimeout(700);
+    await shot("graph");
+
+    // Inspector.
+    if (
+      (await matrixPage.evaluate(
+        () => document.getElementById("app")?.dataset.inspector,
+      )) !== "open"
+    ) {
+      await matrixPage.click("#btn-inspector");
+    }
+    await matrixPage.waitForTimeout(350);
+    await shot("inspector");
+    await matrixPage.click("#btn-inspector");
+    await matrixPage.waitForTimeout(150);
+
+    // Minimap.
+    await matrixPage.evaluate(() => {
+      window.__emit("menu-action", { id: "view.toggleMinimap" });
+    });
+    await matrixPage.waitForFunction(
+      () => document.getElementById("minimap")?.hidden === false,
+      undefined,
+      { timeout: 4000 },
+    );
+    await matrixPage.waitForTimeout(300);
+    await shot("minimap");
+
+    // Command palette.
+    await matrixPage.keyboard.press("Meta+k");
+    await matrixPage.waitForFunction(
+      () => document.getElementById("palette-layer")?.hidden === false,
+      undefined,
+      { timeout: 4000 },
+    );
+    await matrixPage.waitForTimeout(250);
+    await shot("palette");
+    await matrixPage.keyboard.press("Escape");
+    await matrixPage.waitForFunction(
+      () => document.getElementById("palette-layer")?.hidden === true,
+      undefined,
+      { timeout: 4000 },
+    );
+
+    // Context menu.
+    await matrixPage
+      .click(`.file-row[data-path="${R}/one.txt"]`, { button: "right" })
+      .catch(async () => {
+        await matrixPage.evaluate((target) => {
+          const element = document.querySelector(
+            `.file-row[data-path="${target}"]`,
+          );
+          const rect = element.getBoundingClientRect();
+          element.dispatchEvent(
+            new MouseEvent("contextmenu", {
+              bubbles: true,
+              cancelable: true,
+              clientX: rect.left + 20,
+              clientY: rect.top + 10,
+            }),
+          );
+        }, `${R}/one.txt`);
+      });
+    await matrixPage.waitForFunction(
+      () => document.getElementById("context-menu")?.hidden === false,
+      undefined,
+      { timeout: 4000 },
+    );
+    await matrixPage.waitForTimeout(200);
+    await shot("context-menu");
+    await matrixPage.keyboard.press("Escape");
+    await matrixPage.waitForTimeout(200);
+
+    // Settings + Compact density.
+    await matrixPage.click("#btn-settings");
+    await matrixPage.waitForFunction(
+      () =>
+        document.getElementById("sheet-layer")?.hidden === false &&
+        document.getElementById("sheet-title")?.textContent === "Settings",
+      undefined,
+      { timeout: 4000 },
+    );
+    await matrixPage.waitForTimeout(200);
+    await shot("settings");
+    await matrixPage.click('.settings-segment:has-text("Compact")');
+    await matrixPage.waitForFunction(
+      () => window.foldgraph.state.settings.density === "compact",
+      undefined,
+      { timeout: 4000 },
+    );
+    await matrixPage.waitForTimeout(250);
+    await matrixPage.click('#sheet-footer button:has-text("Close")');
+    await matrixPage.waitForFunction(
+      () => document.getElementById("sheet-layer")?.hidden === true,
+      undefined,
+      { timeout: 4000 },
+    );
+    await matrixPage.waitForTimeout(300);
+    await shot("density-compact");
+
+    // Journal.
+    await matrixPage.click("#btn-journal");
+    await matrixPage.waitForFunction(
+      () =>
+        document.getElementById("sheet-layer")?.hidden === false &&
+        document.getElementById("sheet-title")?.textContent === "Journal",
+      undefined,
+      { timeout: 4000 },
+    );
+    await matrixPage.waitForTimeout(350);
+    await shot("journal");
+    await matrixPage.keyboard.press("Escape");
+    await matrixPage.waitForFunction(
+      () => document.getElementById("sheet-layer")?.hidden === true,
+      undefined,
+      { timeout: 4000 },
+    );
+
+    // Empty state (Archive is an empty folder).
+    await matrixPage.evaluate((target) => {
+      document.querySelector(`.file-row[data-path="${target}"]`)?.click();
+    }, `${R}/Archive`);
+    await matrixPage
+      .waitForSelector(`.dir-group[data-path="${R}/Archive"] .group-note--empty`, {
+        timeout: 4000,
+      })
+      .catch(() => {});
+    await matrixPage.waitForTimeout(350);
+    await shot("empty-state");
+
+    // Plan sheet from a conflicting internal move.
+    await matrixPage.evaluate(() => window.foldgraph.store.clearSelection());
+    await matrixPage.waitForTimeout(420);
+    await matrixPage.click(`.file-row[data-path="${R}/Conflict.txt"]`);
+    await matrixPage.waitForTimeout(450);
+    const workHeader = await matrixPage
+      .locator(`.dir-group[data-path="${R}/Work"] .dir-group__header`)
+      .boundingBox();
+    const conflictRow = await matrixPage
+      .locator(`.file-row[data-path="${R}/Conflict.txt"]`)
+      .first()
+      .boundingBox();
+    if (workHeader && conflictRow) {
+      await matrixPage.mouse.move(
+        conflictRow.x + conflictRow.width / 2,
+        conflictRow.y + conflictRow.height / 2,
+      );
+      await matrixPage.mouse.down();
+      await matrixPage.mouse.move(
+        conflictRow.x + conflictRow.width / 2 + 12,
+        conflictRow.y + conflictRow.height / 2 + 12,
+        { steps: 3 },
+      );
+      await matrixPage.mouse.move(
+        workHeader.x + workHeader.width / 2,
+        workHeader.y + workHeader.height / 2,
+        { steps: 8 },
+      );
+      await matrixPage.mouse.up();
+      await matrixPage
+        .waitForSelector(".plan-row", { timeout: 5000 })
+        .catch(() => {});
+      await matrixPage.waitForTimeout(350);
+    }
+    await shot("plan-sheet");
+
+    // First-run Welcome surface.
+    await matrixPage.goto(
+      `http://127.0.0.1:${port}/index.html?welcome=1&firstRun=1`,
+    );
+    await matrixPage.waitForSelector("#welcome", { timeout: 8000 });
+    await matrixPage.waitForTimeout(350);
+    await shot("first-run");
+
+    await matrixPage.close();
+  }
+  console.log(`Design matrix screenshots written to ${dir}`);
 }
 
 async function runPass(deviceScaleFactor) {
@@ -3633,6 +3868,9 @@ async function runPass(deviceScaleFactor) {
       hasIcon: Boolean(button?.querySelector(".welcome-recent__icon svg")),
       name: button?.querySelector(".welcome-recent__label")?.textContent ?? "",
       pathText: button?.querySelector(".welcome-recent__path")?.textContent ?? "",
+      pathTitle:
+        button?.querySelector(".welcome-recent__path")?.getAttribute("title") ??
+        "",
       time: button?.querySelector(".welcome-recent__time")?.textContent ?? "",
       bulletsHidden: document.getElementById("welcome-bullets")?.hidden,
       activePath:
@@ -3648,7 +3886,9 @@ async function runPass(deviceScaleFactor) {
       welcomeAfterClose.paths[0] === SP &&
       welcomeAfterClose.hasIcon === true &&
       welcomeAfterClose.name === "FoldGraph Sample" &&
-      welcomeAfterClose.pathText === SP &&
+      welcomeAfterClose.pathTitle === SP &&
+      welcomeAfterClose.pathText.length > 0 &&
+      welcomeAfterClose.pathText.length <= SP.length &&
       welcomeAfterClose.time.length > 0 &&
       welcomeAfterClose.bulletsHidden === true &&
       welcomeAfterClose.activePath === SP &&
@@ -10232,6 +10472,542 @@ async function runPass(deviceScaleFactor) {
   }
 
   await navPage.close();
+
+  // RKS-155: design tokens, density, ARIA/focus, toast stack, motion audit.
+  const designPage = await browser.newPage({
+    viewport: { width: 1600, height: 1000 },
+    deviceScaleFactor,
+  });
+  designPage.on("console", (message) => {
+    if (message.type() === "error") consoleErrors.push(message.text());
+  });
+  designPage.on("pageerror", (error) =>
+    consoleErrors.push(`design pageerror: ${error.message}`),
+  );
+  await designPage.addInitScript(installStub, { fixture: FIXTURE, ROOT });
+  const designUrl = `http://127.0.0.1:${port}/index.html?defaults=1&persistSettings=1`;
+  await designPage.goto(designUrl);
+  await designPage.waitForSelector(`.dir-group[data-path="${R}"]`, {
+    timeout: 15000,
+  });
+  await designPage.waitForTimeout(450);
+  await designPage.evaluate((path) => {
+    document.querySelector(`.file-row[data-path="${path}"]`)?.click();
+  }, `${R}/one.txt`);
+  await designPage.waitForFunction(
+    (path) => window.foldgraph.state.selected === path,
+    `${R}/one.txt`,
+    { timeout: 5000 },
+  );
+  await designPage.waitForTimeout(450);
+
+  const designInitial = await designPage.evaluate((root) => {
+    const card = document.querySelector(`.dir-group[data-path="${root}"]`);
+    const header = card?.querySelector(".dir-group__header");
+    const row = card?.querySelector(".file-row");
+    const selectedRow = document.querySelector(`.file-row[data-path="${root}/one.txt"]`);
+    const folderRow = card?.querySelector(".file-row.is-folder");
+    const shortcutsFor = (id) =>
+      document.getElementById(id)?.getAttribute("aria-keyshortcuts") ?? "";
+    return {
+      density: document.documentElement.dataset.density,
+      cardRole: card?.getAttribute("role"),
+      cardLabel: card?.getAttribute("aria-label") ?? "",
+      headerHeight: header?.offsetHeight ?? 0,
+      rowHeight: row?.offsetHeight ?? 0,
+      headerExpanded: header?.getAttribute("aria-expanded"),
+      headerSelected: header?.getAttribute("aria-selected"),
+      rowSelected: selectedRow?.getAttribute("aria-selected"),
+      folderRowExpanded: folderRow?.getAttribute("aria-expanded"),
+      undoKeys: shortcutsFor("btn-undo"),
+      fitKeys: shortcutsFor("btn-fit"),
+      settingsKeys: shortcutsFor("btn-settings"),
+      searchKeys: shortcutsFor("search-input"),
+      viewMapKeys: shortcutsFor("btn-minimap-toggle"),
+      announcerLive: document.getElementById("announcer")?.getAttribute("aria-live"),
+      loadLabelRole: document.getElementById("load-depth-label")?.getAttribute("role"),
+      loadLabelLive: document.getElementById("load-depth-label")?.getAttribute("aria-live"),
+      toastStackRole: document.getElementById("toast-stack")?.getAttribute("role"),
+      searchStatusRole: document.getElementById("search-status")?.getAttribute("role"),
+    };
+  }, R);
+  check(
+    `${prefix}: RKS-155 cards are named groups, rows expose aria-selected/aria-expanded, toolbar exposes aria-keyshortcuts`,
+    designInitial.density === "comfortable" &&
+      designInitial.cardRole === "group" &&
+      designInitial.cardLabel.startsWith("fixture, ") &&
+      designInitial.cardLabel.endsWith(" items") &&
+      designInitial.headerExpanded === "true" &&
+      designInitial.headerSelected === "false" &&
+      designInitial.rowSelected === "true" &&
+      (designInitial.folderRowExpanded === "true" ||
+        designInitial.folderRowExpanded === "false") &&
+      /(Meta|Control)\+Z$/.test(designInitial.undoKeys) &&
+      /(Meta|Control)\+0$/.test(designInitial.fitKeys) &&
+      /(Meta|Control)\+,$/.test(designInitial.settingsKeys) &&
+      /(Meta|Control)\+F$/.test(designInitial.searchKeys) &&
+      /(Meta|Control)\+Shift\+M$/.test(designInitial.viewMapKeys) &&
+      designInitial.announcerLive === "polite" &&
+      designInitial.loadLabelRole === "status" &&
+      designInitial.loadLabelLive === "polite" &&
+      designInitial.toastStackRole === "region" &&
+      designInitial.searchStatusRole === "status",
+    designInitial,
+  );
+
+  // Focus ring: 2 px accent ring with 2 px offset via :focus-visible only.
+  await designPage.evaluate(() => document.activeElement?.blur?.());
+  await designPage.keyboard.press("Tab");
+  const buttonFocus = await designPage.evaluate(() => {
+    const element = document.activeElement;
+    if (!(element instanceof HTMLElement)) return null;
+    if (!element.closest(".toolbar")) {
+      document.getElementById("btn-undo")?.focus();
+    }
+    const target = document.activeElement;
+    const style = getComputedStyle(target);
+    return {
+      id: target.id,
+      matches: target.matches(":focus-visible"),
+      outlineStyle: style.outlineStyle,
+      outlineWidth: style.outlineWidth,
+      outlineOffset: style.outlineOffset,
+      outlineColor: style.outlineColor,
+    };
+  });
+  await designPage.evaluate((root) => {
+    document
+      .querySelector(`.dir-group[data-path="${root}"] .dir-group__header`)
+      ?.focus();
+  }, R);
+  let rowFocused = false;
+  for (let step = 0; step < 8 && !rowFocused; step += 1) {
+    await designPage.keyboard.press("ArrowDown");
+    rowFocused = await designPage.evaluate(
+      () => document.activeElement?.classList?.contains("file-row") ?? false,
+    );
+  }
+  const rowFocus = await designPage.evaluate((root) => {
+    const row = document.activeElement;
+    const rowStyle = getComputedStyle(row);
+    const result = {
+      rowFocused: row?.classList?.contains("file-row") ?? false,
+      rowVisible: row?.matches?.(":focus-visible") ?? false,
+      rowOutline: rowStyle.outlineWidth,
+      rowOffset: rowStyle.outlineOffset,
+      rowColor: rowStyle.outlineColor,
+    };
+    const header = document.querySelector(
+      ` .dir-group[data-path="${root}"] .dir-group__header`.trim(),
+    );
+    header?.focus();
+    const headerStyle = getComputedStyle(header);
+    const card = document.querySelector(`.dir-group[data-path="${root}"]`);
+    const cardStyle = getComputedStyle(card);
+    return {
+      ...result,
+      headerVisible: header?.matches?.(":focus-visible") ?? false,
+      headerOutline: headerStyle.outlineWidth,
+      headerOffset: headerStyle.outlineOffset,
+      cardOutline: cardStyle.outlineWidth,
+      cardOffset: cardStyle.outlineOffset,
+    };
+  }, R);
+  check(
+    `${prefix}: RKS-155 focus-visible ring is a 2 px accent ring with 2 px offset on toolbar, rows and cards`,
+    buttonFocus?.matches === true &&
+      buttonFocus.outlineStyle === "solid" &&
+      buttonFocus.outlineWidth === "2px" &&
+      buttonFocus.outlineOffset === "2px" &&
+      rowFocus.rowFocused === true &&
+      rowFocus.rowVisible === true &&
+      rowFocus.rowOutline === "2px" &&
+      rowFocus.rowOffset === "2px" &&
+      rowFocus.headerVisible === true &&
+      rowFocus.headerOutline === "2px" &&
+      rowFocus.headerOffset === "-2px" &&
+      rowFocus.cardOutline === "2px" &&
+      rowFocus.cardOffset === "2px",
+    { buttonFocus, rowFocus },
+  );
+
+  // Density: settings sheet has Comfortable/Compact, applies live, persists.
+  await designPage.evaluate((path) => {
+    document.querySelector(`.file-row[data-path="${path}"]`)?.click();
+  }, `${R}/one.txt`);
+  await designPage.waitForFunction(
+    (path) => window.foldgraph.state.selected === path,
+    `${R}/one.txt`,
+    { timeout: 4000 },
+  );
+  await designPage.waitForTimeout(150);
+  await designPage.click("#btn-settings");
+  await designPage.waitForFunction(
+    () =>
+      document.getElementById("sheet-layer")?.hidden === false &&
+      document.getElementById("sheet-title")?.textContent === "Settings",
+    undefined,
+    { timeout: 5000 },
+  );
+  const densityControls = await designPage.evaluate(() => ({
+    group: document.querySelector(".settings-segmented")?.getAttribute("role"),
+    radios: [...document.querySelectorAll(".settings-segment")].map((button) => ({
+      label: button.textContent,
+      role: button.getAttribute("role"),
+      checked: button.getAttribute("aria-checked"),
+    })),
+  }));
+  await designPage.click('.settings-segment:has-text("Compact")');
+  await designPage.waitForFunction(
+    () => window.foldgraph.state.settings.density === "compact",
+    undefined,
+    { timeout: 5000 },
+  );
+  await designPage.waitForTimeout(250);
+  const compactView = await designPage.evaluate((root) => {
+    const card = document.querySelector(`.dir-group[data-path="${root}"]`);
+    const header = card?.querySelector(".dir-group__header");
+    const row = card?.querySelector(".file-row");
+    return {
+      htmlDensity: document.documentElement.dataset.density,
+      headerHeight: header?.offsetHeight ?? 0,
+      rowHeight: row?.offsetHeight ?? 0,
+      selected: window.foldgraph.state.selected,
+      updateCall: window.__TAURI_CALLS__.invoke.includes("update_settings"),
+      setting: window.foldgraph.state.settings.density,
+    };
+  }, R);
+  await designPage.keyboard.press("Escape");
+  await designPage.waitForFunction(
+    () => document.getElementById("sheet-layer")?.hidden === true,
+    undefined,
+    { timeout: 5000 },
+  );
+  const focusAfterSheet = await designPage.evaluate(
+    () => document.activeElement?.id ?? "",
+  );
+  check(
+    `${prefix}: RKS-155 Density control switches Comfortable to Compact (24 px rows/header), preserves selection, persists and restores focus`,
+    densityControls.group === "radiogroup" &&
+      densityControls.radios.length === 2 &&
+      densityControls.radios[0].label === "Comfortable" &&
+      densityControls.radios[0].checked === "true" &&
+      densityControls.radios[1].label === "Compact" &&
+      compactView.htmlDensity === "compact" &&
+      compactView.headerHeight === 24 &&
+      compactView.rowHeight === 24 &&
+      compactView.selected === `${R}/one.txt` &&
+      compactView.setting === "compact" &&
+      compactView.updateCall === true &&
+      focusAfterSheet === "btn-settings",
+    { densityControls, compactView, focusAfterSheet },
+  );
+
+  // Reload keeps the persisted density in the stub + localStorage.
+  await designPage.reload();
+  await designPage.waitForSelector(`.dir-group[data-path="${R}"]`, {
+    timeout: 15000,
+  });
+  await designPage.waitForTimeout(350);
+  const persistedDensity = await designPage.evaluate((root) => ({
+    setting: window.foldgraph.state.settings.density,
+    html: document.documentElement.dataset.density,
+    headerHeight:
+      document
+        .querySelector(`.dir-group[data-path="${root}"] .dir-group__header`)
+        ?.offsetHeight ?? 0,
+    rowHeight:
+      document
+        .querySelector(`.dir-group[data-path="${root}"] .file-row`)
+        ?.offsetHeight ?? 0,
+  }), R);
+  check(
+    `${prefix}: RKS-155 Compact density persists across reload`,
+    persistedDensity.setting === "compact" &&
+      persistedDensity.html === "compact" &&
+      persistedDensity.headerHeight === 24 &&
+      persistedDensity.rowHeight === 24,
+    persistedDensity,
+  );
+
+  // Invalid drop target feedback: dragging a row over itself shows the
+  // distinct invalid state (dashed error ring + no-entry cursor) and clears.
+  await designPage.evaluate((root) => {
+    document.querySelector(`.file-row[data-path="${root}/Work"]`)?.click();
+  }, R);
+  await designPage.waitForTimeout(450);
+  const workRow = await designPage
+    .locator(`.file-row[data-path="${R}/Work"]`)
+    .boundingBox();
+  let invalidDrop = null;
+  if (workRow) {
+    await designPage.mouse.move(
+      workRow.x + workRow.width / 2,
+      workRow.y + workRow.height / 2,
+    );
+    await designPage.mouse.down();
+    await designPage.mouse.move(
+      workRow.x + workRow.width / 2 + 12,
+      workRow.y + workRow.height / 2 + 12,
+      { steps: 3 },
+    );
+    await designPage.mouse.move(
+      workRow.x + workRow.width / 2,
+      workRow.y + workRow.height / 2,
+      { steps: 4 },
+    );
+    invalidDrop = await designPage.evaluate((root) => {
+      const invalid = document.querySelector(
+        ".file-row.is-drop-invalid, .dir-group.is-drop-invalid, .breadcrumb__link.is-drop-invalid, .sidebar-item.is-drop-invalid",
+      );
+      const style = invalid ? getComputedStyle(invalid) : null;
+      return {
+        present: Boolean(invalid),
+        path: invalid?.getAttribute("data-path") ?? null,
+        bodyCursor: document.body.classList.contains("is-drop-invalid"),
+        outlineStyle: style?.outlineStyle ?? null,
+        cursor: style?.cursor ?? null,
+      };
+    }, R);
+    await designPage.mouse.up();
+    await designPage.waitForTimeout(120);
+  }
+  const invalidCleared = await designPage.evaluate(
+    () =>
+      !document.querySelector(".is-drop-invalid") &&
+      !document.body.classList.contains("is-drop-invalid"),
+  );
+  check(
+    `${prefix}: RKS-155 invalid drop targets get a dashed error ring and no-entry cursor, then clear`,
+    invalidDrop?.present === true &&
+      invalidDrop.bodyCursor === true &&
+      invalidDrop.outlineStyle === "dashed" &&
+      invalidDrop.cursor === "not-allowed" &&
+      invalidCleared === true,
+    { invalidDrop, invalidCleared },
+  );
+
+  // Toast stack: max 3, newest in #toast, action button, auto-dismiss, live region.
+  const toastState = await designPage.evaluate(async () => {
+    const ui = window.foldgraph.ui;
+    let acted = 0;
+    ui.showToast("Toast one");
+    ui.showToast("Toast two");
+    ui.showToast("Toast three");
+    ui.showToast("Toast four", { label: "Undo", onClick: () => { acted += 1; } });
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    const visible = [...document.querySelectorAll(".toast")].filter(
+      (element) => element.isConnected && !element.hidden,
+    );
+    const stack = document.getElementById("toast-stack");
+    const stackRect = stack.getBoundingClientRect();
+    const action = document.getElementById("toast-action");
+    const result = {
+      visibleCount: visible.length,
+      texts: visible.map((element) => element.querySelector(".toast__text")?.textContent),
+      newest: document.getElementById("toast-text")?.textContent,
+      actionLabel: action?.textContent,
+      actionHiddenBefore: action?.hidden,
+      announcer: document.getElementById("announcer")?.textContent ?? "",
+      bottomGap: Math.round(window.innerHeight - stackRect.bottom),
+    };
+    action?.click();
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    result.acted = acted;
+    result.toastHiddenAfterAction = document.getElementById("toast")?.hidden;
+    return result;
+  });
+  await designPage.waitForTimeout(4400);
+  const toastAfterDismiss = await designPage.evaluate(
+    () =>
+      [...document.querySelectorAll(".toast")].filter(
+        (element) => element.isConnected && !element.hidden,
+      ).length,
+  );
+  check(
+    `${prefix}: RKS-155 toasts cap at 3, expose Undo, announce politely, sit above the safe frame and auto-dismiss`,
+    toastState.visibleCount === 3 &&
+      toastState.texts.includes("Toast two") &&
+      toastState.texts.includes("Toast three") &&
+      toastState.newest === "Toast four" &&
+      toastState.actionLabel === "Undo" &&
+      toastState.actionHiddenBefore === false &&
+      toastState.acted === 1 &&
+      toastState.toastHiddenAfterAction === true &&
+      toastState.announcer.includes("Toast four") &&
+      toastState.bottomGap >= 24 &&
+      toastAfterDismiss === 0,
+    { toastState, toastAfterDismiss },
+  );
+
+  // Minimap keyboard path + focus ring + camera jump.
+  await designPage.evaluate(() => {
+    window.__emit("menu-action", { id: "view.toggleMinimap" });
+  });
+  await designPage.waitForFunction(
+    () => document.getElementById("minimap")?.hidden === false,
+    undefined,
+    { timeout: 4000 },
+  );
+  await designPage.evaluate(() =>
+    document.getElementById("btn-minimap-toggle")?.focus(),
+  );
+  await designPage.keyboard.press("Tab");
+  const minimapBefore = await designPage.evaluate(() => {
+    const canvas = document.getElementById("minimap-canvas");
+    const wrapper = getComputedStyle(document.getElementById("minimap"));
+    return {
+      focused: document.activeElement?.id,
+      canvasMatches: canvas?.matches?.(":focus-visible") ?? false,
+      wrapperOutline: wrapper.outlineWidth,
+      wrapperOffset: wrapper.outlineOffset,
+      pan: { ...window.foldgraph.graph.getCamera().pan },
+    };
+  });
+  await designPage.keyboard.press("ArrowRight");
+  await designPage.waitForTimeout(300);
+  const minimapAfter = await designPage.evaluate(() => ({
+    pan: { ...window.foldgraph.graph.getCamera().pan },
+  }));
+  check(
+    `${prefix}: RKS-155 minimap canvas is keyboard focusable with a 2 px ring and arrow keys move the camera`,
+    minimapBefore.focused === "minimap-canvas" &&
+      minimapBefore.canvasMatches === true &&
+      minimapBefore.wrapperOutline === "2px" &&
+      minimapBefore.wrapperOffset === "2px" &&
+      Math.abs(minimapAfter.pan.x - minimapBefore.pan.x) > 1,
+    { minimapBefore, minimapAfter },
+  );
+
+  // Palette focus trap/restore and Escape closing only the topmost layer.
+  await designPage.evaluate(() => {
+    window.foldgraph.store.clearSelection();
+    document.getElementById("btn-sidebar")?.focus();
+  });
+  await designPage.waitForTimeout(220);
+  await designPage.keyboard.press("Meta+k");
+  await designPage.waitForFunction(
+    () => document.getElementById("palette-layer")?.hidden === false,
+    undefined,
+    { timeout: 4000 },
+  );
+  await designPage.waitForTimeout(260);
+  const paletteFocus = await designPage.evaluate(() => {
+    const input = document.getElementById("palette-input");
+    const style = getComputedStyle(input);
+    const edgeOpacities = [...document.querySelectorAll(".edge")].map((edge) =>
+      Number(getComputedStyle(edge).opacity),
+    );
+    return {
+      focused: document.activeElement?.id,
+      outlineWidth: style.outlineWidth,
+      edgeDim: edgeOpacities.length ? Math.max(...edgeOpacities) : 1,
+      overlayClass: document
+        .getElementById("app")
+        ?.classList.contains("has-overlay"),
+    };
+  });
+  await designPage.keyboard.press("Escape");
+  await designPage.waitForFunction(
+    () => document.getElementById("palette-layer")?.hidden === true,
+    undefined,
+    { timeout: 4000 },
+  );
+  const paletteRestored = await designPage.evaluate(
+    () => document.activeElement?.id ?? "",
+  );
+  check(
+    `${prefix}: RKS-155 palette traps focus with a visible ring, dims edges, and Escape restores the opener`,
+    paletteFocus.focused === "palette-input" &&
+      paletteFocus.outlineWidth === "2px" &&
+      Number(paletteFocus.edgeDim) <= 0.86 &&
+      paletteFocus.overlayClass === true &&
+      paletteRestored === "btn-sidebar",
+    { paletteFocus, paletteRestored },
+  );
+
+  // Animations off and prefers-reduced-motion: no camera tween, CSS motion off.
+  await designPage.click("#btn-settings");
+  await designPage.waitForFunction(
+    () => document.getElementById("sheet-layer")?.hidden === false,
+    undefined,
+    { timeout: 4000 },
+  );
+  await designPage.evaluate(() => {
+    const rows = [...document.querySelectorAll(".settings-row")];
+    const row = rows.find(
+      (candidate) =>
+        candidate.querySelector(".settings-row__label")?.textContent ===
+        "Animate the graph",
+    );
+    row?.querySelector("input.settings-toggle")?.click();
+  });
+  await designPage.waitForFunction(
+    () => window.foldgraph.state.settings.animations === false,
+    undefined,
+    { timeout: 4000 },
+  );
+  await designPage.keyboard.press("Escape");
+  await designPage.waitForTimeout(120);
+  const designMotionOff = await designPage.evaluate(() => {
+    const world = document.getElementById("world");
+    const before = world.style.transform;
+    window.foldgraph.graph.centerOnWorldPoint({ x: 50000, y: 50000 }, { animate: true });
+    const immediate = world.style.transform;
+    window.foldgraph.ui.showToast("Motion off");
+    const toast = document.getElementById("toast");
+    const palette = document.getElementById("palette");
+    const card = document.querySelector(".dir-group");
+    return {
+      html: document.documentElement.dataset.animations,
+      cameraJumped: immediate !== before,
+      cameraAnimating: world.classList.contains("is-camera-animating"),
+      worldTransition: getComputedStyle(world).transitionDuration,
+      toastAnimation: getComputedStyle(toast).animationName,
+      paletteTransition: getComputedStyle(palette).transitionDuration,
+      cardTransition: getComputedStyle(card).transitionDuration,
+      edgeTransition: getComputedStyle(document.querySelector(".edge")).transitionDuration,
+    };
+  });
+  await designPage.emulateMedia({ reducedMotion: "reduce" });
+  const designReducedMotion = await designPage.evaluate(() => {
+    const world = document.getElementById("world");
+    const before = world.style.transform;
+    window.foldgraph.graph.centerOnWorldPoint({ x: -50000, y: -50000 }, { animate: true });
+    const immediate = world.style.transform;
+    window.foldgraph.ui.showToast("Reduced motion");
+    const toast = document.querySelector(".toast:not([hidden])");
+    const palette = document.getElementById("palette");
+    return {
+      cameraJumped: immediate !== before,
+      cameraAnimating: world.classList.contains("is-camera-animating"),
+      toastAnimation: toast ? getComputedStyle(toast).animationName : "none",
+      paletteTransition: getComputedStyle(palette).transitionDuration,
+    };
+  });
+  await designPage.emulateMedia({ reducedMotion: "no-preference" });
+  check(
+    `${prefix}: RKS-153/RKS-155 animations off and reduced motion disable camera tween plus card/edge/toast/sheet motion`,
+    designMotionOff.html === "off" &&
+      designMotionOff.cameraJumped === true &&
+      designMotionOff.cameraAnimating === false &&
+      parseFloat(designMotionOff.worldTransition) <= 0.001 &&
+      designMotionOff.toastAnimation === "none" &&
+      designMotionOff.paletteTransition === "0s" &&
+      parseFloat(designMotionOff.cardTransition) <= 0.001 &&
+      parseFloat(designMotionOff.edgeTransition) <= 0.001 &&
+      designReducedMotion.cameraJumped === true &&
+      designReducedMotion.cameraAnimating === false &&
+      designReducedMotion.toastAnimation === "none" &&
+      designReducedMotion.paletteTransition === "0s",
+    { motionOff: designMotionOff, reducedMotion: designReducedMotion },
+  );
+
+  await designPage.close();
+
+  if (process.env.DESIGN_MATRIX_DIR && deviceScaleFactor === 1) {
+    await captureDesignMatrix(browser, consoleErrors);
+  }
 
   check(`${prefix}: no console errors`, consoleErrors.length === 0, consoleErrors);
 

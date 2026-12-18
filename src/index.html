@@ -29,7 +29,7 @@
 
         <div class="toolbar__right">
           <button type="button" id="btn-open" class="pill pill--labeled" title="Open Folder">
-            <span data-icon="folder-open" data-icon-size="15"></span>
+            <span data-icon="folder-open" data-icon-size="14"></span>
             <span>Open Folder</span>
           </button>
 
@@ -42,7 +42,7 @@
               title="Undo (⌘Z)"
               disabled
               data-icon="undo"
-              data-icon-size="15"
+              data-icon-size="14"
             ></button>
             <span class="segmented__divider" aria-hidden="true"></span>
             <button
@@ -53,7 +53,7 @@
               title="Redo (⇧⌘Z)"
               disabled
               data-icon="redo"
-              data-icon-size="15"
+              data-icon-size="14"
             ></button>
           </div>
 
@@ -77,7 +77,7 @@
               aria-pressed="false"
               title="Show files"
               data-icon="file"
-              data-icon-size="15"
+              data-icon-size="14"
             ></button>
             <span class="segmented__divider" aria-hidden="true"></span>
             <button
@@ -88,7 +88,7 @@
               aria-pressed="false"
               title="Show hidden items"
               data-icon="eye-off"
-              data-icon-size="15"
+              data-icon-size="14"
             ></button>
           </div>
 
@@ -217,11 +217,11 @@
             </p>
             <div class="welcome__actions">
               <button type="button" id="btn-open-welcome" class="button button--primary">
-                <span data-icon="folder-open" data-icon-size="15"></span>
+                <span data-icon="folder-open" data-icon-size="14"></span>
                 <span>Open Folder…</span>
               </button>
               <button type="button" id="btn-sample-welcome" class="button button--secondary">
-                <span data-icon="map" data-icon-size="15"></span>
+                <span data-icon="map" data-icon-size="14"></span>
                 <span>Try a sample workspace</span>
               </button>
             </div>
@@ -263,7 +263,7 @@
                 aria-label="Dismiss tips"
                 title="Dismiss tips"
               >
-                <span data-icon="close" data-icon-size="13"></span>
+                <span data-icon="close" data-icon-size="14"></span>
               </button>
             </div>
           </div>
@@ -293,7 +293,7 @@
           </section>
 
           <div class="load-hud" id="load-hud" aria-label="Loading depth" hidden>
-            <span class="load-hud__label" id="load-depth-label">Loaded 0 levels</span>
+            <span class="load-hud__label" id="load-depth-label" role="status" aria-live="polite">Loaded 0 levels</span>
             <button
               type="button"
               id="btn-load-more"
@@ -317,7 +317,7 @@
               aria-label="Zoom Out"
               title="Zoom Out"
               data-icon="minus"
-              data-icon-size="15"
+              data-icon-size="14"
             ></button>
             <span class="zoom-hud__label" id="zoom-label">100%</span>
             <button
@@ -327,7 +327,7 @@
               aria-label="Zoom In"
               title="Zoom In"
               data-icon="plus"
-              data-icon-size="15"
+              data-icon-size="14"
             ></button>
             <span class="zoom-hud__divider" aria-hidden="true"></span>
             <button type="button" id="btn-fit" class="pill pill--labeled pill--small" title="Fit to View (⌘0)">
@@ -366,7 +366,7 @@
               aria-pressed="false"
               title="Show minimap (⇧⌘M)"
               data-icon="map"
-              data-icon-size="15"
+              data-icon-size="14"
             ></button>
             <div class="minimap" id="minimap" hidden>
               <canvas
@@ -374,16 +374,23 @@
                 class="minimap__canvas"
                 width="168"
                 height="108"
-                role="img"
-                aria-label="Graph minimap. Click or drag to move the view."
+                tabindex="0"
+                role="application"
+                aria-label="Graph minimap. Click, drag, or use the arrow keys to move the view."
               ></canvas>
             </div>
           </div>
         </main>
 
-        <aside class="inspector" id="inspector" aria-label="File Inspector" hidden>
+        <aside
+          class="inspector"
+          id="inspector"
+          aria-label="File Inspector"
+          aria-labelledby="inspector-title"
+          hidden
+        >
           <div class="inspector__header">
-            <span class="inspector__title">Inspector</span>
+            <h2 class="inspector__title" id="inspector-title">Inspector</h2>
             <button
               type="button"
               id="btn-close-inspector"
@@ -391,7 +398,7 @@
               aria-label="Close Inspector"
               title="Close Inspector"
               data-icon="close"
-              data-icon-size="15"
+              data-icon-size="14"
             ></button>
           </div>
           <div class="inspector__body" id="inspector-body"></div>
@@ -412,9 +419,16 @@
         </aside>
       </div>
 
-      <div class="toast" id="toast" role="status" hidden>
-        <span class="toast__text" id="toast-text"></span>
-        <button type="button" class="toast__action" id="toast-action" hidden></button>
+      <div
+        class="toast-stack"
+        id="toast-stack"
+        role="region"
+        aria-label="Notifications"
+      >
+        <div class="toast" id="toast" hidden>
+          <span class="toast__text" id="toast-text"></span>
+          <button type="button" class="toast__action" id="toast-action" hidden></button>
+        </div>
       </div>
 
       <div
@@ -442,7 +456,7 @@
         aria-label="Command palette"
       >
         <div class="palette__input-row">
-          <span class="palette__search-icon" data-icon="search" data-icon-size="15"></span>
+          <span class="palette__search-icon" data-icon="search" data-icon-size="14"></span>
           <input
             id="palette-input"
             class="palette__input"
@@ -484,7 +498,7 @@
             aria-label="Close"
             title="Close"
             data-icon="close"
-            data-icon-size="15"
+            data-icon-size="14"
           ></button>
         </header>
         <div class="sheet__body" id="sheet-body"></div>

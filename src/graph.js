@@ -8,7 +8,12 @@
  */
 
 import { fallbackIconUrl, iconSvg } from "./icons.js";
-import { formatBytes, friendlyError, isPermissionError } from "./format.js";
+import {
+  formatBytes,
+  friendlyError,
+  isPermissionError,
+  truncateMiddle,
+} from "./format.js";
 import { formatCardSize, formatCardSizeLabel } from "./insight.js";
 
 /* ---------------------------------------------------------- layout tokens */
@@ -22,6 +27,45 @@ export const GROUP_PADDING = 8;
 export const SIBLING_GAP = 16;
 export const ROW_INSET = 8;
 export const MIN_CARD_CLEARANCE = 16;
+
+/**
+ * Density preference (RKS-155): Comfortable keeps the 28 px header/row rhythm;
+ * Compact tightens both to 24 px. Card width and padding stay untouched so the
+ * geometry contract stays predictable.
+ */
+export const DEFAULT_DENSITY = "comfortable";
+export const DENSITIES = Object.freeze(["comfortable", "compact"]);
+const COMFORTABLE_METRICS = Object.freeze({
+  density: "comfortable",
+  headerHeight: HEADER_HEIGHT,
+  rowHeight: ROW_HEIGHT,
+  cardWidth: COLUMN_WIDTH,
+  cardPadding: GROUP_PADDING,
+  rowInset: ROW_INSET,
+});
+const COMPACT_METRICS = Object.freeze({
+  density: "compact",
+  headerHeight: 24,
+  rowHeight: 24,
+  cardWidth: COLUMN_WIDTH,
+  cardPadding: GROUP_PADDING,
+  rowInset: ROW_INSET,
+});
+
+/** Coerce a persisted density value to a supported setting. */
+export function normalizeDensity(value) {
+  return value === "compact" ? "compact" : DEFAULT_DENSITY;
+}
+
+/** Pure layout metrics for a density setting. */
+export function densityMetrics(density = DEFAULT_DENSITY) {
+  return normalizeDensity(density) === "compact" ? COMPACT_METRICS : COMFORTABLE_METRICS;
+}
+
+function resolveMetrics(options = {}) {
+  if (options.metrics) return options.metrics;
+  return densityMetrics(options.density ?? DEFAULT_DENSITY);
+}
 
 /**
  * Viewport-shaped flank stacks (Map v2). A flank's vertical stack budget is
@@ -539,7 +583,8 @@ export function computeLayout(tree, editing = null, options = {}) {
   const viewport = options.viewport ?? DEFAULT_VIEWPORT;
   const fitScale = options.fitScale ?? DEFAULT_FIT_SCALE;
   const budget = flankHeightBudget(viewport, fitScale);
-  return layoutTree(tree, editing, budget);
+  const metrics = resolveMetrics(options);
+  return layoutTree(tree, editing, budget, metrics);
 }
 
 /**
@@ -601,7 +646,8 @@ export function layoutViolations(layout) {
  * @param {ReturnType<typeof computeLayout>} next
  * @param {{ anchorPath?: string | null }} [options]
  */
-export function reconcileLayout(previous, next, { anchorPath = null } = {}) {
+export function reconcileLayout(previous, next, { anchorPath = null, density = DEFAULT_DENSITY, metrics = null } = {}) {
+  const cardMetrics = metrics ?? densityMetrics(density);
   if (!next || next.groups.length === 0) {
     return {
       width: 0,
@@ -620,7 +666,7 @@ export function reconcileLayout(previous, next, { anchorPath = null } = {}) {
   );
   const nextByPath = new Map(next.groups.map((group) => [group.path, group]));
   if (previousGroups.size === 0) {
-    return normalizeReconciled(next.groups, next.edges);
+    return normalizeReconciled(next.groups, next.edges, cardMetrics);
   }
 
   let anchorKey = null;
@@ -811,7 +857,7 @@ export function reconcileLayout(previous, next, { anchorPath = null } = {}) {
       group.height,
     ),
   );
-  return normalizeReconciled(groups, next.edges);
+  return normalizeReconciled(groups, next.edges, cardMetrics);
 }
 
 /**
@@ -819,7 +865,7 @@ export function reconcileLayout(previous, next, { anchorPath = null } = {}) {
  * @param {any[]} groups
  * @param {any[]} [sourceEdges]
  */
-function normalizeReconciled(groups, sourceEdges = []) {
+function normalizeReconciled(groups, sourceEdges = [], metrics = COMFORTABLE_METRICS) {
   const byPath = new Map(groups.map((group) => [group.path, group]));
   const rows = [];
   for (const group of groups) {
@@ -829,10 +875,14 @@ function normalizeReconciled(groups, sourceEdges = []) {
         node: row.node,
         dir: group.path,
         expanded: row.expanded,
-        x: group.x + ROW_INSET,
-        y: group.y + HEADER_HEIGHT + GROUP_PADDING + index * ROW_HEIGHT,
-        width: COLUMN_WIDTH - ROW_INSET * 2,
-        height: ROW_HEIGHT,
+        x: group.x + metrics.rowInset,
+        y:
+          group.y +
+          metrics.headerHeight +
+          GROUP_PADDING +
+          index * metrics.rowHeight,
+        width: metrics.cardWidth - metrics.rowInset * 2,
+        height: metrics.rowHeight,
       });
     });
   }
@@ -856,6 +906,7 @@ function normalizeReconciled(groups, sourceEdges = []) {
         child.y,
         rowIndex,
         side,
+        metrics,
       ),
     );
   }
@@ -932,35 +983,38 @@ function buildEdge(
   childY,
   rowIndex,
   side,
+  metrics = COMFORTABLE_METRICS,
 ) {
   const left = side === "left";
   return {
     from: parentPath,
     childPath,
     side,
-    x1: parentX + (left ? ROW_INSET : COLUMN_WIDTH - ROW_INSET),
+    x1: parentX + (left ? metrics.rowInset : metrics.cardWidth - metrics.rowInset),
     y1:
       parentY +
-      HEADER_HEIGHT +
+      metrics.headerHeight +
       GROUP_PADDING +
-      rowIndex * ROW_HEIGHT +
-      ROW_HEIGHT / 2,
-    x2: left ? childX + COLUMN_WIDTH : childX,
-    y2: childY + HEADER_HEIGHT / 2,
+      rowIndex * metrics.rowHeight +
+      metrics.rowHeight / 2,
+    x2: left ? childX + metrics.cardWidth : childX,
+    y2: childY + metrics.headerHeight / 2,
   };
 }
 
-function cardHeight(group, editing) {
-  if (group.folded) return HEADER_HEIGHT;
+function cardHeight(group, editing, metrics = COMFORTABLE_METRICS) {
+  if (group.folded) return metrics.headerHeight;
   const rows = group.rows.length;
   const note = noteFor(group);
   const editorSlot = editing?.kind === "new" && editing.dir === group.path;
   const summarySlot = showsMore(group) ? 1 : 0;
-  // The heavy warning and the empty-folder note are two lines: the copy and
-  // its action. Other notes stay one line.
-  const noteSlots = note ? (note.kind === "heavy" || note.newFolder ? 2 : 1) : 0;
+  // The heavy warning, the empty-folder note and the unloaded retry note are
+  // two lines: the copy and its action. Other notes stay one line.
+  const noteTwoLines =
+    note && (note.kind === "heavy" || note.newFolder || (note.kind === "empty" && note.retry));
+  const noteSlots = note ? (noteTwoLines ? 2 : 1) : 0;
   const slots = rows + summarySlot + noteSlots + (editorSlot ? 1 : 0);
-  return HEADER_HEIGHT + GROUP_PADDING * 2 + slots * ROW_HEIGHT;
+  return metrics.headerHeight + GROUP_PADDING * 2 + slots * metrics.rowHeight;
 }
 
 /**
@@ -976,11 +1030,11 @@ function cardHeight(group, editing) {
  * flank they sit on, so every descendant subtree grows outward and never
  * crosses toward the focus.
  */
-function layoutTree(tree, editing, budget) {
-  const rootHeight = cardHeight(tree, editing);
+function layoutTree(tree, editing, budget, metrics = COMFORTABLE_METRICS) {
+  const rootHeight = cardHeight(tree, editing, metrics);
   const childLayouts = tree.folded
     ? []
-    : tree.children.map((child) => buildOutward(child, editing, budget));
+    : tree.children.map((child) => buildOutward(child, editing, budget, metrics));
 
   // Balance the root's right and left flanks by total subtree height. Ties
   // are resolved right-first; equal-height siblings break by sibling order.
@@ -1054,14 +1108,14 @@ function layoutTree(tree, editing, budget) {
           node: row.node,
           dir: group.path,
           expanded: row.expanded,
-          x: position.x + ROW_INSET,
+          x: position.x + metrics.rowInset,
           y:
             position.y +
-            HEADER_HEIGHT +
+            metrics.headerHeight +
             GROUP_PADDING +
-            index * ROW_HEIGHT,
-          width: COLUMN_WIDTH - ROW_INSET * 2,
-          height: ROW_HEIGHT,
+            index * metrics.rowHeight,
+          width: metrics.cardWidth - metrics.rowInset * 2,
+          height: metrics.rowHeight,
         });
       });
       for (const child of group.children) {
@@ -1083,6 +1137,7 @@ function layoutTree(tree, editing, budget) {
               childPosition.y,
               rowIndex,
               side,
+              metrics,
             ),
           );
         }
@@ -1109,11 +1164,11 @@ function layoutTree(tree, editing, budget) {
  * in columns. The subtree bounding box is symmetric around the root card's
  * vertical midpoint, and `height` is that full bounding height.
  */
-function buildOutward(group, editing, budget) {
-  const height = cardHeight(group, editing);
+function buildOutward(group, editing, budget, metrics = COMFORTABLE_METRICS) {
+  const height = cardHeight(group, editing, metrics);
   const childLayouts = group.folded
     ? []
-    : group.children.map((child) => buildOutward(child, editing, budget));
+    : group.children.map((child) => buildOutward(child, editing, budget, metrics));
   const cards = [{ group, x: 0, y: 0, height }];
   let rightExtent = COLUMN_WIDTH;
   let maxStack = 0;
@@ -1369,6 +1424,7 @@ export function createGraphView(options) {
   let searchQuery = "";
   let currentMatchPath = null;
   let sortBy = "name";
+  let density = DEFAULT_DENSITY;
   let planSources = new Set();
   let planDestinations = new Set();
 
@@ -1798,14 +1854,15 @@ export function createGraphView(options) {
   }
 
   function groupItem(group) {
+    const headerHeight = densityMetrics(density).headerHeight;
     return {
       kind: "group",
       x: group.x,
       y: group.y,
       width: COLUMN_WIDTH,
       height: group.height,
-      headerHeight: HEADER_HEIGHT,
-      anchorY: group.y + HEADER_HEIGHT / 2,
+      headerHeight,
+      anchorY: group.y + headerHeight / 2,
     };
   }
 
@@ -2006,15 +2063,18 @@ export function createGraphView(options) {
       cancelCamera();
     }
     const previousLayout = layout;
+    density = normalizeDensity(renderOptions.density ?? density);
     const viewportRect = viewport.getBoundingClientRect();
     const computed = computeLayout(tree, renderOptions.editing ?? null, {
       viewport: {
         width: viewportRect.width || DEFAULT_VIEWPORT.width,
         height: viewportRect.height || DEFAULT_VIEWPORT.height,
       },
+      density,
     });
     const nextLayout = reconcileLayout(previousLayout, computed, {
       anchorPath: renderOptions.anchorPath ?? null,
+      density,
     });
     const previousPaths = new Set(
       previousLayout.groups.map((group) => group.path),
@@ -2261,7 +2321,11 @@ export function createGraphView(options) {
   function buildGroupElement(group) {
     const section = document.createElement("section");
     section.className = "dir-group";
-    section.setAttribute("role", "none");
+    section.setAttribute("role", "group");
+    section.setAttribute(
+      "aria-label",
+      `${group.node.name}, ${group.total} ${group.total === 1 ? "item" : "items"}`,
+    );
     if (group.folded) section.classList.add("is-folded");
     section.dataset.path = group.path;
     section.dataset.dropPath = group.path;
@@ -2276,6 +2340,7 @@ export function createGraphView(options) {
     header.setAttribute("role", "treeitem");
     header.setAttribute("aria-level", String(group.depth + 1));
     header.setAttribute("aria-expanded", String(!group.folded));
+    header.setAttribute("aria-selected", String(selectedPaths.has(group.path)));
     header.setAttribute("aria-describedby", "graph-help");
     header.setAttribute(
       "aria-label",
@@ -2297,7 +2362,7 @@ export function createGraphView(options) {
     // pair would cancel each other through their blur handlers.
     const name = document.createElement("span");
     name.className = "dir-group__name";
-    name.textContent = group.node.name;
+    name.textContent = truncateMiddle(group.node.name, 26);
     name.title = group.path;
     title.append(icon, name);
 
@@ -2457,8 +2522,8 @@ export function createGraphView(options) {
     image.className = "node-icon";
     image.alt = "";
     image.draggable = false;
-    image.width = 15;
-    image.height = 15;
+    image.width = 14;
+    image.height = 14;
     image.src = fallbackIconUrl(true);
     const input = buildEditor({
       kind: "new",
@@ -2478,6 +2543,7 @@ export function createGraphView(options) {
     element.tabIndex = node.path === tabStop ? 0 : -1;
     element.setAttribute("role", "treeitem");
     element.setAttribute("aria-level", String(group.depth + 2));
+    element.setAttribute("aria-selected", String(selectedPaths.has(node.path)));
     element.setAttribute("aria-label", rowAccessibleName(node, row.expanded));
     element.setAttribute("aria-describedby", "graph-help");
     if (node.kind === "folder") {
@@ -2494,8 +2560,8 @@ export function createGraphView(options) {
     image.className = "node-icon";
     image.alt = "";
     image.draggable = false;
-    image.width = 15;
-    image.height = 15;
+    image.width = 14;
+    image.height = 14;
     requestIcon(node.path, image, node.kind === "folder");
     if (editing?.kind === "rename" && editing.path === node.path) {
       lead.append(
@@ -2511,8 +2577,8 @@ export function createGraphView(options) {
     } else {
       const name = document.createElement("span");
       name.className = "file-row__name";
-      name.textContent = node.name;
-      name.title = `${node.name}\n${node.path}`;
+      name.textContent = truncateMiddle(node.name, 34);
+      name.title = node.path;
       lead.append(image, name);
     }
 
@@ -2617,6 +2683,7 @@ export function createGraphView(options) {
     if (note.newFolder) {
       // The empty-folder note keeps both the full "This folder is empty" copy
       // and the New Folder action readable in one row.
+      element.classList.add("group-note--new-folder");
       element.append(text);
     } else {
       const glyph = document.createElement("span");
@@ -2630,6 +2697,7 @@ export function createGraphView(options) {
     }
 
     if (note.retry) {
+      element.classList.add("group-note--retry");
       const retry = document.createElement("button");
       retry.type = "button";
       retry.className = "group-note__action group-note__retry";
@@ -2772,6 +2840,7 @@ export function createGraphView(options) {
     searchQuery = query ?? "";
     matchPaths = matches instanceof Set ? matches : new Set(matches ?? []);
     currentMatchPath = current ?? null;
+    world.classList.toggle("is-searching", Boolean(searchQuery));
     for (const [path, element] of rowElements) {
       element.classList.toggle("is-match", matchPaths.has(path));
       element.classList.toggle(

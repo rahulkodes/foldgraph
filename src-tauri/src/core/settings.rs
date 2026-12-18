@@ -43,6 +43,15 @@ pub const SORT_DESC: &str = "desc";
 pub const SORT_FIELDS: &[&str] = &[SORT_NAME, SORT_SIZE, SORT_MODIFIED, SORT_KIND];
 pub const SORT_DIRS: &[&str] = &[SORT_ASC, SORT_DESC];
 
+/// Persisted visual density preference (RKS-155).
+pub const DENSITY_COMFORTABLE: &str = "comfortable";
+pub const DENSITY_COMPACT: &str = "compact";
+pub const DENSITIES: &[&str] = &[DENSITY_COMFORTABLE, DENSITY_COMPACT];
+
+fn default_density() -> String {
+    DENSITY_COMFORTABLE.to_owned()
+}
+
 fn default_sort_by() -> String {
     SORT_NAME.to_owned()
 }
@@ -118,6 +127,9 @@ pub struct SettingsData {
     /// Child sort direction: `asc` (default) or `desc`.
     #[serde(default = "default_sort_dir")]
     pub sort_dir: String,
+    /// Row/card density: `comfortable` (default, 28 px rows) or `compact` (24 px).
+    #[serde(default = "default_density")]
+    pub density: String,
 }
 
 impl Default for SettingsData {
@@ -138,6 +150,7 @@ impl Default for SettingsData {
             minimap_visible: None,
             sort_by: default_sort_by(),
             sort_dir: default_sort_dir(),
+            density: default_density(),
         }
     }
 }
@@ -158,6 +171,7 @@ impl From<&SettingsData> for AppSettings {
             minimap_visible: data.minimap_visible,
             sort_by: data.sort_by.clone(),
             sort_dir: data.sort_dir.clone(),
+            density: data.density.clone(),
         }
     }
 }
@@ -184,6 +198,8 @@ pub struct AppSettings {
     pub sort_by: String,
     #[serde(default = "default_sort_dir")]
     pub sort_dir: String,
+    #[serde(default = "default_density")]
+    pub density: String,
 }
 
 /// A partial update from the Settings sheet. Omitted fields keep their value.
@@ -216,6 +232,8 @@ pub struct SettingsPatch {
     pub sort_by: Option<String>,
     #[serde(default)]
     pub sort_dir: Option<String>,
+    #[serde(default)]
+    pub density: Option<String>,
 }
 
 /// One root's settings as the renderer sees them.
@@ -293,6 +311,9 @@ impl SettingsStore {
         }
         if !SORT_DIRS.contains(&data.sort_dir.as_str()) {
             data.sort_dir = default_sort_dir();
+        }
+        if !DENSITIES.contains(&data.density.as_str()) {
+            data.density = default_density();
         }
 
         let migrated = data.settings_version < CURRENT_SETTINGS_VERSION;
@@ -375,6 +396,11 @@ impl SettingsStore {
                 return Err(format!("sortDir must be one of: {}", SORT_DIRS.join(", ")));
             }
         }
+        if let Some(density) = &patch.density {
+            if !DENSITIES.contains(&density.as_str()) {
+                return Err(format!("density must be one of: {}", DENSITIES.join(", ")));
+            }
+        }
 
         let mut next = self.data.clone();
         if let Some(depth) = patch.default_depth {
@@ -415,6 +441,9 @@ impl SettingsStore {
         }
         if let Some(sort_dir) = &patch.sort_dir {
             next.sort_dir = sort_dir.clone();
+        }
+        if let Some(density) = &patch.density {
+            next.density = density.clone();
         }
         self.data = next;
         Ok(())

@@ -30,6 +30,7 @@
  */
 
 import { compareNodes, normalizeSort, pathsOverlap } from "./insight.js";
+import { normalizeDensity } from "./graph.js";
 
 /**
  * @typedef {object} Listing
@@ -78,7 +79,7 @@ export const state = {
   /**
    * Persisted app preferences. `app.js` loads these from Rust before the first
    * scan; the sheet writes them straight back through `update_settings`.
-   * @type {{ defaultDepth: number, focusDepth: number, loadBatchSize: number, showFiles: boolean, showHidden: boolean, confirmTrash: boolean, animations: boolean, firstRunComplete: boolean, tipsComplete: boolean, reopenLastRoot: boolean, minimapVisible: boolean | null, sortBy: "name" | "size" | "modified" | "kind", sortDir: "asc" | "desc" }}
+   * @type {{ defaultDepth: number, focusDepth: number, loadBatchSize: number, showFiles: boolean, showHidden: boolean, confirmTrash: boolean, animations: boolean, firstRunComplete: boolean, tipsComplete: boolean, reopenLastRoot: boolean, minimapVisible: boolean | null, sortBy: "name" | "size" | "modified" | "kind", sortDir: "asc" | "desc", density: "comfortable" | "compact" }}
    */
   settings: {
     defaultDepth: 10,
@@ -94,6 +95,7 @@ export const state = {
     minimapVisible: null,
     sortBy: "name",
     sortDir: "asc",
+    density: "comfortable",
   },
   search: "",
   /** Authoritative backend matches, or the local fallback after a failure. @type {NodeDto[]} */
@@ -720,6 +722,7 @@ export function setSettings(settings) {
   const sort = normalizeSort(merged);
   merged.sortBy = sort.sortBy;
   merged.sortDir = sort.sortDir;
+  merged.density = normalizeDensity(merged.density);
   state.settings = merged;
   state.filters.showFiles = Boolean(state.settings.showFiles);
   state.filters.showHidden = Boolean(state.settings.showHidden);

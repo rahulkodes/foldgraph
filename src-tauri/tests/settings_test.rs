@@ -8,9 +8,9 @@ use std::fs;
 use fixtures::TestDir;
 use foldgraph::core::settings::{
     AppSettings, SettingsData, SettingsPatch, SettingsStore, CURRENT_SETTINGS_VERSION,
-    DEFAULT_DEPTH, DEFAULT_FOCUS_DEPTH, DEFAULT_LOAD_BATCH_SIZE, MAX_DEFAULT_DEPTH,
-    MAX_FOCUS_DEPTH, MAX_LOAD_BATCH_SIZE, MIN_DEFAULT_DEPTH, MIN_FOCUS_DEPTH, MIN_LOAD_BATCH_SIZE,
-    SETTINGS_FILE,
+    DEFAULT_DEPTH, DEFAULT_FOCUS_DEPTH, DEFAULT_LOAD_BATCH_SIZE, DENSITIES, DENSITY_COMFORTABLE,
+    DENSITY_COMPACT, MAX_DEFAULT_DEPTH, MAX_FOCUS_DEPTH, MAX_LOAD_BATCH_SIZE, MIN_DEFAULT_DEPTH,
+    MIN_FOCUS_DEPTH, MIN_LOAD_BATCH_SIZE, SETTINGS_FILE,
 };
 
 fn save(store: &mut SettingsStore) {
@@ -130,6 +130,7 @@ fn app_preferences_have_safe_defaults() {
             minimap_visible: None,
             sort_by: "name".to_owned(),
             sort_dir: "asc".to_owned(),
+            density: DENSITY_COMFORTABLE.to_owned(),
         }
     );
     assert_eq!(DEFAULT_DEPTH, 10);
@@ -254,6 +255,7 @@ fn preferences_round_trip_through_the_file() {
             minimap_visible: Some(true),
             sort_by: Some("size".to_owned()),
             sort_dir: Some("desc".to_owned()),
+            density: Some(DENSITY_COMPACT.to_owned()),
         })
         .expect("update settings");
     save(&mut store);
@@ -275,6 +277,7 @@ fn preferences_round_trip_through_the_file() {
             minimap_visible: Some(true),
             sort_by: "size".to_owned(),
             sort_dir: "desc".to_owned(),
+            density: DENSITY_COMPACT.to_owned(),
         }
     );
     assert_eq!(loaded.app_settings().minimap_visible, Some(true));
@@ -533,4 +536,66 @@ fn sort_preferences_default_validate_and_round_trip() {
     let normalized = SettingsStore::load(data.path());
     assert_eq!(normalized.app_settings().sort_by, "name");
     assert_eq!(normalized.app_settings().sort_dir, "asc");
+}
+
+#[test]
+fn density_defaults_to_comfortable_and_round_trips() {
+    let data = TestDir::new("settings-density");
+    let store = SettingsStore::load(data.path());
+    assert_eq!(
+        store.app_settings().density,
+        DENSITY_COMFORTABLE,
+        "a fresh profile is comfortable"
+    );
+    assert_eq!(DENSITIES, &[DENSITY_COMFORTABLE, DENSITY_COMPACT]);
+
+    // An older file without the field reads the default.
+    fs::write(
+        data.path().join(SETTINGS_FILE),
+        br#"{"settingsVersion":1,"sortDir":"desc"}"#,
+    )
+    .expect("older settings");
+    assert_eq!(
+        SettingsStore::load(data.path()).app_settings().density,
+        DENSITY_COMFORTABLE
+    );
+
+    let mut store = SettingsStore::load(data.path());
+    store
+        .update(&SettingsPatch {
+            density: Some(DENSITY_COMPACT.to_owned()),
+            ..SettingsPatch::default()
+        })
+        .expect("set compact density");
+    save(&mut store);
+    assert_eq!(
+        SettingsStore::load(data.path()).app_settings().density,
+        DENSITY_COMPACT
+    );
+}
+
+#[test]
+fn density_rejects_unknown_values_and_normalizes_hand_edits() {
+    let data = TestDir::new("settings-density-invalid");
+    let mut store = SettingsStore::load(data.path());
+    let before = store.app_settings();
+    let error = store
+        .update(&SettingsPatch {
+            density: Some("cozy".to_owned()),
+            ..SettingsPatch::default()
+        })
+        .expect_err("unknown density must be rejected");
+    assert!(error.contains("density"));
+    assert_eq!(store.app_settings(), before, "a bad patch changes nothing");
+
+    fs::write(
+        data.path().join(SETTINGS_FILE),
+        br#"{"settingsVersion":1,"density":"cozy"}"#,
+    )
+    .expect("hand-edited settings");
+    assert_eq!(
+        SettingsStore::load(data.path()).app_settings().density,
+        DENSITY_COMFORTABLE,
+        "load normalizes an unknown value to the default"
+    );
 }
